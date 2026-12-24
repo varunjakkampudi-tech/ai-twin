@@ -12,14 +12,15 @@ class TestLatency(unittest.TestCase):
                         tts_first_audio=620, avatar_first_frame=780)
         self.assertEqual(t.total_ms, 780)
         self.assertTrue(t.within_budget(1000))
-        self.assertFalse(TurnLatency(avatar_first_frame=1400).within_budget(1000))
+        self.assertFalse(TurnLatency(200,400,900,1400).within_budget(1000))
+        self.assertIsNone(TurnLatency(avatar_first_frame=100).total_ms)  # incomplete never totals
         with self.assertRaises(ValueError):
             TurnLatency(stt_final=-5)
 
     def test_summary_stats(self):
         tracker = LatencyTracker(budget_ms=1000)
         for total in [600, 800, 900, 1200]:
-            tracker.record(TurnLatency(stt_final=200, avatar_first_frame=total))
+            tracker.record(TurnLatency(200, 400, 600, total))
         s = tracker.summary()
         self.assertEqual(s["turns"], 4)
         self.assertEqual(s["median_ms"], 850)
@@ -67,18 +68,18 @@ class TestGateVerdict(unittest.TestCase):
         from src.latency import LatencyTracker, TurnLatency
         t = LatencyTracker()
         for _ in range(5):
-            t.record(TurnLatency(avatar_first_frame=500))
+            t.record(TurnLatency(100,200,300,500))
         self.assertEqual(t.gate_verdict()["status"], "NOT_MEASURED")
 
     def test_pass_and_fail(self):
         from src.latency import LatencyTracker, TurnLatency
         t = LatencyTracker()
         for _ in range(30):
-            t.record(TurnLatency(avatar_first_frame=800))
+            t.record(TurnLatency(100,300,500,800))
         self.assertEqual(t.gate_verdict()["status"], "PASS")
         t2 = LatencyTracker()
         for _ in range(30):
-            t2.record(TurnLatency(avatar_first_frame=2000))
+            t2.record(TurnLatency(100,300,500,2000))
         self.assertEqual(t2.gate_verdict()["status"], "FAIL")
 
     def test_region_risk(self):

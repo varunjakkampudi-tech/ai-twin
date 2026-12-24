@@ -1,19 +1,21 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "viswatra-ai-twin-agent"
-version = "0.2.0"
+version = "0.3.0"
 description = "Disclosed Viswatra AI representative - LiveKit Agents pipeline (Simli face, Deepgram STT, Cartesia TTS)"
 requires-python = ">=3.10"
+# Pinned exactly (audit P1): upgrades are deliberate, reviewed changes.
 dependencies = [
-  "livekit-agents[simli,deepgram,cartesia,openai,silero,turn-detector]~=1.8",
-  "python-dotenv>=1.0",
+  "livekit-agents[simli,deepgram,cartesia,openai,silero,turn-detector]==1.8.13",
+  "cryptography==51.0.1",
+  "python-dotenv==1.2.4",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest==9.1.1"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
