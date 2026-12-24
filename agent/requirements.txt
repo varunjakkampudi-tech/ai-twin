@@ -1,0 +1,3 @@
+# Mirror of pyproject.toml dependencies for pip users.
+livekit-agents[simli,deepgram,cartesia,openai,silero,turn-detector]~=1.8
+python-dotenv>=1.0

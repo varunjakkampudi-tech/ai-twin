@@ -1,0 +1,114 @@
+"""Environment configuration. Fail closed: missing keys raise, never guess."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+
+class ConfigError(RuntimeError):
+    """Raised when required configuration is missing or invalid."""
+
+
+def _int(env, name, default):
+    raw = env.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigError(f"{name} must be an integer, got {raw!r}")
+    if value <= 0:
+        raise ConfigError(f"{name} must be positive, got {value}")
+    return value
+
+
+@dataclass(frozen=True)
+class Config:
+    livekit_url: str = ""
+    livekit_api_key: str = ""
+    livekit_api_secret: str = ""
+    agent_name: str = "viswatra-ai-twin"
+    livekit_region: str = ""  # e.g. us / ap-south (Mumbai); recorded with latency
+    simli_api_key: str = ""
+    simli_face_id: str = ""
+    deepgram_api_key: str = ""
+    deepgram_model: str = "nova-3"
+    cartesia_api_key: str = ""
+    cartesia_voice_id: str = ""
+    cartesia_model: str = "sonic-3"
+    llm_api_key: str = ""
+    llm_model: str = "gpt-4.1-mini"
+    llm_base_url: str = ""  # empty = OpenAI; set for OpenRouter-compatible endpoints
+    display_name: str = "Viswatra AI Representative"
+    languages: tuple = ("en", "te", "hi")
+    max_session_minutes: int = 60
+    max_monthly_minutes: int = 200
+    latency_budget_ms: int = 1000
+    sessions_dir: str = "sessions"
+
+    @classmethod
+    def from_env(cls, env=None) -> "Config":
+        env = os.environ if env is None else env
+        get = lambda n, d="": (env.get(n) or d).strip()
+        langs = tuple(x.strip().lower() for x in get("TWIN_LANGUAGES", "en,te,hi").split(",") if x.strip())
+        cfg = cls(
+            livekit_url=get("LIVEKIT_URL"),
+            livekit_api_key=get("LIVEKIT_API_KEY"),
+            livekit_api_secret=get("LIVEKIT_API_SECRET"),
+            agent_name=get("LIVEKIT_AGENT_NAME", "viswatra-ai-twin"),
+            livekit_region=get("LIVEKIT_REGION").lower(),
+            simli_api_key=get("SIMLI_API_KEY"),
+            simli_face_id=get("SIMLI_FACE_ID"),
+            deepgram_api_key=get("DEEPGRAM_API_KEY"),
+            deepgram_model=get("DEEPGRAM_MODEL", "nova-3"),
+            cartesia_api_key=get("CARTESIA_API_KEY"),
+            cartesia_voice_id=get("CARTESIA_VOICE_ID"),
+            cartesia_model=get("CARTESIA_MODEL", "sonic-3"),
+            llm_api_key=get("LLM_API_KEY") or get("OPENAI_API_KEY"),
+            llm_model=get("LLM_MODEL", "gpt-4.1-mini"),
+            llm_base_url=get("LLM_BASE_URL"),
+            display_name=get("TWIN_DISPLAY_NAME", "Viswatra AI Representative"),
+            languages=langs or ("en",),
+            max_session_minutes=_int(env, "MAX_SESSION_MINUTES", 60),
+            max_monthly_minutes=_int(env, "MAX_MONTHLY_MINUTES", 200),
+            latency_budget_ms=_int(env, "LATENCY_BUDGET_MS", 1000),
+            sessions_dir=get("SESSIONS_DIR", "sessions"),
+        )
+        if cfg.max_session_minutes > cfg.max_monthly_minutes:
+            raise ConfigError("MAX_SESSION_MINUTES cannot exceed MAX_MONTHLY_MINUTES")
+        return cfg
+
+    def missing_for_live(self) -> list:
+        """Env names still needed before a real (paid) session can start."""
+        required = {
+            "LIVEKIT_URL": self.livekit_url,
+            "LIVEKIT_API_KEY": self.livekit_api_key,
+            "LIVEKIT_API_SECRET": self.livekit_api_secret,
+            "SIMLI_API_KEY": self.simli_api_key,
+            "SIMLI_FACE_ID": self.simli_face_id,
+            "DEEPGRAM_API_KEY": self.deepgram_api_key,
+            "CARTESIA_API_KEY": self.cartesia_api_key,
+            "CARTESIA_VOICE_ID": self.cartesia_voice_id,
+            "LLM_API_KEY": self.llm_api_key,
+        }
+        return [name for name, value in required.items() if not value]
+
+    def require_live(self) -> None:
+        missing = self.missing_for_live()
+        if missing:
+            raise ConfigError(
+                "Missing required environment variables: " + ", ".join(missing)
+                + ". Copy agent/.env.example to agent/.env and fill it locally; never commit keys."
+            )
+
+
+    def region_risk(self) -> str:
+        """Latency risk from LiveKit project region for India-based use."""
+        r = self.livekit_region
+        if not r:
+            return "UNKNOWN: set LIVEKIT_REGION; record region with every latency run"
+        if any(k in r for k in ("mumbai", "india", "ap-south", "asia", "singapore")):
+            return "LOW: Asia/India region, suitable for latency gates"
+        return ("HIGH: non-Asia region (" + r + ") adds India round-trip; "
+                "if gates miss, create a new Mumbai/Asia LiveKit project and "
+                "re-measure before any payment verdict")
