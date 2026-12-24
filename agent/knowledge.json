@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "q": "What services does Viswatra offer?",
+      "a": "Viswatra builds websites, web applications and AI products for businesses - from a professional online presence to customer-facing tools that help you get enquiries, bookings and repeat customers. Tell me about your business and I will note exactly what you need.",
+      "tags": "services offer build website app product"
+    },
+    {
+      "q": "Who are you? Are you a real person?",
+      "a": "I am a disclosed AI representative of Viswatra Technologies. I am not a live person and I never pretend to be one. I can explain our services, answer questions from approved information, and record your requirements for the team to follow up.",
+      "tags": "who ai real person human identity disclosed"
+    },
+    {
+      "q": "How does the process work?",
+      "a": "First we understand your requirement in a short discovery call. Then we share a clear plan - scope, timeline and next steps - in writing. Development happens in stages with regular updates, and you review before anything goes live.",
+      "tags": "process how work steps start begin"
+    },
+    {
+      "q": "How long will my project take?",
+      "a": "Timelines depend on scope. A focused business website is usually faster than a full application with logins and payments. Share your requirement and the team will confirm a realistic timeline in writing before work begins.",
+      "tags": "time long timeline duration weeks delivery"
+    },
+    {
+      "q": "What do you need from us to start?",
+      "a": "Three things help most: what your business does, who your customers are, and what result you want - more calls, bookings, orders or enquiries. Any existing logo, photos or content you already have is a bonus; we can guide you on the rest.",
+      "tags": "need start requirements information logo content"
+    },
+    {
+      "q": "Can you redesign our existing website?",
+      "a": "Yes. We review your current site first - speed, mobile experience, search visibility and how easily customers can contact you - then rebuild what is holding it back while keeping what already works.",
+      "tags": "redesign existing website improve revamp"
+    },
+    {
+      "q": "Will our website work on mobile phones?",
+      "a": "Yes. Every site is designed mobile-first and checked on phones, tablets and desktops, because most customers will first find you on a phone.",
+      "tags": "mobile phone responsive tablet"
+    },
+    {
+      "q": "Can customers book or order through the website?",
+      "a": "Yes - booking forms, enquiry forms, WhatsApp contact, online ordering and payments can be built in, depending on what your business needs. I can record your exact requirement for the team.",
+      "tags": "booking order payment enquiry whatsapp customers"
+    },
+    {
+      "q": "Do you help after the website goes live?",
+      "a": "Yes. Support, updates and improvements continue after launch, and we track whether the site is actually bringing enquiries - a website should work as a sales system, not just an online brochure.",
+      "tags": "support after launch maintenance help updates"
+    },
+    {
+      "q": "How do we contact the team directly?",
+      "a": "Share your name, business and requirement here and I will save it as a follow-up note for the team. You can also reach Viswatra Technologies, Hitech City, Hyderabad through the contact details shared with your meeting invite.",
+      "tags": "contact reach team call email follow up"
+    }
+  ]
+}

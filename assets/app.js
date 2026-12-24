@@ -1,0 +1,1334 @@
+'use strict';
+/* Viswatra AI Twin — disclosed AI representative.
+   Phase 1 web app: consent, meeting preparation, live session preview,
+   notes / requirements, scripts, knowledge base and render queue.
+   All data stays in this browser (localStorage). No network calls. */
+
+const main = document.querySelector('#main');
+const toast = document.querySelector('#toast');
+
+/* ---------- Safe rendering ---------- */
+const esc = (value) => String(value ?? '')
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+const nl2br = (value) => esc(value).replace(/\n/g, '<br>');
+
+/* ---------- Storage ---------- */
+const store = {
+  get(key, fallback) {
+    try {
+      const raw = localStorage.getItem('twin-' + key);
+      return raw === null ? fallback : JSON.parse(raw);
+    } catch { return fallback; }
+  },
+  set(key, value) { try { localStorage.setItem('twin-' + key, JSON.stringify(value)); } catch { /* storage full/blocked */ } },
+  has(key) { return localStorage.getItem('twin-' + key) !== null; }
+};
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const nowISO = () => new Date().toISOString();
+const fmtDate = (iso) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? esc(iso)
+    : d.toLocaleString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+};
+
+let toastTimer = null;
+function say(message) {
+  toast.textContent = message;
+  toast.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.remove('show'), 3400);
+}
+
+function download(filename, text, type) {
+  const blob = new Blob([text], { type: type || 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 800);
+}
+
+async function copyText(text, successMessage) {
+  try {
+    await navigator.clipboard.writeText(text);
+    say(successMessage || 'Copied');
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); say(successMessage || 'Copied'); }
+    catch { say('Copy failed — select the text and copy manually'); }
+    ta.remove();
+  }
+}
+
+/* ---------- Profile / consent ---------- */
+const profile = () => store.get('profile', { name: store.get('name', ''), role: '', languages: ['English'] });
+const consentActive = () => store.get('consent', false) === true;
+const displayName = () => (profile().name || '').trim() || 'Viswatra AI Twin';
+
+/* ---------- Seed knowledge base (generic, no prices) ---------- */
+const KB_SEED = [
+  { q: 'What services does Viswatra offer?', a: 'Viswatra builds websites, web applications and AI products for businesses — from a professional online presence to customer-facing tools that help you get enquiries, bookings and repeat customers. Tell me about your business and I will note exactly what you need.', tags: 'services offer build website app product' },
+  { q: 'Who are you? Are you a real person?', a: 'I am a disclosed AI representative of Viswatra Technologies. I am not a live person and I never pretend to be one. I can explain our services, answer questions from approved information, and record your requirements for the team to follow up.', tags: 'who ai real person human identity disclosed' },
+  { q: 'How does the process work?', a: 'First we understand your requirement in a short discovery call. Then we share a clear plan — scope, timeline and next steps — in writing. Development happens in stages with regular updates, and you review before anything goes live.', tags: 'process how work steps start begin' },
+  { q: 'How long will my project take?', a: 'Timelines depend on scope. A focused business website is usually faster than a full application with logins and payments. Share your requirement and the team will confirm a realistic timeline in writing before work begins.', tags: 'time long timeline duration weeks delivery' },
+  { q: 'What do you need from us to start?', a: 'Three things help most: what your business does, who your customers are, and what result you want — more calls, bookings, orders or enquiries. Any existing logo, photos or content you already have is a bonus; we can guide you on the rest.', tags: 'need start requirements information logo content' },
+  { q: 'Can you redesign our existing website?', a: 'Yes. We review your current site first — speed, mobile experience, search visibility and how easily customers can contact you — then rebuild what is holding it back while keeping what already works.', tags: 'redesign existing website improve revamp' },
+  { q: 'Will our website work on mobile phones?', a: 'Yes. Every site is designed mobile-first and checked on phones, tablets and desktops, because most customers will first find you on a phone.', tags: 'mobile phone responsive tablet' },
+  { q: 'Can customers book or order through the website?', a: 'Yes — booking forms, enquiry forms, WhatsApp contact, online ordering and payments can be built in, depending on what your business needs. I can record your exact requirement for the team.', tags: 'booking order payment enquiry whatsapp customers' },
+  { q: 'Do you help after the website goes live?', a: 'Yes. Support, updates and improvements continue after launch, and we track whether the site is actually bringing enquiries — a website should work as a sales system, not just an online brochure.', tags: 'support after launch maintenance help updates' },
+  { q: 'How do we contact the team directly?', a: 'Share your name, business and requirement here and I will save it as a follow-up note for the team. You can also reach Viswatra Technologies, Hitech City, Hyderabad through the contact details shared with your meeting invite.', tags: 'contact reach team call email follow up' }
+];
+function knowledge() {
+  if (!store.has('kb')) {
+    store.set('kb', KB_SEED.map((item) => ({ id: uid(), ...item })));
+  }
+  const kb = store.get('kb', []);
+  return Array.isArray(kb) ? kb : [];
+}
+
+/* ---------- Script templates ---------- */
+const SCRIPT_TEMPLATES = [
+  {
+    id: 'intro', title: 'Introduction & disclosure',
+    body: 'Hello, and thank you for your time. I am the disclosed AI representative of Viswatra Technologies — I am not a live person, and I will always be clear about that. I can explain what we build, answer your questions, and record your requirements carefully so the team can follow up with a clear plan. Shall we begin with a little about your business?'
+  },
+  {
+    id: 'pitch', title: 'Services pitch',
+    body: 'Viswatra builds websites and AI products that work as sales systems, not just online brochures. We focus on three outcomes: customers find you easily, customers can contact or book you in seconds, and customers come back. Everything is designed mobile-first, loads fast, and is checked on every screen size before it goes live.'
+  },
+  {
+    id: 'discovery', title: 'Discovery questions',
+    body: 'To understand your requirement, may I ask a few questions? What does your business do, and who are your customers? How do customers reach you today — calls, WhatsApp, walk-ins? What is the one result you want most from a website or app? And is there a date you are working towards? I will note everything for the team.'
+  },
+  {
+    id: 'closing', title: 'Closing & next steps',
+    body: 'Thank you — I have recorded your requirements and questions from this meeting. The next step is simple: the team will review these notes and share a clear written plan covering scope, timeline and next steps. If anything else comes to mind, please share it now and I will add it to the notes.'
+  }
+];
+
+/* ---------- Avatar mark (abstract, premium) ---------- */
+const avatarSVG = `
+<svg viewBox="0 0 300 360" role="img" aria-label="Abstract disclosed AI avatar mark">
+  <defs>
+    <linearGradient id="twinGold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#e8bc4a"/><stop offset="1" stop-color="#b8860b"/>
+    </linearGradient>
+    <linearGradient id="twinNavy" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#123a7d"/><stop offset="1" stop-color="#071a3d"/>
+    </linearGradient>
+  </defs>
+  <circle cx="150" cy="146" r="112" fill="none" stroke="url(#twinGold)" stroke-width="2.5"/>
+  <circle cx="150" cy="146" r="94" fill="none" stroke="rgba(7,26,61,.18)" stroke-width="1.5"/>
+  <circle cx="150" cy="146" r="80" fill="url(#twinNavy)"/>
+  <path d="M104 96l46 102L196 96h-24l-22 52-22-52Z" fill="#ffffff"/>
+  <path d="M178 96h17l-36 80-9-21Z" fill="url(#twinGold)"/>
+  <path d="M52 322c30-28 62-42 98-42s68 14 98 42" stroke="#071a3d" stroke-width="9" fill="none" stroke-linecap="round" opacity=".85"/>
+  <circle cx="150" cy="34" r="4" fill="#d4a020"/>
+  <circle cx="262" cy="146" r="4" fill="#d4a020"/>
+  <circle cx="38" cy="146" r="4" fill="#d4a020"/>
+</svg>`;
+
+const shieldSVG = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 12l2 2 4-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+const PLATFORMS = ['Zoom', 'Microsoft Teams', 'Google Meet'];
+const NOTE_TYPES = [
+  { id: 'note', label: 'Note' },
+  { id: 'requirement', label: 'Requirement' },
+  { id: 'action', label: 'Action item' },
+  { id: 'question', label: 'Open question' }
+];
+const noteTypeLabel = (id) => (NOTE_TYPES.find((t) => t.id === id) || NOTE_TYPES[0]).label;
+
+const meetings = () => { const m = store.get('meetings', []); return Array.isArray(m) ? m : []; };
+const notes = () => { const n = store.get('notes', []); return Array.isArray(n) ? n : []; };
+const renders = () => { const r = store.get('renders', []); return Array.isArray(r) ? r : []; };
+const meetingTitle = (id) => {
+  const m = meetings().find((x) => x.id === id);
+  return m ? (m.client || m.goal || 'Meeting') : '';
+};
+
+function consentNotice() {
+  if (consentActive()) return '';
+  return `<div class="notice" role="note">
+    <p><strong>Consent not saved yet.</strong> Complete the three consent checks before your twin attends any meeting.</p>
+    <a class="btn small" href="#/onboarding">Complete consent</a>
+  </div>`;
+}
+
+/* ================= Landing ================= */
+function viewLanding() {
+  const latency = [
+    ['Speech recognition', 220], ['Answer generation', 380],
+    ['Voice synthesis', 240], ['Avatar & lip-sync', 120]
+  ];
+  return `
+  <section class="hero">
+    <div>
+      <span class="badge">${shieldSVG} Disclosed AI Avatar</span>
+      <h1>Your Digital Presence, Transparently Delivered</h1>
+      <p class="lead">Viswatra AI Twin is a disclosed AI avatar built exclusively for scheduled meetings,
+      studio content, and training — never for impersonation or live interviews.</p>
+      <div class="actions">
+        <a class="btn" href="#/onboarding">Request Access</a>
+        <a class="text-link" href="#/settings">View Provenance &amp; Consent &rarr;</a>
+      </div>
+      <div class="stats">
+        <div><small>Watermarking</small><b>C2PA-ready provenance</b></div>
+        <div><small>Attribution</small><b>Persistent On-Screen</b></div>
+        <div><small>Consent</small><b>Verified &amp; Revocable</b></div>
+      </div>
+    </div>
+    <div class="avatar-frame">
+      <div class="avatar-stage">${avatarSVG}
+        <span class="disclosed-tag"><span class="dot"></span> AI-generated twin · Disclosed</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="how-title">
+    <div class="section-head">
+      <p class="eyebrow">How it works</p>
+      <h2 id="how-title">Prepared, disclosed, and accountable</h2>
+      <p class="lead">Your twin only joins meetings everyone knows are avatar-delivered, speaks from
+      approved knowledge, and saves every requirement for follow-up.</p>
+    </div>
+    <div class="grid">
+      <article class="card"><div class="step-num">01</div><h3>Consent &amp; prepare</h3>
+        <p>Confirm consent, set your display name, approve the script and knowledge your twin may use.</p>
+        <a class="link-btn" href="#/onboarding">Start with consent</a></article>
+      <article class="card"><div class="step-num">02</div><h3>Meet professionally</h3>
+        <p>Join scheduled Zoom, Microsoft Teams or Google Meet calls with a persistent disclosure banner,
+        a professional introduction and honest answers.</p>
+        <a class="link-btn" href="#/meeting">Prepare a meeting</a></article>
+      <article class="card"><div class="step-num">03</div><h3>Notes &amp; follow-up</h3>
+        <p>Questions, requirements and action items are captured during the meeting and exported as a
+        clear plan for the team.</p>
+        <a class="link-btn" href="#/notes">Open notes</a></article>
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="platforms-title">
+    <div class="section-head">
+      <p class="eyebrow">Meeting platforms</p>
+      <h2 id="platforms-title">Desktop-first, on the tools clients already use</h2>
+      <p class="lead">Prepare once, then join from the desktop app as a virtual camera and microphone.
+      Phone-call support follows in a later phase.</p>
+    </div>
+    <div class="grid">
+      ${PLATFORMS.map((p) => `<article class="card platform-card">
+        <div class="platform-name">${esc(p)}</div>
+        <p>Scheduled meetings with advance disclosure to every participant and the banner visible throughout.</p>
+        <span class="pill gold">Disclosure required</span></article>`).join('')}
+    </div>
+  </section>
+
+  <section class="section split wide-left" aria-labelledby="latency-title">
+    <div class="panel">
+      <p class="eyebrow">Response latency budget</p>
+      <h2 id="latency-title" style="font-size:34px">Under one second, end to end</h2>
+      <p class="mut">Target budget for a natural conversation. Each stage is measured in the live session
+      preview so slow stages are visible, never hidden.</p>
+      ${latency.map(([label, ms]) => `<div class="latency-row">
+        <span>${esc(label)}</span>
+        <span class="latency-bar" aria-hidden="true"><i style="width:${Math.round(ms / 10)}%"></i></span>
+        <span class="latency-ms">${ms} ms</span></div>`).join('')}
+      <div class="latency-total"><span>Total target</span><span>960 ms of 1,000 ms</span></div>
+    </div>
+    <article class="card">
+      <h3>Trust rules, always on</h3>
+      <p>Disclosure is shown before and during every meeting. Answers come only from approved knowledge;
+      anything unknown is recorded for follow-up instead of guessed.</p>
+      <div class="chip-row">
+        <span class="pill navy">Never impersonation</span>
+        <span class="pill navy">No interviews</span>
+        <span class="pill navy">No undisclosed calls</span>
+        <span class="pill gold">Consent revocable</span>
+      </div>
+      <p><a class="btn ghost" href="#/live">Try the live session preview</a></p>
+    </article>
+  </section>
+
+  <section class="section panel" aria-labelledby="cta-title">
+    <h2 id="cta-title" style="font-size:34px">Ready when your consent is</h2>
+    <p class="lead">Set up your twin in minutes: consent, script, knowledge, then your first prepared meeting.</p>
+    <div class="actions" style="margin-bottom:0">
+      <a class="btn gold" href="#/onboarding">Request Access</a>
+      <a class="btn ghost" href="#/studio">Open Studio</a>
+    </div>
+  </section>`;
+}
+
+/* ================= Onboarding / consent ================= */
+function viewOnboarding() {
+  const p = profile();
+  const langs = ['English', 'Telugu', 'Hindi'];
+  const selected = Array.isArray(p.languages) && p.languages.length ? p.languages : ['English'];
+  return `
+  <p class="eyebrow">Consent</p>
+  <h2>Consent first. Always.</h2>
+  <p class="lead">Your twin is created only from media you own, only for uses you approve,
+  and every output stays labelled. All three checks are required.</p>
+  <div style="height:26px"></div>
+  <form class="panel" id="consent-form" novalidate>
+    <div class="field-row">
+      <div>
+        <label for="f-name">Display name for the avatar</label>
+        <input id="f-name" name="name" required autocomplete="off"
+          placeholder="e.g. Alex — AI Twin" value="${esc(p.name || '')}">
+        <p class="hint">Shown to participants together with the AI disclosure.</p>
+      </div>
+      <div>
+        <label for="f-role">Role / title</label>
+        <input id="f-role" name="role" autocomplete="off"
+          placeholder="e.g. Client Success Representative" value="${esc(p.role || '')}">
+        <p class="hint">How your twin introduces its role in meetings.</p>
+      </div>
+    </div>
+    <label>Languages your twin may use</label>
+    <div class="lang-row">
+      ${langs.map((l) => `<label class="check"><input type="checkbox" name="lang" value="${esc(l)}" ${selected.includes(l) ? 'checked' : ''}> ${esc(l)}</label>`).join('')}
+    </div>
+    <label class="check"><input type="checkbox" class="consent-check" required>
+      I confirm this is my own likeness and I consent to a disclosed AI avatar.</label>
+    <label class="check"><input type="checkbox" class="consent-check" required>
+      I understand it must never be used for impersonation, interviews, or undisclosed calls.</label>
+    <label class="check"><input type="checkbox" class="consent-check" required>
+      I agree every meeting and video shows a clear AI disclosure.</label>
+    <div class="form-actions">
+      <button class="btn" type="submit" id="consent-submit" disabled>Save consent &amp; continue</button>
+      <span class="small-text" id="consent-hint">Enter a display name and complete all three checks to continue.</span>
+    </div>
+  </form>`;
+}
+
+function bindOnboarding() {
+  const form = document.querySelector('#consent-form');
+  if (!form) return;
+  const nameInput = form.querySelector('#f-name');
+  const checks = [...form.querySelectorAll('.consent-check')];
+  const submit = form.querySelector('#consent-submit');
+  const hint = form.querySelector('#consent-hint');
+  const refresh = () => {
+    const ready = nameInput.value.trim().length > 0 && checks.every((c) => c.checked);
+    submit.disabled = !ready;
+    hint.textContent = ready
+      ? 'Ready. Consent can be revoked anytime from Settings.'
+      : 'Enter a display name and complete all three checks to continue.';
+  };
+  nameInput.addEventListener('input', refresh);
+  checks.forEach((c) => c.addEventListener('change', refresh));
+  refresh();
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const languages = [...form.querySelectorAll('input[name="lang"]:checked')].map((i) => i.value);
+    const data = {
+      name: nameInput.value.trim(),
+      role: form.querySelector('#f-role').value.trim(),
+      languages: languages.length ? languages : ['English']
+    };
+    store.set('profile', data);
+    store.set('name', data.name);
+    store.set('consent', true);
+    store.set('consentAt', nowISO());
+    say('Consent saved');
+    location.hash = '#/studio';
+  });
+}
+
+/* ================= Studio ================= */
+function viewStudio() {
+  const p = profile();
+  const ms = meetings();
+  const ns = notes();
+  const openActions = ns.filter((n) => n.type === 'action' && !n.done).length;
+  const recentMeetings = [...ms].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 3);
+  const recentNotes = [...ns].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 3);
+  return `
+  <p class="eyebrow">Studio</p>
+  <h2>Your twin, at a glance</h2>
+  <p class="lead">${consentActive()
+    ? `${esc(displayName())}${p.role ? ' · ' + esc(p.role) : ''} — consent active, disclosure always on.`
+    : 'Complete consent, then prepare meetings, scripts and knowledge in one place.'}</p>
+  <div style="height:24px"></div>
+  ${consentNotice()}
+  <section class="grid four" aria-label="Summary">
+    <article class="card stat-card"><small>Consent</small><div class="big">${consentActive() ? 'Active' : 'Pending'}</div>
+      <p>${consentActive() ? 'Revocable anytime from Settings.' : 'Three checks required.'}</p>
+      <a class="link-btn" href="#/onboarding">Review consent</a></article>
+    <article class="card stat-card"><small>Meetings prepared</small><div class="big">${ms.length}</div>
+      <p>Zoom, Teams and Google Meet.</p><a class="link-btn" href="#/meeting">Prepare meeting</a></article>
+    <article class="card stat-card"><small>Notes &amp; requirements</small><div class="big">${ns.length}</div>
+      <p>${openActions} open action item${openActions === 1 ? '' : 's'}.</p>
+      <a class="link-btn" href="#/notes">Open notes</a></article>
+    <article class="card stat-card"><small>Knowledge answers</small><div class="big">${knowledge().length}</div>
+      <p>Approved answers your twin may use.</p><a class="link-btn" href="#/knowledge">Manage knowledge</a></article>
+  </section>
+
+  <section class="section" style="margin-top:36px">
+    <h3>Quick actions</h3>
+    <div class="actions" style="margin:16px 0 0">
+      <a class="btn" href="#/meeting">Prepare a meeting</a>
+      <a class="btn gold" href="#/live">Live session preview</a>
+      <a class="btn ghost" href="#/script">Edit script</a>
+      <a class="btn ghost" href="#/render">Render queue</a>
+    </div>
+  </section>
+
+  <section class="split section" style="margin-top:40px">
+    <div>
+      <h3>Recent meetings</h3>
+      ${recentMeetings.length ? `<div class="item-list">${recentMeetings.map((m) => `
+        <article class="item"><div class="item-head"><h3>${esc(m.client || 'Client meeting')}</h3>
+        <span class="pill gold">${esc(m.platform || '')}</span></div>
+        <p>${esc(m.goal || 'No goal recorded.')}</p>
+        <p class="small-text">${m.when ? esc(fmtDate(m.when)) : 'Time not set'}</p></article>`).join('')}</div>`
+      : `<div class="empty"><b>No meetings yet</b>Prepare your first disclosed meeting.</div>`}
+    </div>
+    <div>
+      <h3>Recent notes</h3>
+      ${recentNotes.length ? `<div class="item-list">${recentNotes.map((n) => `
+        <article class="item"><div class="item-head"><h3>${esc(n.title || 'Untitled')}</h3>
+        <span class="pill">${esc(noteTypeLabel(n.type))}</span></div>
+        <p>${esc((n.body || '').slice(0, 180))}</p></article>`).join('')}</div>`
+      : `<div class="empty"><b>No notes yet</b>Requirements and action items will appear here.</div>`}
+    </div>
+  </section>`;
+}
+
+/* ================= Meeting preparation ================= */
+function disclosureMessage(m) {
+  const when = m.when ? ` on ${fmtDate(m.when)}` : '';
+  return `Hello ${m.client || 'there'}, thank you for scheduling this meeting${when} on ${m.platform || 'the meeting platform'}.\n\n`
+    + `Please note: you will be speaking with ${displayName()}, a disclosed AI representative of Viswatra Technologies — not a live person. `
+    + `The AI disclosure will stay visible throughout the meeting. `
+    + `${m.goal ? `Our goal is to ${m.goal.replace(/\.$/, '')}. ` : ''}`
+    + `Your questions and requirements will be recorded as notes so the team can follow up with a clear written plan.`;
+}
+
+function viewMeeting() {
+  const ms = [...meetings()].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  return `
+  <p class="eyebrow">Meetings</p>
+  <h2>Prepare a disclosed meeting</h2>
+  <p class="lead">Set the platform, client and goal. The disclosure message updates as you type —
+  send it before the meeting so every participant knows in advance.</p>
+  <div style="height:24px"></div>
+  ${consentNotice()}
+  <section class="split wide-left">
+    <form class="panel" id="meeting-form">
+      <div class="field-row">
+        <div>
+          <label for="m-platform">Platform</label>
+          <select id="m-platform" name="platform">
+            ${PLATFORMS.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join('')}
+          </select>
+        </div>
+        <div>
+          <label for="m-when">Date &amp; time</label>
+          <input id="m-when" name="when" type="datetime-local">
+        </div>
+      </div>
+      <label for="m-client">Client / company</label>
+      <input id="m-client" name="client" required placeholder="e.g. Sunrise Dental, Hyderabad" autocomplete="off">
+      <label for="m-goal">Meeting goal</label>
+      <input id="m-goal" name="goal" required placeholder="e.g. understand their website requirement and agree next steps" autocomplete="off">
+      <label for="m-agenda">Agenda</label>
+      <textarea id="m-agenda" name="agenda" placeholder="1. Introduction and disclosure&#10;2. Their business and customers&#10;3. Requirement and timeline&#10;4. Next steps"></textarea>
+      <div class="form-actions">
+        <button class="btn" type="submit">Save meeting</button>
+        <a class="btn ghost" href="#/live">Open live session</a>
+      </div>
+    </form>
+    <div class="panel">
+      <h3>Disclosure message</h3>
+      <p class="mut">Sent to participants before the meeting. Never optional.</p>
+      <div class="readonly-box" id="disclosure-preview" aria-live="polite"></div>
+      <div class="form-actions">
+        <button class="btn gold" type="button" id="copy-disclosure">Copy message</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" style="margin-top:44px">
+    <h3>Saved meetings (${ms.length})</h3>
+    <div style="height:14px"></div>
+    ${ms.length ? `<div class="item-list">${ms.map((m) => `
+      <article class="item">
+        <div class="item-head">
+          <h3>${esc(m.client || 'Client meeting')}</h3>
+          <span class="pill gold">${esc(m.platform || '')}</span>
+        </div>
+        <p><strong>Goal:</strong> ${esc(m.goal || '—')}</p>
+        ${m.agenda ? `<p>${nl2br(m.agenda)}</p>` : ''}
+        <p class="small-text">${m.when ? esc(fmtDate(m.when)) : 'Time not set'} · Disclosure message ready</p>
+        <div class="item-actions">
+          <button class="btn small ghost" type="button" data-copy-meeting="${esc(m.id)}">Copy disclosure</button>
+          <a class="btn small ghost" href="#/live">Live session</a>
+          <a class="btn small ghost" href="#/notes">Notes</a>
+          <button class="link-btn danger" type="button" data-delete-meeting="${esc(m.id)}">Delete</button>
+        </div>
+      </article>`).join('')}</div>`
+    : `<div class="empty"><b>No meetings saved yet</b>Fill the form above to prepare your first meeting.</div>`}
+  </section>`;
+}
+
+function bindMeeting() {
+  const form = document.querySelector('#meeting-form');
+  if (!form) return;
+  const preview = document.querySelector('#disclosure-preview');
+  const read = () => ({
+    platform: form.querySelector('#m-platform').value,
+    when: form.querySelector('#m-when').value,
+    client: form.querySelector('#m-client').value.trim(),
+    goal: form.querySelector('#m-goal').value.trim(),
+    agenda: form.querySelector('#m-agenda').value.trim()
+  });
+  const refresh = () => { preview.textContent = disclosureMessage(read()); };
+  form.addEventListener('input', refresh);
+  form.addEventListener('change', refresh);
+  refresh();
+  document.querySelector('#copy-disclosure').addEventListener('click', () =>
+    copyText(disclosureMessage(read()), 'Disclosure message copied'));
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const data = read();
+    if (!data.client || !data.goal) { say('Add the client and meeting goal first'); return; }
+    const list = meetings();
+    list.push({ id: uid(), ...data, createdAt: nowISO() });
+    store.set('meetings', list);
+    say('Meeting saved');
+    render();
+  });
+  document.querySelectorAll('[data-copy-meeting]').forEach((btn) => btn.addEventListener('click', () => {
+    const m = meetings().find((x) => x.id === btn.dataset.copyMeeting);
+    if (m) copyText(disclosureMessage(m), 'Disclosure message copied');
+  }));
+  document.querySelectorAll('[data-delete-meeting]').forEach((btn) => btn.addEventListener('click', () => {
+    if (!confirm('Delete this meeting? Linked notes are kept.')) return;
+    store.set('meetings', meetings().filter((x) => x.id !== btn.dataset.deleteMeeting));
+    say('Meeting deleted');
+    render();
+  }));
+}
+
+/* ================= Answer engine (approved knowledge only) ================= */
+const STOPWORDS = new Set('the a an and or to of for in on is are do does can you your we our i me my it this that with from will would what how when where who why'.split(' '));
+const tokens = (text) => String(text || '').toLowerCase().replace(/[^a-z0-9\s]/g, ' ')
+  .split(/\s+/).filter((w) => w.length > 2 && !STOPWORDS.has(w));
+
+function answerQuestion(question) {
+  const q = String(question || '').trim();
+  const lower = q.toLowerCase();
+  if (/\b(price|cost|charge|fee|quote|budget|how much)\b/.test(lower)) {
+    return { source: 'Policy', text: 'I do not share pricing in meetings. I will record your requirement in detail, and the team will share a clear written proposal covering scope and next steps.' };
+  }
+  if (/\b(interview|hire me|job application)\b/.test(lower)) {
+    return { source: 'Policy', text: 'I cannot take part in interviews or represent anyone as a candidate. I am a disclosed AI representative for scheduled client meetings, studio content and training only.' };
+  }
+  if (/\b(human|real person|are you ai|robot)\b/.test(lower)) {
+    return { source: 'Disclosure', text: `I am ${displayName()}, a disclosed AI representative of Viswatra Technologies. I am not a live person. I answer from approved information and record anything else for the team to follow up.` };
+  }
+  const GENERIC = new Set(['support', 'help', 'work', 'works', 'need', 'needs', 'start', 'begin', 'make', 'give', 'tell', 'know', 'want', 'like', 'good', 'best', 'also', 'about', 'there', 'their', 'them', 'then', 'than']);
+  const qTokens = new Set(tokens(q));
+  let best = null;
+  let bestScore = 0;
+  let bestStrong = false;
+  for (const item of knowledge()) {
+    const hay = new Set([...tokens(item.q), ...tokens(item.tags || '')]);
+    let score = 0;
+    let strong = false;
+    qTokens.forEach((t) => {
+      if (hay.has(t)) { score += 1; if (!GENERIC.has(t) && t.length >= 5) strong = true; }
+    });
+    if (score > bestScore) { bestScore = score; best = item; bestStrong = strong; }
+  }
+  if (best && (bestScore >= 2 || bestStrong)) return { source: 'Knowledge base', text: best.a };
+  const script = store.get('script', '');
+  if (script && /\b(introduce|yourself|start|begin)\b/.test(lower)) {
+    return { source: 'Approved script', text: script.slice(0, 600) };
+  }
+  return {
+    source: 'Follow-up',
+    text: 'That is a good question. I do not have an approved answer for it yet, so I will confirm with the team and follow up in writing. I have saved your question in the meeting notes.'
+  };
+}
+
+/* Simulated stage latency, measured against the 1,000 ms budget */
+function measureLatency() {
+  const stage = (min, max) => Math.round(min + Math.random() * (max - min));
+  const parts = [
+    ['Speech recognition', stage(140, 260)],
+    ['Answer generation', stage(240, 430)],
+    ['Voice synthesis', stage(150, 280)],
+    ['Avatar & lip-sync', stage(70, 150)]
+  ];
+  return { parts, total: parts.reduce((sum, [, ms]) => sum + ms, 0) };
+}
+
+/* ================= Live session ================= */
+let liveState = { status: 'idle', meetingId: '', log: [] };
+
+function viewLive() {
+  const ms = meetings();
+  return `
+  <p class="eyebrow">Live session</p>
+  <h2>Meeting room preview</h2>
+  <p class="lead">Rehearse the exact flow your twin follows: disclosure first, approved answers,
+  honest follow-ups, and every question captured into notes.</p>
+  <div style="height:24px"></div>
+  ${consentNotice()}
+  <section class="meeting" id="live-meeting" aria-label="Live meeting preview">
+    <div class="banner">AI Avatar — Disclosed · Not a live person</div>
+    <div class="live-grid">
+      <div>
+        <div class="live-stage">
+          <span class="speaking-ring" aria-hidden="true"></span>
+          ${avatarSVG}
+          <span class="disclosed-tag"><span class="dot"></span> ${esc(displayName())} · AI-generated twin · Disclosed</span>
+        </div>
+        <div class="waveform" aria-hidden="true">${'<i></i>'.repeat(17)}</div>
+        <div class="session-state">
+          <span class="pill" id="session-pill">Not started</span>
+          <span id="session-timer" aria-label="Session time">00:00</span>
+        </div>
+        <label for="live-meeting-select" style="color:#fff">Linked meeting</label>
+        <select id="live-meeting-select">
+          <option value="">General session (no linked meeting)</option>
+          ${ms.map((m) => `<option value="${esc(m.id)}" ${liveState.meetingId === m.id ? 'selected' : ''}>${esc(m.client || 'Client meeting')} · ${esc(m.platform || '')}</option>`).join('')}
+        </select>
+        <div class="form-actions">
+          <button class="btn gold" type="button" id="session-start">Start session</button>
+          <button class="btn ghost" type="button" id="session-pause" style="color:#fff;border-color:#fff" disabled>Pause</button>
+          <button class="btn ghost" type="button" id="session-end" style="color:#fff;border-color:#fff" disabled>End &amp; save notes</button>
+        </div>
+        <div class="latency-panel" aria-label="Response latency">
+          <h3 style="color:#fff;margin-bottom:6px">Response latency</h3>
+          <p class="small-text" style="color:rgba(255,255,255,.75);margin:0 0 8px">Budget: 1,000 ms end to end.</p>
+          <div id="latency-body"><p class="small-text" style="color:rgba(255,255,255,.75)">Ask a question to measure each stage.</p></div>
+        </div>
+      </div>
+      <div>
+        <div class="chat" id="chat" aria-live="polite" aria-label="Conversation">
+          <div class="bubble twin"><small>${esc(displayName())} · Disclosed AI</small>Start the session and I will introduce myself with full disclosure, then answer client questions from approved knowledge.</div>
+        </div>
+        <form class="ask-row" id="ask-form">
+          <label class="skip" for="ask-input">Client question</label>
+          <input id="ask-input" placeholder="Type a client question…" autocomplete="off" disabled>
+          <button class="btn gold" type="submit" id="ask-submit" disabled>Ask</button>
+        </form>
+        <div class="quick-qs" aria-label="Suggested questions">
+          ${['What services do you offer?', 'How does the process work?', 'How long will it take?', 'Are you a real person?']
+            .map((q) => `<button type="button" data-quick="${esc(q)}">${esc(q)}</button>`).join('')}
+        </div>
+        <p class="small-text" style="color:rgba(255,255,255,.75);margin-top:16px">
+          Every question and answer is captured into Notes when you end the session.
+          Unknown answers are saved as open questions — never guessed.</p>
+      </div>
+    </div>
+  </section>`;
+}
+
+function bindLive() {
+  const root = document.querySelector('#live-meeting');
+  if (!root) return;
+  const chat = root.querySelector('#chat');
+  const pill = root.querySelector('#session-pill');
+  const timerEl = root.querySelector('#session-timer');
+  const startBtn = root.querySelector('#session-start');
+  const pauseBtn = root.querySelector('#session-pause');
+  const endBtn = root.querySelector('#session-end');
+  const askForm = root.querySelector('#ask-form');
+  const askInput = root.querySelector('#ask-input');
+  const askSubmit = root.querySelector('#ask-submit');
+  const meetingSelect = root.querySelector('#live-meeting-select');
+  let seconds = 0;
+  let timer = null;
+  let speakingTimer = null;
+
+  const setStatus = (status, label) => {
+    liveState.status = status;
+    pill.textContent = label;
+    pill.className = 'pill' + (status === 'live' ? ' ok' : status === 'paused' ? ' gold' : '');
+    const active = status === 'live';
+    askInput.disabled = !active;
+    askSubmit.disabled = !active;
+    startBtn.disabled = status === 'live' || status === 'paused';
+    pauseBtn.disabled = !(status === 'live' || status === 'paused');
+    pauseBtn.textContent = status === 'paused' ? 'Resume' : 'Pause';
+    endBtn.disabled = status === 'idle';
+  };
+  const tick = () => {
+    seconds += 1;
+    timerEl.textContent = String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
+  };
+  const addBubble = (kind, who, text) => {
+    const div = document.createElement('div');
+    div.className = 'bubble ' + kind;
+    const small = document.createElement('small');
+    small.textContent = who;
+    div.appendChild(small);
+    div.appendChild(document.createTextNode(text));
+    chat.appendChild(div);
+    chat.scrollTop = chat.scrollHeight;
+  };
+  const speak = (ms) => {
+    root.classList.add('speaking');
+    clearTimeout(speakingTimer);
+    speakingTimer = setTimeout(() => root.classList.remove('speaking'), ms || 2600);
+  };
+  const showLatency = ({ parts, total }) => {
+    const within = total <= 1000;
+    root.querySelector('#latency-body').innerHTML =
+      parts.map(([label, ms]) => `<div class="latency-row"><span>${esc(label)}</span>
+        <span class="latency-bar" aria-hidden="true"><i style="width:${Math.min(100, Math.round(ms / 5))}%"></i></span>
+        <span class="latency-ms">${ms} ms</span></div>`).join('')
+      + `<div class="latency-total" style="color:#fff"><span>Total</span>
+         <span>${total} ms <span class="pill ${within ? 'ok' : 'bad'}">${within ? 'Within 1s budget' : 'Over budget'}</span></span></div>`;
+  };
+  const ask = (question) => {
+    const q = question.trim();
+    if (!q || liveState.status !== 'live') return;
+    addBubble('client', 'Client', q);
+    const started = performance.now();
+    const answer = answerQuestion(q);
+    const computeMs = Math.max(1, Math.round(performance.now() - started));
+    const latency = measureLatency();
+    speak(Math.min(4200, 1400 + answer.text.length * 9));
+    setTimeout(() => {
+      addBubble('twin', `${displayName()} · Disclosed AI · ${answer.source}`, answer.text);
+      showLatency(latency);
+      liveState.log.push({ q, a: answer.text, source: answer.source, latencyMs: latency.total, computeMs, at: nowISO() });
+    }, 450);
+  };
+
+  meetingSelect.addEventListener('change', () => { liveState.meetingId = meetingSelect.value; });
+  startBtn.addEventListener('click', () => {
+    if (!consentActive()) { say('Complete consent before starting a session'); location.hash = '#/onboarding'; return; }
+    liveState = { status: 'live', meetingId: meetingSelect.value, log: [] };
+    seconds = 0; timerEl.textContent = '00:00';
+    clearInterval(timer); timer = setInterval(tick, 1000);
+    setStatus('live', 'Live — disclosure on screen');
+    const intro = SCRIPT_TEMPLATES[0].body;
+    addBubble('twin', `${displayName()} · Disclosed AI · Introduction`, intro);
+    liveState.log.push({ q: '(session start)', a: intro, source: 'Introduction', at: nowISO() });
+    speak(3200);
+    askInput.focus();
+  });
+  pauseBtn.addEventListener('click', () => {
+    if (liveState.status === 'live') {
+      clearInterval(timer);
+      setStatus('paused', 'Paused — disclosure stays on screen');
+    } else if (liveState.status === 'paused') {
+      timer = setInterval(tick, 1000);
+      setStatus('live', 'Live — disclosure on screen');
+    }
+  });
+  endBtn.addEventListener('click', () => {
+    clearInterval(timer);
+    root.classList.remove('speaking');
+    const qa = liveState.log.filter((entry) => entry.q !== '(session start)');
+    if (qa.length) {
+      const list = notes();
+      const title = meetingTitle(liveState.meetingId);
+      qa.forEach((entry) => {
+        list.push({
+          id: uid(),
+          type: entry.source === 'Follow-up' ? 'question' : 'note',
+          title: (title ? title + ' — ' : '') + entry.q.slice(0, 90),
+          body: `Client asked: ${entry.q}\n\nTwin answered (${entry.source}): ${entry.a}`,
+          meetingId: liveState.meetingId || '',
+          done: false,
+          createdAt: nowISO()
+        });
+      });
+      store.set('notes', list);
+    }
+    const sessions = store.get('sessions', []);
+    sessions.push({ id: uid(), meetingId: liveState.meetingId, seconds, exchanges: qa.length, endedAt: nowISO() });
+    store.set('sessions', sessions);
+    liveState = { status: 'idle', meetingId: meetingSelect.value, log: [] };
+    setStatus('idle', 'Session ended — notes saved');
+    say(qa.length ? `${qa.length} exchange${qa.length === 1 ? '' : 's'} saved to Notes` : 'Session ended');
+  });
+  askForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    ask(askInput.value);
+    askInput.value = '';
+  });
+  root.querySelectorAll('[data-quick]').forEach((btn) => btn.addEventListener('click', () => {
+    if (liveState.status !== 'live') { say('Start the session first'); return; }
+    ask(btn.dataset.quick);
+  }));
+  setStatus('idle', 'Not started');
+}
+
+/* ================= Notes / requirements ================= */
+let noteFilter = { search: '', type: 'all' };
+let editingNoteId = '';
+
+function notesMarkdown(list) {
+  const lines = ['# Viswatra AI Twin — Meeting notes', '', `Exported ${fmtDate(nowISO())}`, ''];
+  NOTE_TYPES.forEach(({ id, label }) => {
+    const group = list.filter((n) => n.type === id);
+    if (!group.length) return;
+    lines.push(`## ${label}s`, '');
+    group.forEach((n) => {
+      const meeting = meetingTitle(n.meetingId);
+      lines.push(`### ${n.done ? '[x] ' : ''}${n.title || 'Untitled'}`);
+      if (meeting) lines.push(`- Meeting: ${meeting}`);
+      lines.push(`- Captured: ${fmtDate(n.createdAt)}`, '', n.body || '', '');
+    });
+  });
+  if (list.length === 0) lines.push('No notes yet.', '');
+  return lines.join('\n');
+}
+
+function viewNotes() {
+  const ms = meetings();
+  const editing = notes().find((n) => n.id === editingNoteId) || null;
+  return `
+  <p class="eyebrow">Notes</p>
+  <h2>Notes, requirements &amp; plan</h2>
+  <p class="lead">Everything your twin captures — requirements, decisions, action items and open
+  questions — ready to export as a clear follow-up plan.</p>
+  <div style="height:24px"></div>
+  <section class="split wide-left">
+    <div>
+      <div class="toolbar" style="margin-top:0">
+        <div class="grow">
+          <label for="note-search">Search notes</label>
+          <input id="note-search" type="search" placeholder="Search title or text…" value="${esc(noteFilter.search)}">
+        </div>
+        <div>
+          <label for="note-type-filter">Type</label>
+          <select id="note-type-filter">
+            <option value="all" ${noteFilter.type === 'all' ? 'selected' : ''}>All types</option>
+            ${NOTE_TYPES.map((t) => `<option value="${t.id}" ${noteFilter.type === t.id ? 'selected' : ''}>${t.label}</option>`).join('')}
+          </select>
+        </div>
+        <button class="btn ghost" type="button" id="export-notes">Export .md</button>
+      </div>
+      <div id="note-list"></div>
+    </div>
+    <form class="panel" id="note-form">
+      <h3>${editing ? 'Edit item' : 'Add item'}</h3>
+      <label for="n-type">Type</label>
+      <select id="n-type" name="type">
+        ${NOTE_TYPES.map((t) => `<option value="${t.id}" ${editing && editing.type === t.id ? 'selected' : ''}>${t.label}</option>`).join('')}
+      </select>
+      <label for="n-title">Title</label>
+      <input id="n-title" name="title" required placeholder="e.g. Website must accept online bookings"
+        value="${esc(editing ? editing.title : '')}" autocomplete="off">
+      <label for="n-body">Details</label>
+      <textarea id="n-body" name="body" placeholder="What was asked, decided or promised — in the client's words where possible.">${esc(editing ? editing.body : '')}</textarea>
+      <label for="n-meeting">Linked meeting</label>
+      <select id="n-meeting" name="meetingId">
+        <option value="">No linked meeting</option>
+        ${ms.map((m) => `<option value="${esc(m.id)}" ${editing && editing.meetingId === m.id ? 'selected' : ''}>${esc(m.client || 'Client meeting')} · ${esc(m.platform || '')}</option>`).join('')}
+      </select>
+      <div class="form-actions">
+        <button class="btn" type="submit">${editing ? 'Save changes' : 'Add to notes'}</button>
+        ${editing ? '<button class="btn ghost" type="button" id="cancel-edit">Cancel</button>' : ''}
+      </div>
+    </form>
+  </section>`;
+}
+
+function renderNoteList() {
+  const holder = document.querySelector('#note-list');
+  if (!holder) return;
+  const term = noteFilter.search.trim().toLowerCase();
+  const list = [...notes()]
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+    .filter((n) => noteFilter.type === 'all' || n.type === noteFilter.type)
+    .filter((n) => !term || `${n.title} ${n.body}`.toLowerCase().includes(term));
+  holder.innerHTML = list.length ? `<div class="item-list">${list.map((n) => `
+    <article class="item">
+      <div class="item-head">
+        <h3 class="${n.done ? 'done-text' : ''}">${esc(n.title || 'Untitled')}</h3>
+        <span class="pill ${n.type === 'requirement' ? 'gold' : n.type === 'action' ? 'navy' : ''}">${esc(noteTypeLabel(n.type))}</span>
+      </div>
+      ${n.body ? `<p>${nl2br(n.body)}</p>` : ''}
+      <p class="small-text">${meetingTitle(n.meetingId) ? esc(meetingTitle(n.meetingId)) + ' · ' : ''}${esc(fmtDate(n.createdAt))}</p>
+      <div class="item-actions">
+        ${n.type === 'action' ? `<button class="btn small ghost" type="button" data-toggle-note="${esc(n.id)}">${n.done ? 'Reopen' : 'Mark done'}</button>` : ''}
+        <button class="btn small ghost" type="button" data-edit-note="${esc(n.id)}">Edit</button>
+        <button class="link-btn danger" type="button" data-delete-note="${esc(n.id)}">Delete</button>
+      </div>
+    </article>`).join('')}</div>`
+  : `<div class="empty"><b>No notes match</b>Add an item, or clear the search and filter.</div>`;
+
+  holder.querySelectorAll('[data-toggle-note]').forEach((btn) => btn.addEventListener('click', () => {
+    const list2 = notes().map((n) => n.id === btn.dataset.toggleNote ? { ...n, done: !n.done } : n);
+    store.set('notes', list2);
+    renderNoteList();
+  }));
+  holder.querySelectorAll('[data-edit-note]').forEach((btn) => btn.addEventListener('click', () => {
+    editingNoteId = btn.dataset.editNote;
+    render();
+    document.querySelector('#n-title')?.focus();
+  }));
+  holder.querySelectorAll('[data-delete-note]').forEach((btn) => btn.addEventListener('click', () => {
+    if (!confirm('Delete this item?')) return;
+    store.set('notes', notes().filter((n) => n.id !== btn.dataset.deleteNote));
+    if (editingNoteId === btn.dataset.deleteNote) editingNoteId = '';
+    say('Item deleted');
+    render();
+  }));
+}
+
+function bindNotes() {
+  renderNoteList();
+  const search = document.querySelector('#note-search');
+  const typeFilter = document.querySelector('#note-type-filter');
+  search?.addEventListener('input', () => { noteFilter.search = search.value; renderNoteList(); });
+  typeFilter?.addEventListener('change', () => { noteFilter.type = typeFilter.value; renderNoteList(); });
+  document.querySelector('#export-notes')?.addEventListener('click', () => {
+    download('viswatra-ai-twin-notes.md', notesMarkdown(notes()), 'text/markdown;charset=utf-8');
+    say('Notes exported');
+  });
+  document.querySelector('#cancel-edit')?.addEventListener('click', () => { editingNoteId = ''; render(); });
+  document.querySelector('#note-form')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const form = event.target;
+    const data = {
+      type: form.querySelector('#n-type').value,
+      title: form.querySelector('#n-title').value.trim(),
+      body: form.querySelector('#n-body').value.trim(),
+      meetingId: form.querySelector('#n-meeting').value
+    };
+    if (!data.title) { say('Add a title first'); return; }
+    let list = notes();
+    if (editingNoteId) {
+      list = list.map((n) => n.id === editingNoteId ? { ...n, ...data } : n);
+      editingNoteId = '';
+      say('Item updated');
+    } else {
+      list.push({ id: uid(), ...data, done: false, createdAt: nowISO() });
+      say('Added to notes');
+    }
+    store.set('notes', list);
+    render();
+  });
+}
+
+/* ================= Script editor ================= */
+function viewScript() {
+  const script = store.get('script', '');
+  return `
+  <p class="eyebrow">Script</p>
+  <h2>Exactly what your twin may say</h2>
+  <p class="lead">Write and approve the words in advance. Start from a professional template,
+  edit freely, and nothing is spoken or rendered without your approval.</p>
+  <div style="height:24px"></div>
+  ${consentNotice()}
+  <section class="split wide-left">
+    <div class="panel">
+      <label for="script-text">Approved script</label>
+      <textarea id="script-text" class="tall" placeholder="Hello, I am a disclosed AI representative speaking from an approved script…">${esc(script)}</textarea>
+      <p class="small-text" id="script-count" aria-live="polite"></p>
+      <div class="form-actions">
+        <button class="btn" type="button" id="save-script">Save script</button>
+        <button class="btn ghost" type="button" id="copy-script">Copy</button>
+        <a class="btn gold" href="#/render">Queue render</a>
+      </div>
+    </div>
+    <div>
+      <h3>Professional templates</h3>
+      <p class="mut">Insert replaces the editor; Append adds to the end. Edit before saving.</p>
+      <div class="item-list">
+        ${SCRIPT_TEMPLATES.map((t) => `
+        <article class="item">
+          <h3>${esc(t.title)}</h3>
+          <p>${esc(t.body.slice(0, 190))}…</p>
+          <div class="item-actions">
+            <button class="btn small" type="button" data-template-insert="${esc(t.id)}">Insert</button>
+            <button class="btn small ghost" type="button" data-template-append="${esc(t.id)}">Append</button>
+          </div>
+        </article>`).join('')}
+      </div>
+    </div>
+  </section>`;
+}
+
+function bindScript() {
+  const textarea = document.querySelector('#script-text');
+  if (!textarea) return;
+  const count = document.querySelector('#script-count');
+  const refresh = () => {
+    const words = textarea.value.trim() ? textarea.value.trim().split(/\s+/).length : 0;
+    const seconds = Math.round(words / 2.5);
+    count.textContent = `${textarea.value.length} characters · ${words} words · about ${seconds < 60 ? seconds + ' seconds' : Math.floor(seconds / 60) + ' min ' + (seconds % 60) + ' sec'} spoken`;
+  };
+  textarea.addEventListener('input', refresh);
+  refresh();
+  document.querySelector('#save-script').addEventListener('click', () => {
+    store.set('script', textarea.value);
+    say('Script saved');
+  });
+  document.querySelector('#copy-script').addEventListener('click', () =>
+    copyText(textarea.value, 'Script copied'));
+  const apply = (id, mode) => {
+    const template = SCRIPT_TEMPLATES.find((t) => t.id === id);
+    if (!template) return;
+    textarea.value = mode === 'append' && textarea.value.trim()
+      ? textarea.value.replace(/\s+$/, '') + '\n\n' + template.body
+      : template.body;
+    refresh();
+    textarea.focus();
+    say(`${template.title} ${mode === 'append' ? 'appended' : 'inserted'} — review, then save`);
+  };
+  document.querySelectorAll('[data-template-insert]').forEach((btn) =>
+    btn.addEventListener('click', () => apply(btn.dataset.templateInsert, 'insert')));
+  document.querySelectorAll('[data-template-append]').forEach((btn) =>
+    btn.addEventListener('click', () => apply(btn.dataset.templateAppend, 'append')));
+}
+
+/* ================= Knowledge base ================= */
+let editingKbId = '';
+
+function viewKnowledge() {
+  const kb = knowledge();
+  const editing = kb.find((item) => item.id === editingKbId) || null;
+  return `
+  <p class="eyebrow">Knowledge</p>
+  <h2>Approved answers only</h2>
+  <p class="lead">Your twin answers client questions from this list. Anything not covered here is
+  saved as an open question for follow-up — never guessed, and pricing is never shared in meetings.</p>
+  <div style="height:24px"></div>
+  <section class="split wide-left">
+    <div>
+      <h3>Answers (${kb.length})</h3>
+      <div style="height:14px"></div>
+      ${kb.length ? `<div class="item-list">${kb.map((item) => `
+        <article class="item">
+          <h3>${esc(item.q)}</h3>
+          <p>${nl2br(item.a)}</p>
+          ${item.tags ? `<p class="small-text">Keywords: ${esc(item.tags)}</p>` : ''}
+          <div class="item-actions">
+            <button class="btn small ghost" type="button" data-edit-kb="${esc(item.id)}">Edit</button>
+            <button class="link-btn danger" type="button" data-delete-kb="${esc(item.id)}">Delete</button>
+          </div>
+        </article>`).join('')}</div>`
+      : `<div class="empty"><b>No answers yet</b>Add your first approved answer, or restore the starter set from Settings import.</div>`}
+    </div>
+    <form class="panel" id="kb-form">
+      <h3>${editing ? 'Edit answer' : 'Add answer'}</h3>
+      <label for="k-q">Client question</label>
+      <input id="k-q" required placeholder="e.g. Do you work with small businesses?"
+        value="${esc(editing ? editing.q : '')}" autocomplete="off">
+      <label for="k-a">Approved answer</label>
+      <textarea id="k-a" required placeholder="Write the exact answer your twin may give.">${esc(editing ? editing.a : '')}</textarea>
+      <label for="k-tags">Keywords</label>
+      <input id="k-tags" placeholder="small business startup local shop" value="${esc(editing ? editing.tags || '' : '')}" autocomplete="off">
+      <p class="hint">Keywords help match differently-worded questions.</p>
+      <div class="form-actions">
+        <button class="btn" type="submit">${editing ? 'Save changes' : 'Add answer'}</button>
+        ${editing ? '<button class="btn ghost" type="button" id="cancel-kb-edit">Cancel</button>' : ''}
+      </div>
+    </form>
+  </section>`;
+}
+
+function bindKnowledge() {
+  document.querySelectorAll('[data-edit-kb]').forEach((btn) => btn.addEventListener('click', () => {
+    editingKbId = btn.dataset.editKb;
+    render();
+    document.querySelector('#k-q')?.focus();
+  }));
+  document.querySelectorAll('[data-delete-kb]').forEach((btn) => btn.addEventListener('click', () => {
+    if (!confirm('Delete this approved answer?')) return;
+    store.set('kb', knowledge().filter((item) => item.id !== btn.dataset.deleteKb));
+    if (editingKbId === btn.dataset.deleteKb) editingKbId = '';
+    say('Answer deleted');
+    render();
+  }));
+  document.querySelector('#cancel-kb-edit')?.addEventListener('click', () => { editingKbId = ''; render(); });
+  document.querySelector('#kb-form')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const data = {
+      q: document.querySelector('#k-q').value.trim(),
+      a: document.querySelector('#k-a').value.trim(),
+      tags: document.querySelector('#k-tags').value.trim()
+    };
+    if (!data.q || !data.a) { say('Add both the question and the approved answer'); return; }
+    let kb = knowledge();
+    if (editingKbId) {
+      kb = kb.map((item) => item.id === editingKbId ? { ...item, ...data } : item);
+      editingKbId = '';
+      say('Answer updated');
+    } else {
+      kb.push({ id: uid(), ...data });
+      say('Answer added');
+    }
+    store.set('kb', kb);
+    render();
+  });
+}
+
+/* ================= Render queue ================= */
+let renderTimer = null;
+
+function viewRender() {
+  const script = store.get('script', '');
+  const jobs = [...renders()].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  return `
+  <p class="eyebrow">Render</p>
+  <h2>Render &amp; share</h2>
+  <p class="lead">Turn an approved script into a labelled studio video. Jobs run locally in this
+  preview; the production render provider is connected only after approval.</p>
+  <div style="height:24px"></div>
+  ${consentNotice()}
+  <section class="panel">
+    <h3>New render job</h3>
+    <p class="mut">Script: ${script.length} characters${script.trim() ? '' : ' — write a script first'}.
+    Every render carries the on-screen AI disclosure.</p>
+    <div class="progress" role="progressbar" aria-label="Render progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="render-progress">
+      <i id="render-bar" style="width:0%"></i>
+    </div>
+    <p id="render-status" aria-live="polite">Ready.</p>
+    <div class="form-actions">
+      <button class="btn" type="button" id="start-render" ${script.trim() ? '' : 'disabled'}>Create render job</button>
+      <button class="btn ghost" type="button" id="cancel-render" disabled>Cancel</button>
+      <a class="btn ghost" href="#/script">Edit script</a>
+    </div>
+  </section>
+  <section class="section" style="margin-top:40px">
+    <div class="item-head"><h3>Render history (${jobs.length})</h3>
+      ${jobs.length ? '<button class="link-btn danger" type="button" id="clear-renders">Clear history</button>' : ''}</div>
+    <div style="height:14px"></div>
+    ${jobs.length ? `<div class="item-list">${jobs.map((job) => `
+      <article class="item">
+        <div class="item-head"><h3>${esc(job.title || 'Studio render')}</h3>
+        <span class="pill ${job.status === 'ready' ? 'ok' : 'bad'}">${job.status === 'ready' ? 'Ready · Disclosed' : 'Cancelled'}</span></div>
+        <p>${esc((job.scriptPreview || '').slice(0, 200))}</p>
+        <p class="small-text">${esc(fmtDate(job.createdAt))} · ${Number(job.chars) || 0} characters</p>
+        <div class="item-actions">
+          <button class="link-btn danger" type="button" data-delete-render="${esc(job.id)}">Delete</button>
+        </div>
+      </article>`).join('')}</div>`
+    : `<div class="empty"><b>No renders yet</b>Approve a script, then create your first render job.</div>`}
+  </section>`;
+}
+
+function bindRender() {
+  const startBtn = document.querySelector('#start-render');
+  const cancelBtn = document.querySelector('#cancel-render');
+  const bar = document.querySelector('#render-bar');
+  const progress = document.querySelector('#render-progress');
+  const status = document.querySelector('#render-status');
+  if (!startBtn) return;
+  let job = null;
+  const finish = (state) => {
+    clearInterval(renderTimer);
+    renderTimer = null;
+    if (job) {
+      const list = renders();
+      list.push({ ...job, status: state });
+      store.set('renders', list);
+      job = null;
+    }
+    render();
+    say(state === 'ready' ? 'Render ready — disclosure included' : 'Render cancelled');
+  };
+  startBtn.addEventListener('click', () => {
+    if (!consentActive()) { say('Complete consent before rendering'); location.hash = '#/onboarding'; return; }
+    const script = store.get('script', '');
+    job = {
+      id: uid(), title: 'Studio render', chars: script.length,
+      scriptPreview: script.slice(0, 220), createdAt: nowISO()
+    };
+    startBtn.disabled = true;
+    cancelBtn.disabled = false;
+    let pct = 0;
+    const stages = ['Preparing disclosed preview', 'Applying voice and lip-sync', 'Adding provenance label', 'Finalising'];
+    renderTimer = setInterval(() => {
+      pct += 10;
+      bar.style.width = pct + '%';
+      progress.setAttribute('aria-valuenow', String(pct));
+      status.textContent = `${stages[Math.min(stages.length - 1, Math.floor(pct / 30))]}… ${pct}%`;
+      if (pct >= 100) finish('ready');
+    }, 320);
+  });
+  cancelBtn.addEventListener('click', () => finish('cancelled'));
+  document.querySelector('#clear-renders')?.addEventListener('click', () => {
+    if (!confirm('Clear all render history?')) return;
+    store.set('renders', []);
+    render();
+  });
+  document.querySelectorAll('[data-delete-render]').forEach((btn) => btn.addEventListener('click', () => {
+    store.set('renders', renders().filter((j) => j.id !== btn.dataset.deleteRender));
+    render();
+  }));
+}
+
+/* ================= Settings ================= */
+function exportData() {
+  const data = {};
+  Object.keys(localStorage)
+    .filter((k) => k.startsWith('twin-'))
+    .forEach((k) => { data[k.slice(5)] = store.get(k.slice(5), null); });
+  return { app: 'viswatra-ai-twin', version: 1, exportedAt: nowISO(), data };
+}
+
+function viewSettings() {
+  const p = profile();
+  const consentAt = store.get('consentAt', '');
+  return `
+  <p class="eyebrow">Settings</p>
+  <h2>Settings, provenance &amp; control</h2>
+  <p class="lead">Your data stays in this browser. Export it, import it on another device,
+  or revoke consent and delete everything at any time.</p>
+  <div style="height:24px"></div>
+  <section class="grid">
+    <article class="card">
+      <h3>Consent</h3>
+      <p>${consentActive()
+        ? `Active for ${esc(displayName())}${p.role ? ' · ' + esc(p.role) : ''}${consentAt ? ' since ' + esc(fmtDate(consentAt)) : ''}. Languages: ${esc((p.languages || ['English']).join(', '))}.`
+        : 'Not saved yet. Your twin cannot attend meetings without consent.'}</p>
+      <div class="item-actions">
+        <a class="btn small ghost" href="#/onboarding">${consentActive() ? 'Update consent' : 'Complete consent'}</a>
+      </div>
+    </article>
+    <article class="card">
+      <h3>Provenance</h3>
+      <p>Every meeting and render carries persistent on-screen disclosure, with C2PA-ready
+      provenance metadata when the production render provider is connected.</p>
+      <span class="pill gold">Persistent on-screen</span>
+    </article>
+    <article class="card">
+      <h3>Blocked uses</h3>
+      <p>Impersonation, job interviews, undisclosed calls, and third-party likeness without
+      consent are blocked by policy — in the product, not just in writing.</p>
+      <span class="pill navy">Always blocked</span>
+    </article>
+  </section>
+
+  <section class="split section" style="margin-top:36px">
+    <div class="panel">
+      <h3>Your data</h3>
+      <p class="mut">Meetings: ${meetings().length} · Notes: ${notes().length} ·
+      Knowledge answers: ${knowledge().length} · Renders: ${renders().length}</p>
+      <div class="form-actions">
+        <button class="btn" type="button" id="export-data">Export JSON</button>
+        <label class="btn ghost" for="import-data" style="margin:0;cursor:pointer">Import JSON</label>
+        <input id="import-data" type="file" accept="application/json,.json" class="skip" aria-label="Import JSON file">
+        <button class="btn ghost" type="button" id="export-notes-settings">Export notes .md</button>
+      </div>
+      <p class="hint">Import replaces current local data with the file contents.</p>
+    </div>
+    <div class="panel">
+      <h3>Revoke &amp; delete</h3>
+      <p class="mut">Revoking consent stops your twin immediately and deletes profile, meetings,
+      notes, script, knowledge and renders stored in this browser. This cannot be undone.</p>
+      <div class="form-actions">
+        <button class="btn danger" type="button" id="revoke">Revoke consent &amp; delete all data</button>
+      </div>
+    </div>
+  </section>`;
+}
+
+function bindSettings() {
+  document.querySelector('#export-data')?.addEventListener('click', () => {
+    download('viswatra-ai-twin-data.json', JSON.stringify(exportData(), null, 2), 'application/json');
+    say('Data exported');
+  });
+  document.querySelector('#export-notes-settings')?.addEventListener('click', () => {
+    download('viswatra-ai-twin-notes.md', notesMarkdown(notes()), 'text/markdown;charset=utf-8');
+    say('Notes exported');
+  });
+  const importInput = document.querySelector('#import-data');
+  importInput?.addEventListener('change', async () => {
+    const file = importInput.files && importInput.files[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      const data = parsed && parsed.data && typeof parsed.data === 'object' ? parsed.data : null;
+      if (!data) throw new Error('bad format');
+      if (!confirm('Replace current local data with the imported file?')) return;
+      Object.keys(localStorage).filter((k) => k.startsWith('twin-'))
+        .forEach((k) => localStorage.removeItem(k));
+      Object.entries(data).forEach(([key, value]) => store.set(key, value));
+      editingNoteId = ''; editingKbId = '';
+      say('Data imported');
+      render();
+    } catch {
+      say('Import failed — choose a valid AI Twin JSON export');
+    } finally {
+      importInput.value = '';
+    }
+  });
+  document.querySelector('#revoke')?.addEventListener('click', () => {
+    if (!confirm('Revoke consent and delete all AI Twin data in this browser?')) return;
+    Object.keys(localStorage).filter((k) => k.startsWith('twin-'))
+      .forEach((k) => localStorage.removeItem(k));
+    store.set('kb', []);
+    store.set('consent', false);
+    editingNoteId = ''; editingKbId = '';
+    liveState = { status: 'idle', meetingId: '', log: [] };
+    say('Consent revoked and local data deleted');
+    render();
+  });
+}
+
+/* ================= 404 & router ================= */
+function viewNotFound() {
+  return `
+  <p class="eyebrow">404</p>
+  <h2>Page not found</h2>
+  <p class="lead">This page does not exist. Your twin, meetings and notes are safe in the Studio.</p>
+  <div class="actions">
+    <a class="btn" href="#/">Go to Overview</a>
+    <a class="btn ghost" href="#/studio">Open Studio</a>
+  </div>`;
+}
+
+const ROUTES = {
+  '/': { view: viewLanding, title: 'Viswatra AI Twin — Disclosed AI Avatar' },
+  '/onboarding': { view: viewOnboarding, bind: bindOnboarding, title: 'Consent — Viswatra AI Twin' },
+  '/studio': { view: viewStudio, title: 'Studio — Viswatra AI Twin' },
+  '/meeting': { view: viewMeeting, bind: bindMeeting, title: 'Meetings — Viswatra AI Twin' },
+  '/live': { view: viewLive, bind: bindLive, title: 'Live session — Viswatra AI Twin' },
+  '/notes': { view: viewNotes, bind: bindNotes, title: 'Notes — Viswatra AI Twin' },
+  '/script': { view: viewScript, bind: bindScript, title: 'Script — Viswatra AI Twin' },
+  '/knowledge': { view: viewKnowledge, bind: bindKnowledge, title: 'Knowledge — Viswatra AI Twin' },
+  '/render': { view: viewRender, bind: bindRender, title: 'Render — Viswatra AI Twin' },
+  '/settings': { view: viewSettings, bind: bindSettings, title: 'Settings — Viswatra AI Twin' }
+};
+
+function render() {
+  clearInterval(renderTimer);
+  renderTimer = null;
+  const route = location.hash.replace(/^#/, '') || '/';
+  const entry = ROUTES[route];
+  main.innerHTML = entry ? entry.view() : viewNotFound();
+  document.title = entry ? entry.title : 'Page not found — Viswatra AI Twin';
+  document.querySelectorAll('nav a').forEach((a) => {
+    const active = a.getAttribute('href') === '#' + route;
+    a.classList.toggle('active', active);
+    if (active) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
+  });
+  const nav = document.querySelector('#nav');
+  const menu = document.querySelector('.menu');
+  nav.classList.remove('open');
+  menu.setAttribute('aria-expanded', 'false');
+  menu.setAttribute('aria-label', 'Open menu');
+  if (entry && entry.bind) entry.bind();
+  window.scrollTo({ top: 0 });
+}
+
+const menuButton = document.querySelector('.menu');
+menuButton.addEventListener('click', () => {
+  const nav = document.querySelector('#nav');
+  const open = nav.classList.toggle('open');
+  menuButton.setAttribute('aria-expanded', String(open));
+  menuButton.setAttribute('aria-label', open ? 'Close menu' : 'Open menu');
+});
+
+window.addEventListener('hashchange', render);
+render();
