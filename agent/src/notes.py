@@ -1,20 +1,126 @@
 """Structured session notes: attendees, Q&A, requirements, actions, follow-ups.
 
-Written as JSON (machine) + Markdown (human) after every session. This is the
-record the human team acts on - pricing and commitments happen from here, in
-writing, never live from the twin.
+Privacy rules (audit P0/P1):
+- Encryption at rest: with a key, notes are written ONLY as AES-256-GCM
+  ciphertext (``.json.enc`` / ``.md.enc``); no plaintext copy is left.
+  ``require_encryption=True`` (live default) refuses to write plaintext
+  when no key is configured - fail closed, never silently downgrade.
+- Retention: ``purge_expired`` deletes note files older than the retention
+  window; the runtime runs it at every session finish.
+- Minimisation: government-ID / payment-card shaped numbers are redacted
+  before they can enter notes.
+- Files are owner-only (0600) in an owner-only directory (0700), and the
+  session id can never escape the notes directory.
 """
 from __future__ import annotations
 
+import base64
 import json
+import os
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+ENCRYPTION_ALG = "AES-256-GCM"
+DEFAULT_RETENTION_DAYS = 30
+
+
+class NotesError(RuntimeError):
+    pass
+
 
 def _now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# Aadhaar-shaped (4-4-4 digits), card-shaped (13-19 digits with separators),
+# and long digit runs. Contact details the client asks us to use (email,
+# phone) are kept - they are the follow-up channel; identity/payment
+# numbers never are.
+_SENSITIVE = [
+    re.compile(r"\b\d{4}[ -]\d{4}[ -]\d{4}\b"),
+    re.compile(r"\b(?:\d[ -]?){13,19}\b"),
+]
+
+
+def redact_sensitive(text: str) -> str:
+    out = text or ""
+    for pattern in _SENSITIVE:
+        out = pattern.sub("[redacted]", out)
+    return out
+
+
+def load_encryption_key(raw: str) -> bytes:
+    """Decode a base64 32-byte key; raise NotesError on anything else."""
+    try:
+        key = base64.b64decode((raw or "").strip(), validate=True)
+    except Exception as exc:
+        raise NotesError("NOTES_ENCRYPTION_KEY must be base64") from exc
+    if len(key) != 32:
+        raise NotesError(
+            f"NOTES_ENCRYPTION_KEY must decode to 32 bytes, got {len(key)}")
+    return key
+
+
+def _encrypt(key: bytes, plaintext: str, associated: str) -> str:
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError as exc:
+        raise NotesError(
+            "cryptography package required for encrypted notes; "
+            "refusing to write plaintext instead") from exc
+    nonce = os.urandom(12)
+    ciphertext = AESGCM(key).encrypt(
+        nonce, plaintext.encode("utf-8"), associated.encode("utf-8"))
+    return json.dumps({
+        "alg": ENCRYPTION_ALG, "version": 1,
+        "nonce": base64.b64encode(nonce).decode(),
+        "ciphertext": base64.b64encode(ciphertext).decode(),
+    }, indent=2)
+
+
+def decrypt_notes_text(envelope: str, key: bytes, associated: str) -> str:
+    """Decrypt one ``.enc`` envelope; tampering/wrong key raises NotesError."""
+    try:
+        data = json.loads(envelope)
+        if data.get("alg") != ENCRYPTION_ALG or data.get("version") != 1:
+            raise NotesError("Unknown notes encryption envelope")
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        plaintext = AESGCM(key).decrypt(
+            base64.b64decode(data["nonce"]),
+            base64.b64decode(data["ciphertext"]),
+            associated.encode("utf-8"))
+        return plaintext.decode("utf-8")
+    except NotesError:
+        raise
+    except Exception as exc:
+        raise NotesError("Notes decryption failed (wrong key or tampered file)") from exc
+
+
+def purge_expired(directory, retention_days=DEFAULT_RETENTION_DAYS, now=None) -> list:
+    """Delete note files older than retention. Returns deleted paths.
+
+    Only files this module writes (``*.json``, ``*.md``, ``*.enc``) are
+    touched; the ledger/consent stores in the same directory are kept.
+    """
+    if retention_days <= 0:
+        raise NotesError("retention_days must be positive")
+    directory = Path(directory)
+    if not directory.exists():
+        return []
+    cutoff = (now if now is not None else time.time()) - retention_days * 86400
+    deleted = []
+    for path in sorted(directory.iterdir()):
+        if not path.is_file() or path.suffix not in (".json", ".md", ".enc"):
+            continue
+        if path.name in ("usage-ledger.json", "consent.json"):
+            continue
+        if path.stat().st_mtime < cutoff:
+            path.unlink()
+            deleted.append(path)
+    return deleted
 
 
 @dataclass
@@ -27,27 +133,32 @@ class SessionNotes:
     started_at: str = field(default_factory=_now)
     ended_at: str = ""
     disclosure_given: bool = False
+    consent_scope: str = ""       # scopes verified server-side, e.g. "meeting,notes"
     qa: list = field(default_factory=list)            # {question, answer, source}
     requirements: list = field(default_factory=list)  # strings
     action_items: list = field(default_factory=list)  # {task, owner, due}
     follow_ups: list = field(default_factory=list)    # open questions owed an answer
     latency_summary: dict = field(default_factory=dict)
     minutes_used: float = 0.0
+    retention_days: int = DEFAULT_RETENTION_DAYS
 
     def add_qa(self, question, answer, source="knowledge"):
-        self.qa.append({"question": question.strip(), "answer": answer.strip(), "source": source})
+        self.qa.append({"question": redact_sensitive(question.strip()),
+                        "answer": redact_sensitive(answer.strip()),
+                        "source": source})
 
     def add_requirement(self, text):
-        text = text.strip()
+        text = redact_sensitive(text.strip())
         if text and text not in self.requirements:
             self.requirements.append(text)
 
     def add_action(self, task, owner="team", due=""):
         if task.strip():
-            self.action_items.append({"task": task.strip(), "owner": owner, "due": due})
+            self.action_items.append(
+                {"task": redact_sensitive(task.strip()), "owner": owner, "due": due})
 
     def add_follow_up(self, question):
-        question = question.strip()
+        question = redact_sensitive(question.strip())
         if question and question not in self.follow_ups:
             self.follow_ups.append(question)
 
@@ -64,10 +175,12 @@ class SessionNotes:
             "client": self.client, "goal": self.goal,
             "attendees": self.attendees, "started_at": self.started_at,
             "ended_at": self.ended_at, "disclosure_given": self.disclosure_given,
+            "consent_scope": self.consent_scope,
             "qa": self.qa, "requirements": self.requirements,
             "action_items": self.action_items, "follow_ups": self.follow_ups,
             "latency_summary": self.latency_summary,
             "minutes_used": self.minutes_used,
+            "retention_days": self.retention_days,
         }
 
     def to_markdown(self) -> str:
@@ -78,8 +191,10 @@ class SessionNotes:
             f"- Started: {self.started_at}  Ended: {self.ended_at or 'in progress'}",
             f"- Attendees: {', '.join(self.attendees) or 'not recorded'}",
             f"- AI disclosure given: {'yes' if self.disclosure_given else 'NO - check recording'}",
+            f"- Consent scopes verified: {self.consent_scope or 'not recorded'}",
             f"- Goal: {self.goal or 'not recorded'}",
             f"- Minutes used: {self.minutes_used}",
+            f"- Retention: delete after {self.retention_days} days",
             "", "## Requirements", "",
         ]
         lines += [f"- {r}" for r in self.requirements] or ["- None captured"]
@@ -99,12 +214,38 @@ class SessionNotes:
             lines += ["", "## Latency", "", f"```json\n{json.dumps(self.latency_summary, indent=2)}\n```"]
         return "\n".join(lines) + "\n"
 
-    def write(self, directory):
+    def write(self, directory, encryption_key=None, require_encryption=False):
+        """Write JSON + Markdown notes, encrypted when a key is given.
+
+        With ``require_encryption`` and no key, raises NotesError and
+        writes nothing (live sessions must never fall back to plaintext).
+        """
+        if require_encryption and not encryption_key:
+            raise NotesError(
+                "NOTES_ENCRYPTION_KEY is required for live notes; "
+                "refusing to write plaintext meeting notes")
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
-        safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", self.session_id).strip("-") or "session"
-        json_path = directory / f"{safe}.json"
-        md_path = directory / f"{safe}.md"
-        json_path.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
-        md_path.write_text(self.to_markdown(), encoding="utf-8")
-        return json_path, md_path
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", self.session_id).strip("-.") or "session"
+        json_text = json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
+        md_text = self.to_markdown()
+        written = []
+        for suffix, text in ((".json", json_text), (".md", md_text)):
+            if encryption_key:
+                path = directory / f"{safe}{suffix}.enc"
+                payload = _encrypt(encryption_key, text, f"{safe}{suffix}")
+            else:
+                path = directory / f"{safe}{suffix}"
+                payload = text
+            if path.resolve().parent != directory.resolve():
+                raise NotesError("Notes path escapes the notes directory")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            os.chmod(path, 0o600)
+            written.append(path)
+        return tuple(written)

@@ -14,6 +14,7 @@ class TestConfig(unittest.TestCase):
         missing = Config.from_env({}).missing_for_live()
         self.assertIn("SIMLI_API_KEY", missing)
         self.assertIn("LIVEKIT_URL", missing)
+        self.assertIn("NOTES_ENCRYPTION_KEY", missing)
         with self.assertRaises(ConfigError):
             Config.from_env({}).require_live()
 
@@ -22,6 +23,9 @@ class TestConfig(unittest.TestCase):
             "LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET",
             "SIMLI_API_KEY", "SIMLI_FACE_ID", "DEEPGRAM_API_KEY",
             "CARTESIA_API_KEY", "CARTESIA_VOICE_ID", "LLM_API_KEY"]}
+        env["LIVEKIT_URL"] = "wss://example.livekit.cloud"
+        import base64
+        env["NOTES_ENCRYPTION_KEY"] = base64.b64encode(b"k" * 32).decode()
         Config.from_env(env).require_live()  # no raise
 
     def test_invalid_caps_rejected(self):

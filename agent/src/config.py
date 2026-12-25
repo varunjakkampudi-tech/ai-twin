@@ -9,6 +9,17 @@ class ConfigError(RuntimeError):
     """Raised when required configuration is missing or invalid."""
 
 
+def _bool(env, name, default):
+    raw = (env.get(name) or "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ConfigError(f"{name} must be true/false, got {raw!r}")
+
+
 def _int(env, name, default):
     raw = env.get(name, "").strip()
     if not raw:
@@ -45,6 +56,12 @@ class Config:
     max_monthly_minutes: int = 200
     latency_budget_ms: int = 1000
     sessions_dir: str = "sessions"
+    # Server-side consent (fail closed) + encrypted notes with retention.
+    consent_required: bool = True
+    consent_store_path: str = ""      # default: <sessions_dir>/consent.json
+    consent_subject: str = ""         # operator-set subject for this deployment
+    notes_encryption_key: str = ""    # base64 32-byte key; required live
+    notes_retention_days: int = 30
 
     @classmethod
     def from_env(cls, env=None) -> "Config":
@@ -73,9 +90,24 @@ class Config:
             max_monthly_minutes=_int(env, "MAX_MONTHLY_MINUTES", 200),
             latency_budget_ms=_int(env, "LATENCY_BUDGET_MS", 1000),
             sessions_dir=get("SESSIONS_DIR", "sessions"),
+            consent_required=_bool(env, "CONSENT_REQUIRED", True),
+            consent_store_path=get("CONSENT_STORE_PATH"),
+            consent_subject=get("CONSENT_SUBJECT"),
+            notes_encryption_key=get("NOTES_ENCRYPTION_KEY"),
+            notes_retention_days=_int(env, "NOTES_RETENTION_DAYS", 30),
         )
         if cfg.max_session_minutes > cfg.max_monthly_minutes:
             raise ConfigError("MAX_SESSION_MINUTES cannot exceed MAX_MONTHLY_MINUTES")
+        if cfg.notes_retention_days > 365:
+            raise ConfigError("NOTES_RETENTION_DAYS cannot exceed 365")
+        unknown = [l for l in cfg.languages if l not in ("en", "te", "hi")]
+        if unknown:
+            raise ConfigError(f"Unsupported TWIN_LANGUAGES: {', '.join(unknown)} "
+                              "(supported: en, te, hi)")
+        if cfg.llm_base_url and not cfg.llm_base_url.startswith("https://"):
+            raise ConfigError("LLM_BASE_URL must be https:// (keys in transit)")
+        if cfg.livekit_url and not cfg.livekit_url.startswith(("wss://", "https://")):
+            raise ConfigError("LIVEKIT_URL must be wss:// or https://")
         return cfg
 
     def missing_for_live(self) -> list:
@@ -90,10 +122,17 @@ class Config:
             "CARTESIA_API_KEY": self.cartesia_api_key,
             "CARTESIA_VOICE_ID": self.cartesia_voice_id,
             "LLM_API_KEY": self.llm_api_key,
+            "NOTES_ENCRYPTION_KEY": self.notes_encryption_key,
         }
         return [name for name, value in required.items() if not value]
 
     def require_live(self) -> None:
+        if self.notes_encryption_key:
+            from .notes import NotesError, load_encryption_key
+            try:
+                load_encryption_key(self.notes_encryption_key)
+            except NotesError as exc:
+                raise ConfigError(str(exc)) from exc
         missing = self.missing_for_live()
         if missing:
             raise ConfigError(

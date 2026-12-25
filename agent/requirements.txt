@@ -1,3 +1,5 @@
+# Pinned exactly (audit P1): upgrades are deliberate, reviewed changes.
 # Mirror of pyproject.toml dependencies for pip users.
-livekit-agents[simli,deepgram,cartesia,openai,silero,turn-detector]~=1.8
-python-dotenv>=1.0
+livekit-agents[simli,deepgram,cartesia,openai,silero,turn-detector]==1.8.13
+cryptography==51.0.1
+python-dotenv==1.2.4

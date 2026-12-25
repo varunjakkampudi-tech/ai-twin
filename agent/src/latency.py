@@ -2,10 +2,15 @@
 
 Stages (ms, measured from end of user speech):
   stt_final -> llm_first_token -> tts_first_audio -> avatar_first_frame
-Total is avatar_first_frame when present, else the latest stage seen.
+
+Honesty rule (audit P0): a turn counts ONLY when every stage is present,
+finite and non-decreasing. Partial turns never produce a total, never enter
+median/p95, and make the gate verdict NOT_MEASURED - a fast STT stage must
+not masquerade as a fast end-to-end response.
 """
 from __future__ import annotations
 
+import math
 import statistics
 from dataclasses import dataclass, field
 
@@ -20,18 +25,36 @@ class TurnLatency:
     avatar_first_frame: float = None
 
     def __post_init__(self):
+        previous = None
         for stage in STAGES:
             value = getattr(self, stage)
-            if value is not None and value < 0:
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value):
+                raise ValueError(f"{stage} must be a finite number")
+            if value < 0:
                 raise ValueError(f"{stage} cannot be negative")
+            if previous is not None and value < previous:
+                raise ValueError(
+                    f"{stage} ({value}) is before the previous stage ({previous}); "
+                    "stage timings must be non-decreasing")
+            previous = value
+
+    @property
+    def complete(self) -> bool:
+        return all(getattr(self, stage) is not None for stage in STAGES)
+
+    @property
+    def missing_stages(self) -> tuple:
+        return tuple(s for s in STAGES if getattr(self, s) is None)
 
     @property
     def total_ms(self):
-        for stage in reversed(STAGES):
-            value = getattr(self, stage)
-            if value is not None:
-                return float(value)
-        return None
+        """End-to-end total, or None unless the turn is complete."""
+        if not self.complete:
+            return None
+        return float(self.avatar_first_frame)
 
     def within_budget(self, budget_ms=1000) -> bool:
         total = self.total_ms
@@ -44,11 +67,21 @@ class LatencyTracker:
     turns: list = field(default_factory=list)
 
     def record(self, turn: TurnLatency) -> TurnLatency:
+        if not isinstance(turn, TurnLatency):
+            raise TypeError("record() needs a TurnLatency")
         self.turns.append(turn)
         return turn
 
+    @property
+    def complete_turns(self) -> list:
+        return [t for t in self.turns if t.complete]
+
+    @property
+    def incomplete_turns(self) -> int:
+        return len(self.turns) - len(self.complete_turns)
+
     def _totals(self):
-        return sorted(t.total_ms for t in self.turns if t.total_ms is not None)
+        return sorted(t.total_ms for t in self.complete_turns)
 
     @staticmethod
     def _percentile(sorted_values, pct):
@@ -64,17 +97,19 @@ class LatencyTracker:
 
     def summary(self) -> dict:
         totals = self._totals()
+        base = {"turns": len(totals), "recorded_turns": len(self.turns),
+                "incomplete_turns": self.incomplete_turns,
+                "budget_ms": self.budget_ms}
         if not totals:
-            return {"turns": 0, "budget_ms": self.budget_ms}
+            return base
         within = sum(1 for t in totals if t <= self.budget_ms)
-        stage_medians = {}
-        for stage in STAGES:
-            values = [getattr(t, stage) for t in self.turns if getattr(t, stage) is not None]
-            if values:
-                stage_medians[stage] = round(statistics.median(values), 1)
+        stage_medians = {
+            stage: round(statistics.median(
+                [getattr(t, stage) for t in self.complete_turns]), 1)
+            for stage in STAGES
+        }
         return {
-            "turns": len(totals),
-            "budget_ms": self.budget_ms,
+            **base,
             "median_ms": round(statistics.median(totals), 1),
             "p95_ms": round(self._percentile(totals, 95), 1),
             "min_ms": totals[0],
@@ -83,13 +118,23 @@ class LatencyTracker:
             "stage_medians_ms": stage_medians,
         }
 
-
     def gate_verdict(self, min_turns=30, median_max=1000, p95_max=1800) -> dict:
-        """Honest gate verdict: too few turns = NOT_MEASURED, never PASS."""
+        """Honest gate verdict.
+
+        NOT_MEASURED when there are too few COMPLETE turns or when ANY
+        recorded turn is incomplete (missing stage = unmeasured pipeline,
+        never a PASS). PASS/FAIL only on complete evidence.
+        """
         totals = self._totals()
+        if self.incomplete_turns:
+            return {"status": "NOT_MEASURED", "turns": len(totals),
+                    "incomplete_turns": self.incomplete_turns,
+                    "needed": min_turns,
+                    "reason": "incomplete turns (missing latency stages)"}
         if len(totals) < min_turns:
             return {"status": "NOT_MEASURED", "turns": len(totals),
-                    "needed": min_turns}
+                    "incomplete_turns": 0, "needed": min_turns,
+                    "reason": "too few complete turns"}
         summ = self.summary()
         ok = summ["median_ms"] <= median_max and summ["p95_ms"] <= p95_max
         return {"status": "PASS" if ok else "FAIL", **summ}

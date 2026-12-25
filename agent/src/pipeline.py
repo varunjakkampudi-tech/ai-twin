@@ -1,16 +1,18 @@
 """LiveKit Agents wiring (adapter layer).
 
 Vendor imports are lazy so unit tests and config checks run with no SDK
-installed and no keys. API shapes verified 2026-12-24 against official
-LiveKit docs (see agent/README.md "Sources"):
+installed and no keys. API shapes verified against official LiveKit docs:
   - AgentServer + @server.rtc_session(agent_name=...)
   - AgentSession(stt=deepgram.STT(...), llm=openai.LLM(...), tts=cartesia.TTS(...))
-  - simli.AvatarSession(simli_config=simli.SimliConfig(api_key=..., face_id=...))
-    then await avatar.start(session, room=ctx.room) BEFORE session.start(...)
-TODO(confirm with real keys): event names for transcript/metrics hooks and
-Agent.on_user_turn_completed / StopResponse behaviour on the installed
-livekit-agents 1.8.x - hooks below are defensive (getattr-guarded) so a
-renamed event degrades to "no notes hook", never a crashed meeting.
+  - simli.AvatarSession(...) then await avatar.start(session, room=ctx.room)
+    BEFORE session.start(...)
+  - Agent.tts_node(text, model_settings) is the last text stage before
+    synthesis; overriding it intercepts ALL generated speech (LLM and
+    canned) before TTS. Verified 2026-12-25, docs.livekit.io/agents/logic/nodes
+TODO(confirm with real keys): on_user_turn_completed / StopResponse and
+session shutdown method names on the installed livekit-agents 1.8.13 -
+hooks are defensive so a renamed event degrades safely, never silently
+skips a guardrail: tts_node interception does not depend on them.
 """
 from __future__ import annotations
 
@@ -20,34 +22,74 @@ import uuid
 from pathlib import Path
 
 from .config import Config
+from .consent import ConsentError, ConsentStore
 from .cost import CostCapExceeded, CostGuard
-from .guardrails import check_input, check_output
+from .guardrails import (CONSENT_REPLY, check_input, intercept_text_stream,
+                         sanitize_output)
 from .knowledge import KnowledgeBase
 from .latency import LatencyTracker
-from .notes import SessionNotes
-from .prompt import build_system_prompt, greeting
+from .notes import (SessionNotes, load_encryption_key, purge_expired)
 
 log = logging.getLogger("ai-twin-agent")
 AGENT_DIR = Path(__file__).resolve().parent.parent
 
 
 class TwinRuntime:
-    """Per-session state shared by hooks: notes, latency, cost, guardrails."""
+    """Per-session state: consent, cost reservation, notes, latency, policy.
 
-    def __init__(self, config: Config, platform="", client="", goal=""):
+    ``start()`` must succeed before any paid provider is touched: it
+    verifies server-side consent (meeting + notes scopes) and atomically
+    reserves min(remaining monthly, session cap) minutes. ``finish()``
+    settles actual minutes, writes encrypted notes and purges expired ones.
+    """
+
+    def __init__(self, config: Config, platform="", client="", goal="",
+                 consent_subject=""):
         self.config = config
         self.kb = KnowledgeBase.load(AGENT_DIR / "knowledge.json")
         self.notes = SessionNotes(
-            session_id=datetime_id(), platform=platform, client=client, goal=goal
-        )
+            session_id=datetime_id(), platform=platform, client=client,
+            goal=goal, retention_days=config.notes_retention_days)
         self.latency = LatencyTracker(budget_ms=config.latency_budget_ms)
         self.cost = CostGuard(
             config.max_session_minutes,
             config.max_monthly_minutes,
             ledger_path=Path(config.sessions_dir) / "usage-ledger.json",
         )
+        self.consent_subject = consent_subject or config.consent_subject
+        store_path = config.consent_store_path or str(
+            Path(config.sessions_dir) / "consent.json")
+        self.consent_store = ConsentStore(store_path)
         self.started_monotonic = time.monotonic()
+        self._started = False
+        self._finished = False
         self._last_question = ""
+
+    # -- lifecycle --------------------------------------------------------
+    def start(self):
+        """Verify consent + reserve minutes. Raise before any paid call."""
+        if self.config.consent_required:
+            if not self.consent_subject:
+                raise ConsentError(
+                    "No consent subject for this session (participant metadata "
+                    "or CONSENT_SUBJECT); refusing to start")
+            for scope in ("meeting", "notes"):
+                self.consent_store.require(self.consent_subject, scope)
+            self.notes.consent_scope = "meeting,notes"
+        reservation = self.cost.reserve_session()
+        self._started = True
+        self.started_monotonic = time.monotonic()
+        log.info("Session reserved %.1f minutes (cap %.0f, monthly %.0f)",
+                 reservation.minutes, self.config.max_session_minutes,
+                 self.config.max_monthly_minutes)
+        return reservation
+
+    def check_live_limits(self) -> None:
+        """Per-turn gate: consent still active + inside reserved minutes."""
+        if self.config.consent_required and self.consent_subject:
+            for scope in ("meeting", "notes"):
+                self.consent_store.require(self.consent_subject, scope)
+        self.cost.check_session(self.elapsed_minutes())
 
     def system_prompt(self) -> str:
         return build_system_prompt(
@@ -56,8 +98,22 @@ class TwinRuntime:
         )
 
     def handle_user_text(self, text: str):
-        """Return a canned reply when policy/knowledge decides, else None (LLM)."""
+        """Return a canned reply when policy/knowledge decides, else None (LLM).
+
+        Consent revocation or cost-cap expiry returns a stop reply instead
+        of letting the LLM continue; the caller ends the session after it.
+        """
         self._last_question = (text or "").strip()
+        try:
+            self.check_live_limits()
+        except ConsentError as exc:
+            log.warning("Consent gate stopped session: %s", exc)
+            self.notes.add_follow_up("Session stopped: consent not active")
+            return CONSENT_REPLY
+        except CostCapExceeded as exc:
+            log.warning("Cost gate stopped session: %s", exc)
+            return ("We have reached the time limit for this session. "
+                    "The team will follow up in writing. Thank you.")
         result = check_input(text, self.config.display_name)
         if result.blocked:
             self.notes.add_qa(text, result.reply, source=f"policy:{result.category}")
@@ -66,28 +122,42 @@ class TwinRuntime:
             return result.reply
         match = self.kb.match(text)
         if match:
-            self.notes.add_qa(text, match.entry.answer, source="knowledge")
-            return match.entry.answer
-        return None  # LLM answers from prompt knowledge, or honest follow-up
+            safe = self.handle_agent_text(match.entry.answer)
+            self.notes.add_qa(text, safe, source="knowledge")
+            return safe
+        return None  # LLM answers; its speech is intercepted in tts_node
 
     def handle_agent_text(self, text: str) -> str:
-        result = check_output(text)
-        if result.blocked:
-            log.warning("Blocked generated output (%s); substituting policy reply", result.category)
-            return result.reply
-        return text
+        safe = sanitize_output(text, self.config.display_name)
+        if safe != text:
+            log.warning("Blocked generated output; substituting policy reply")
+        return safe
 
     def elapsed_minutes(self) -> float:
         return (time.monotonic() - self.started_monotonic) / 60.0
 
     def finish(self):
-        minutes = self.elapsed_minutes()
+        if self._finished:
+            return ()
+        self._finished = True
+        minutes = self.elapsed_minutes() if self._started else 0.0
         try:
-            self.cost.record_minutes(minutes)
+            if self._started:
+                self.cost.settle(minutes)
+            else:
+                self.cost.release_reservation()
         except CostCapExceeded as exc:
             log.warning("Cost cap at session end: %s", exc)
         self.notes.finish(self.latency.summary(), minutes)
-        paths = self.notes.write(self.config.sessions_dir)
+        key = (load_encryption_key(self.config.notes_encryption_key)
+               if self.config.notes_encryption_key else None)
+        paths = self.notes.write(
+            self.config.sessions_dir, encryption_key=key,
+            require_encryption=bool(key) or self._started)
+        deleted = purge_expired(self.config.sessions_dir,
+                                self.config.notes_retention_days)
+        if deleted:
+            log.info("Retention purge deleted %d expired note file(s)", len(deleted))
         log.info("Session notes written: %s", ", ".join(str(p) for p in paths))
         return paths
 
@@ -127,7 +197,7 @@ def build_agent_session(config: Config):
 
 
 def make_agent_class(runtime: TwinRuntime):
-    """Agent subclass with guardrail/knowledge short-circuit per user turn."""
+    """Agent subclass: policy short-circuit per turn + TTS interception."""
     from livekit.agents import Agent
 
     class TwinAgent(Agent):
@@ -136,10 +206,23 @@ def make_agent_class(runtime: TwinRuntime):
 
         async def on_enter(self):
             runtime.notes.disclosure_given = True
-            await self.session.say(greeting(runtime.config.display_name))
+            await self.session.say(
+                runtime.handle_agent_text(greeting(runtime.config.display_name)))
+
+        async def tts_node(self, text, model_settings):
+            """Intercept every generated sentence BEFORE synthesis.
+
+            Covers LLM speech and canned replies alike; a blocked sentence
+            is replaced by the policy reply and never reaches TTS.
+            """
+            safe_text = intercept_text_stream(
+                text, runtime.config.display_name)
+            async for frame in Agent.default.tts_node(
+                    self, safe_text, model_settings):
+                yield frame
 
         async def on_user_turn_completed(self, turn_ctx, new_message):
-            # TODO(confirm with real keys): exact signature/StopResponse on 1.8.x.
+            # TODO(confirm with real keys): exact signature/StopResponse on 1.8.13.
             text = getattr(new_message, "text_content", "") or ""
             canned = runtime.handle_user_text(text)
             if canned:
@@ -151,3 +234,24 @@ def make_agent_class(runtime: TwinRuntime):
                     log.warning("StopResponse unavailable; LLM may also reply - verify SDK version")
 
     return TwinAgent
+
+
+def consent_subject_from_participants(participants) -> str:
+    """Explicit consent subject from participant metadata, else "".
+
+    The meeting backend sets ``{"consent_subject": "<client-id>"}`` in the
+    participant token metadata after collecting consent. Identity/name are
+    never treated as consent.
+    """
+    import json
+    for participant in participants or []:
+        metadata = getattr(participant, "metadata", "") or ""
+        try:
+            data = json.loads(metadata) if isinstance(metadata, str) else metadata
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            subject = str(data.get("consent_subject") or "").strip()
+            if subject:
+                return subject
+    return ""
