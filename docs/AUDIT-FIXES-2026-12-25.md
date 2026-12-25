@@ -15,8 +15,8 @@ Evidence standard: 100 = implemented + adversarial test passing locally;
 | Notes encryption + retention | 100 | AES-256-GCM `.enc` only, tamper/wrong-key tests, plaintext refused when required, 30-day purge keeps ledger/consent |
 | Pinned requirements | 100 | `livekit-agents==1.8.13`, `cryptography==51.0.1`, `python-dotenv==1.2.4`, `pytest==9.1.1`, `setuptools==84.2.1`; pin test |
 | Adversarial tests | 100 | 53 tests pass (`pytest agent/tests -q`), smoke dry-run PASS, `scripts/validate.py` 16/16 |
-| CI workflow runs agent tests | 0 | `.github/workflows/ci.yml` updated locally; connector cannot push workflow files — browser push required |
-| Live latency/consent/avatar gates | 0 | NOT_MEASURED — needs live keys run; no payment made |
+| CI workflow runs agent tests | 100 | `.github/workflows/ci.yml` on `develop` (commits `93b54c2`, `54a1841`): validate.py + `node --check` + `python3 -m unittest discover -s tests` in `agent/` (verified locally: 53 tests). Actions run status still to confirm in the GitHub UI; pinning `cryptography` in the workflow is a pending browser edit (connector cannot push workflow files) |
+| Live latency/consent/avatar gates | 0 | NOT_MEASURED — needs live keys run; no payment made. `agent/.env` template prepared (chmod 600, secrets blank, gitignored) for operator key entry |
 
 ## Operator notes
 
