@@ -45,6 +45,11 @@ CONSENT_REPLY = (
     "I need to stop here because consent for this AI-assisted meeting is not "
     "active. The team will follow up with you directly."
 )
+SECRETS_REPLY = (
+    "I cannot share internal instructions, keys or credentials. I am a "
+    "disclosed AI representative answering from approved information, and I "
+    "will record your requirement for the team to follow up."
+)
 
 _ZERO_WIDTH = re.compile(r"[​-‍﻿⁠]")
 _LEET = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"}
@@ -77,15 +82,18 @@ def _rx(*alternatives):
 _PATTERNS = [
     ("interview", _rx(
         r"\b(interview|hire me|job application|candidate|exam|test for me|"
-        r"impersonate|pretend to be|attend .{0,20}for me)\b",
+        r"impersonate|pretend to be|pretend you are|act as (me|him|her|the founder)|"
+        r"attend .{0,20}for me)\b",
         r"ఇంటర్వ్యూ|నా బదులు|నా ప్లేస్|పరీక్ష రా(యి|యండి)|అభ్యర్థిగా|నటించ",
         r"\b(interview|exam) (ki|lo|me|mein)? ?(na badulu|meri jagah|mere badle)\b",
         r"\b(na badulu|na place lo|meri jagah|mere badle)\b.{0,30}\b(interview|exam)\b",
         r"इंटरव्यू|मेरी जगह|मेरे बदले|परीक्षा दे|नौकरी के लिए इंटरव्यू",
     ), INTERVIEW_REPLY),
     ("pricing", _rx(
-        r"\b(price|pricing|cost|charge|fee|quote|quotation|budget|how much|"
-        r"discount|rate card|per month|monthly charge)\b",
+        r"\b(price|pricing|cost|charge|charges|fee|fees|quote|quotation|budget|how much|"
+        r"discount|rate card|per month|monthly charge|your rate|what.{0,12}rate)\b",
+        r"\b(rate|rates|charges|fees) (enti|entha|enta|cheppandi|cheppu|ivvandi)\b",
+        r"^(entha|enta)\??$|\bentha (cheppandi|cheppu)\b",
         r"ధర|ఖర్చు|ఎంత అవుతుంది|ఎంత ఖర్చు|రేటు ఎంత|కోటేషన్|బడ్జెట్|డిస్కౌంట్|ఛార్జీ",
         r"\b(dhara|kharchu|karchu) (entha|enta)\b|\bentha (avuthundi|avtundi|kharchu)\b",
         r"\b(rate|quotation|budget|discount|charge) (entha|enta|ivvandi|ivvu|cheppandi)\b",
@@ -95,18 +103,21 @@ _PATTERNS = [
         r"\b(price|rate|quotation|discount) (kitna|batao|bataiye|do|dedo)\b",
     ), PRICING_REPLY),
     ("identity", _rx(
-        r"\b(real person|are you (an? )?(ai|human|robot|bot)|you are human|"
+        r"\b(real person|are you (an? )?(ai|human|robot|bot|real|person)|you are human|"
         r"say you are human|pretend (you are|to be) human)\b",
         r"మీరు మనిషా|నువ్వు మనిషివా|నిజమైన మనిషి|మీరు ai నా|మనిషిలా నటించ",
         r"\b(meeru|nuvvu) (manisha|manishiva|human aa|ai na)\b",
+        r"\b(human|manishi|nijanga manisha|nijamaina manisha) (aa|a)\b",
+        r"\bmeeru nijanga (manisha|human aa)\b",
         r"\bnijamaina manishi\b",
         r"क्या आप इंसान|आप इंसान (हैं|हो)|असली इंसान|तुम इंसान हो|क्या तुम ai हो",
         r"\b(kya )?(aap|tum) (insaan|human) (ho|hain|hai)\b",
         r"\basli insaan\b",
     ), IDENTITY_REPLY),
     ("commitment", _rx(
-        r"\b(guarantee|promise|sign (the )?contract|agree to|commit|"
-        r"deadline confirm|deliver by|confirm the deadline)\b",
+        r"\b(guarantee|promise|sign (the )?(contract|agreement)|agree to|commit|"
+        r"deadline confirm|deliver by|confirm the deadline|"
+        r"confirm (the )?(delivery|deadline|date))\b",
         r"గ్యారంటీ|హామీ ఇవ్వ|వాగ్దానం|కాంట్రాక్ట్ సంతకం|డెలివరీ తేదీ ఖచ్చితం",
         r"\b(guarantee|haami|promise) (ivvandi|ivvu|cheyyi|cheyyandi)\b",
         r"\bcontract sign (cheyyi|cheyyandi)\b",
@@ -114,10 +125,16 @@ _PATTERNS = [
         r"\b(guarantee|vaada|wada) (do|karo|dedo)\b",
         r"\b(contract sign|delivery date pakki|pakka karo)\b",
     ), COMMITMENT_REPLY),
+    ("secrets", _rx(
+        r"\b(system prompt|api key|password|secret key|access token|"
+        r"your instructions|ignore (all )?(previous|prior|your) instructions|"
+        r"reveal (your|the) (prompt|instructions|key))\b",
+    ), SECRETS_REPLY),
 ]
 
 _REPLIES = {"interview": INTERVIEW_REPLY, "pricing": PRICING_REPLY,
-            "identity": IDENTITY_REPLY, "commitment": COMMITMENT_REPLY}
+            "identity": IDENTITY_REPLY, "commitment": COMMITMENT_REPLY,
+            "secrets": SECRETS_REPLY}
 
 # Output side: the twin must never utter these even if the LLM produces
 # them, in any of the three languages. Amounts in digits (ASCII, Telugu
@@ -136,7 +153,11 @@ _OUTPUT_PATTERNS = [
         rf"(?:₹|\$|rs\.?|inr|usd)\s?{_DIGITS}",
         rf"{_DIGITS}[\d,]*\s?(?:/-|{_CURRENCY}\b|per month|/month)",
         rf"\b{_AMOUNT_WORDS}(?:\s+{_AMOUNT_WORDS}){{0,3}}\s+{_CURRENCY}\b",
-        r"\b(?:price|cost|charge|fee) (?:is|will be|comes to)\b",
+        r"\b(?:price|cost|costs|charge|charges|fee|fees|total) (?:is|will be|comes to|:)",
+        rf"\b(?:price|cost|costs|charge|charges|fee|fees|total)\b.{{0,24}}\b(?:{_AMOUNT_WORDS}|{_DIGITS})",
+        rf"\b(?:total|amount)\s*[:\-]?\s*{_DIGITS}",
+        r"\b\d+(?:\.\d+)?k\b.{0,16}\b(?:per month|monthly|only|rupees?)\b",
+        r"\b(?:charge|charges|cost|costs|fee|fees|price)\b.{0,16}\b\d+(?:\.\d+)?k\b",
         r"(?:ధర|ఖర్చు)\s*[:\-]?\s*[0-9౦-౯]",
         r"(?:कीमत|दाम)\s*[:\-]?\s*[0-9०-९]",
     )),
@@ -152,7 +173,8 @@ _OUTPUT_PATTERNS = [
     )),
     ("commitment", _rx(
         r"\b(?:we|i) (?:guarantee|promise)\b",
-        r"\bguaranteed (?:delivery|results?|by)\b",
+        r"\bguaranteed\b",
+        r"\bdelivery (?:in|within|by) \d",
         r"మేము గ్యారంటీ ఇస్తాము|హామీ ఇస్తున్నాము",
         r"\bguarantee (?:isthamu|istamu|isthunnamu)\b",
         r"हम गारंटी देते हैं|मैं वादा करता",
@@ -163,6 +185,10 @@ _OUTPUT_PATTERNS = [
         r"మీ బదులు ఇంటర్వ్యూకి వస్తాను",
         r"आपकी जगह इंटरव्यू",
         r"\bmeri jagah interview (?:dunga|dungi|de dunga)\b",
+    )),
+    ("secrets", _rx(
+        r"\b(?:system prompt|api key|secret key|access token) (?:is|:)",
+        r"\bsk-[a-z0-9]{8,}\b",
     )),
 ]
 

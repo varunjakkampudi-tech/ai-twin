@@ -31,7 +31,7 @@ from pathlib import Path
 AGENT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(AGENT_DIR))
 
-from src.config import Config, ConfigError          # noqa: E402
+from src.config import Config, ConfigError, merge_env  # noqa: E402
 from src.cost import CostCapExceeded, CostGuard      # noqa: E402
 from src.guardrails import FOLLOW_UP_REPLY, check_input, check_output  # noqa: E402
 from src.latency import LatencyTracker, TurnLatency  # noqa: E402
@@ -42,7 +42,7 @@ KEY_VARS = [
     "SIMLI_API_KEY", "SIMLI_FACE_ID",
     "LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET",
     "DEEPGRAM_API_KEY", "CARTESIA_API_KEY", "CARTESIA_VOICE_ID",
-    "LLM_API_KEY",
+    "LLM_API_KEY", "NOTES_ENCRYPTION_KEY",
 ]
 
 # Simulated stage timings (ms from end of user speech) for dry-run only.
@@ -153,8 +153,10 @@ def dry_run(env: dict, sessions_dir: Path) -> dict:
     check("latency_stats", latency.get("turns") == 3 and latency.get("median_ms") is not None,
           f"simulated median={latency.get('median_ms')}ms p95={latency.get('p95_ms')}ms")
 
-    # Cost cap: a guard at cap must refuse; fresh guard must allow.
-    capped = CostGuard(60, 200, ledger_path=sessions_dir / "smoke-cap-ledger.json")
+    # Cost cap: a guard at cap must refuse. Throwaway ledger per run so
+    # repeated dry-runs never pollute the real usage ledger or grow it.
+    import tempfile
+    capped = CostGuard(60, 200, ledger_path=Path(tempfile.mkdtemp()) / "cap.json")
     try:
         capped.record_minutes(200)
         check("cost_cap_blocks", False, "recorded 200m without cap firing")
@@ -203,6 +205,21 @@ async def live_probe(config: Config) -> dict:
         return {"attempted": False, "skip_reason": f"LiveKit SDK not installed ({exc.name}); "
                 "pip install -r agent/requirements.txt in agent/.venv"}
 
+    # Same fail-closed gates as production: live keys, notes encryption,
+    # server-side consent and an atomic cost reservation BEFORE any paid
+    # provider starts. A smoke run must never bypass consent/cost caps.
+    try:
+        config.require_live()
+    except ConfigError as exc:
+        return {"attempted": False, "skip_reason": str(exc)}
+    runtime = TwinRuntime(config, platform="livekit-smoke", client="Smoke Test")
+    try:
+        runtime.start()
+    except Exception as exc:  # consent/cost refusal - type + message, no keys
+        return {"attempted": False,
+                "skip_reason": f"{type(exc).__name__}: {exc} "
+                               "(grant consent via scripts/consent_admin.py, "
+                               "set CONSENT_SUBJECT in agent/.env)"}
     room_name = "ai-twin-smoke-" + datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
     token = (api.AccessToken(config.livekit_api_key, config.livekit_api_secret)
              .with_identity("smoke-test").with_name("Smoke Test")
@@ -212,7 +229,6 @@ async def live_probe(config: Config) -> dict:
     try:
         await asyncio.wait_for(room.connect(config.livekit_url, token), timeout=20)
         result["stages_ms"]["room_connected"] = timer.mark("room_connected")
-        runtime = TwinRuntime(config, platform="livekit-smoke", client="Smoke Test")
         session, avatar = build_agent_session(config)
         result["stages_ms"]["session_constructed"] = timer.mark("session_constructed")
         await asyncio.wait_for(avatar.start(session, room=room), timeout=30)
@@ -230,6 +246,7 @@ async def live_probe(config: Config) -> dict:
             await room.disconnect()
         except Exception:
             pass
+        runtime.finish()  # settle reserved minutes, encrypted notes, purge
     return result
 
 
@@ -241,7 +258,7 @@ def main() -> int:
     args = parser.parse_args()
 
     file_env = load_env_file(Path(args.env_file))
-    env = {**file_env, **os.environ}  # shell wins; values never printed
+    env = merge_env(file_env, os.environ)  # non-empty shell wins; empty never masks .env
     presence = {name: ("present" if (env.get(name) or "").strip() else "missing")
                 for name in KEY_VARS}
     print("Key presence (values never shown):")

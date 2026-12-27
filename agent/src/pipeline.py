@@ -27,8 +27,9 @@ from .cost import CostCapExceeded, CostGuard
 from .guardrails import (CONSENT_REPLY, check_input, intercept_text_stream,
                          sanitize_output)
 from .knowledge import KnowledgeBase
-from .latency import LatencyTracker
+from .latency import LatencyTracker, TurnTimer
 from .notes import (SessionNotes, load_encryption_key, purge_expired)
+from .prompt import build_system_prompt, greeting
 
 log = logging.getLogger("ai-twin-agent")
 AGENT_DIR = Path(__file__).resolve().parent.parent
@@ -63,6 +64,7 @@ class TwinRuntime:
         self.started_monotonic = time.monotonic()
         self._started = False
         self._finished = False
+        self._turn_timer = None
         self._last_question = ""
 
     # -- lifecycle --------------------------------------------------------
@@ -96,6 +98,30 @@ class TwinRuntime:
             self.config.display_name, self.config.languages,
             self.kb.as_prompt_block(), self.notes.goal,
         )
+
+    # -- live latency instrumentation ------------------------------------
+    def begin_turn(self):
+        """Start timing a user turn (end of speech / STT final)."""
+        self._turn_timer = TurnTimer().start()
+        self._turn_timer.mark("stt_final")
+        return self._turn_timer
+
+    def mark_stage(self, stage: str) -> None:
+        if self._turn_timer is not None:
+            self._turn_timer.mark(stage)
+
+    def finish_turn(self):
+        """Record the timed turn once; incomplete stays NOT_MEASURED.
+
+        avatar_first_frame has no SDK callback yet, so live turns are
+        recorded incomplete (honest gate) until that hook is confirmed
+        with real keys - stage medians still show where time goes.
+        """
+        if self._turn_timer is None:
+            return None
+        turn = self._turn_timer.to_turn()
+        self._turn_timer = None
+        return self.latency.record(turn)
 
     def handle_user_text(self, text: str):
         """Return a canned reply when policy/knowledge decides, else None (LLM).
@@ -148,7 +174,9 @@ class TwinRuntime:
                 self.cost.release_reservation()
         except CostCapExceeded as exc:
             log.warning("Cost cap at session end: %s", exc)
-        self.notes.finish(self.latency.summary(), minutes)
+        self.notes.finish(
+            {**self.latency.summary(), "gate": self.latency.gate_verdict()},
+            minutes)
         key = (load_encryption_key(self.config.notes_encryption_key)
                if self.config.notes_encryption_key else None)
         paths = self.notes.write(
@@ -215,15 +243,31 @@ def make_agent_class(runtime: TwinRuntime):
             Covers LLM speech and canned replies alike; a blocked sentence
             is replaced by the policy reply and never reaches TTS.
             """
+            async def timed_text():
+                first = True
+                async for chunk in text:
+                    if first:
+                        runtime.mark_stage("llm_first_token")
+                        first = False
+                    yield chunk
+
             safe_text = intercept_text_stream(
-                text, runtime.config.display_name)
-            async for frame in Agent.default.tts_node(
-                    self, safe_text, model_settings):
-                yield frame
+                timed_text(), runtime.config.display_name)
+            first_frame = True
+            try:
+                async for frame in Agent.default.tts_node(
+                        self, safe_text, model_settings):
+                    if first_frame:
+                        runtime.mark_stage("tts_first_audio")
+                        first_frame = False
+                    yield frame
+            finally:
+                runtime.finish_turn()
 
         async def on_user_turn_completed(self, turn_ctx, new_message):
             # TODO(confirm with real keys): exact signature/StopResponse on 1.8.13.
             text = getattr(new_message, "text_content", "") or ""
+            runtime.begin_turn()
             canned = runtime.handle_user_text(text)
             if canned:
                 await self.session.say(runtime.handle_agent_text(canned))

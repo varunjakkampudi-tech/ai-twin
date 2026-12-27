@@ -13,7 +13,7 @@ import logging
 import os
 from pathlib import Path
 
-from .config import Config, ConfigError
+from .config import Config, ConfigError, merge_env
 from .consent import ConsentError
 from .cost import CostCapExceeded
 from .pipeline import (TwinRuntime, build_agent_session,
@@ -23,12 +23,15 @@ log = logging.getLogger("ai-twin-agent")
 
 
 def load_config() -> Config:
+    file_env = {}
     try:
-        from dotenv import load_dotenv
-        load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+        from dotenv import dotenv_values
+        file_env = dotenv_values(
+            Path(__file__).resolve().parent.parent / ".env") or {}
     except ImportError:
         pass  # env may be injected by the host instead
-    return Config.from_env(os.environ)
+    # Non-empty host values win; empty host vars never mask agent/.env.
+    return Config.from_env(merge_env(file_env, os.environ))
 
 
 async def _end_session(session, ctx) -> None:

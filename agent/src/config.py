@@ -9,6 +9,21 @@ class ConfigError(RuntimeError):
     """Raised when required configuration is missing or invalid."""
 
 
+def merge_env(file_env, environ) -> dict:
+    """Merge .env file values with the process environment.
+
+    A non-empty shell/host value wins, but an empty or whitespace-only
+    shell variable must never mask a value pasted into agent/.env -
+    otherwise keys look missing after correct entry. Values are only
+    merged in memory, never printed.
+    """
+    merged = dict(file_env or {})
+    for name, value in (environ or {}).items():
+        if value is not None and str(value).strip():
+            merged[name] = value
+    return merged
+
+
 def _bool(env, name, default):
     raw = (env.get(name) or "").strip().lower()
     if not raw:

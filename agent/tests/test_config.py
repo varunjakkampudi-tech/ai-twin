@@ -1,6 +1,6 @@
 import unittest
 
-from src.config import Config, ConfigError
+from src.config import Config, ConfigError, merge_env
 
 
 class TestConfig(unittest.TestCase):
@@ -27,6 +27,19 @@ class TestConfig(unittest.TestCase):
         import base64
         env["NOTES_ENCRYPTION_KEY"] = base64.b64encode(b"k" * 32).decode()
         Config.from_env(env).require_live()  # no raise
+
+    def test_merge_env_empty_shell_never_masks_env_file(self):
+        file_env = {"DEEPGRAM_API_KEY": "from-file", "LIVEKIT_REGION": "us"}
+        merged = merge_env(file_env, {"DEEPGRAM_API_KEY": "",
+                                      "LIVEKIT_REGION": "  ",
+                                      "SIMLI_FACE_ID": "from-shell"})
+        self.assertEqual(merged["DEEPGRAM_API_KEY"], "from-file")
+        self.assertEqual(merged["LIVEKIT_REGION"], "us")
+        self.assertEqual(merged["SIMLI_FACE_ID"], "from-shell")
+        # Non-empty shell value still wins over the file.
+        self.assertEqual(
+            merge_env(file_env, {"DEEPGRAM_API_KEY": "shell"})["DEEPGRAM_API_KEY"],
+            "shell")
 
     def test_invalid_caps_rejected(self):
         with self.assertRaises(ConfigError):

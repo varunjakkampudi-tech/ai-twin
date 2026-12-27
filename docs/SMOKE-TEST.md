@@ -165,3 +165,42 @@ Plan:
    A US-only miss is a config issue, not a product verdict.
 4. Keep agent + STT/TTS/LLM endpoints as close to India as offered;
    fix slowest stage (stage medians in latency summary) before retest.
+
+## 9. Live-gate prep automation (2026-12-25, no keys needed)
+
+```bash
+python3 agent/scripts/provider_smoke.py          # per-provider presence booleans + paste-steps, exit 2 if missing
+python3 agent/scripts/provider_smoke.py --live   # free auth probes only when keys present (0 session minutes)
+python3 agent/scripts/live_gate_prep.py          # disclosure tile + OBS checklist + STT fixtures + gate table
+```
+
+- `agent/src/live_gates.py`: provider status (booleans only), interruption
+  verdict (>=10 trials, p95 <=300 ms), AV-sync verdict (>=20 samples,
+  p95 |offset| <=100 ms), Telugu/Hindi/English/mixed STT fixtures with
+  transcript scoring, OBS virtual-cam/mic checklist verdict, disclosure
+  tile HTML, honest gate table. Below minimum samples = `NOT_MEASURED`.
+- Artifacts land in gitignored `agent/sessions/`: `disclosure-tile.html`
+  (OBS browser source), `obs-checklist.json`, `stt-fixtures.json`,
+  `gate-table.json`.
+- The only step that spends free Simli/LiveKit minutes remains
+  `smoke_test.py --live`, after every key is present in `agent/.env`.
+
+## 10. Live latency instrumentation (2026-12-26)
+
+The live pipeline now times every user turn (`TurnTimer` in
+`agent/src/latency.py`, wired in `agent/src/pipeline.py`):
+`stt_final` at turn completion, `llm_first_token` at the first generated
+text chunk, `tts_first_audio` at the first synthesized frame. Session
+notes include the latency summary plus the honest gate verdict.
+
+`avatar_first_frame` has no confirmed SDK callback yet, so live turns
+record as incomplete and the latency gate stays `NOT_MEASURED` until
+that hook is verified with real keys — stage medians still show where
+time goes. Do not mark the gate PASS from partial stages.
+
+Stage diagnostics (`stage_medians_ms` + `stage_counts` in the latency
+summary) are computed from every turn where that stage was observed,
+including incomplete turns, so a live run immediately shows the slowest
+observed stage. End-to-end median/p95 still use complete turns only.
+Env loading: a non-empty shell/host value wins, but an empty shell
+variable never masks a value pasted into `agent/.env` (`merge_env`).
