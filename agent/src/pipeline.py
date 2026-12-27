@@ -30,6 +30,7 @@ from .config import Config
 from .consent import (ConsentError, ConsentStore, is_agent_participant,
                       participant_consent_subject)
 from .cost import CostCapExceeded, CostGuard
+from .credits import CreditMeter
 from .guardrails import (canned_reply, check_input, intercept_text_stream,
                          sanitize_output)
 from .language import (REPLY_INSTRUCTIONS, SWITCH_ACK, TTS_LANGUAGE_NOTICE,
@@ -73,6 +74,7 @@ class TwinRuntime:
             session_id=datetime_id(), platform=platform, client=client,
             goal=goal, retention_days=config.notes_retention_days)
         self.latency = LatencyTracker(budget_ms=config.latency_budget_ms)
+        self.credits = CreditMeter()
         self.cost = CostGuard(
             config.max_session_minutes,
             config.max_monthly_minutes,
@@ -418,6 +420,10 @@ class TwinRuntime:
                                self.spoken_language())
         if safe != text:
             log.warning("Blocked generated output; substituting policy reply")
+        self.credits.record(safe)
+        if self.credits.should_warn():
+            log.warning("Credit estimate this session: %s",
+                        self.credits.summary())
         return safe
 
     def elapsed_minutes(self) -> float:
@@ -447,6 +453,7 @@ class TwinRuntime:
                                 self.config.notes_retention_days)
         if deleted:
             log.info("Retention purge deleted %d expired note file(s)", len(deleted))
+        log.info("Session credit estimate: %s", self.credits.summary())
         log.info("Session notes written: %s", ", ".join(str(p) for p in paths))
         return paths
 
