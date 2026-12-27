@@ -153,3 +153,14 @@ an AI was present (invite disclosure failed).
 
 Until §7 is done, the honest status is: bridge **designed + UI-validated,
 live rig NOT_MEASURED**.
+
+## Audit #3 takeover update (2026-12-27)
+Agent-side takeover is implemented: a LiveKit data message
+`{"type":"takeover"}` interrupts current speech, suppresses all TTS,
+blocks user turns, and acks on topic `takeover`; `{"type":"resume"}`
+restores. Studio posts a `takeover_requested` backend event when a
+backend session exists. Honest limit: external Zoom/Meet/Teams still
+need the OBS virtual mic/camera rig — muting the virtual mic and
+switching scene is the operator action there; platform validation
+with Varun's laptop is still pending. Only the operator token should
+hold data-publish permission.

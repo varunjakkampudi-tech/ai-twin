@@ -56,6 +56,24 @@ def call(app, method, path, token=TOKEN_A, payload=None, raw=None):
     return app.handle(method, path, headers, body)
 
 
+CONSENT_SUBJECT = "subject-1"
+
+
+def grant_consent(app, subject=CONSENT_SUBJECT, token=TOKEN_A, **extra):
+    status, consent = call(
+        app, "POST", "/v1/consents", token=token,
+        payload={"subject": subject, "scopes": ["meeting", "notes"],
+                 **extra})
+    assert status == 201, consent
+    return consent
+
+
+def create_session(app, token=TOKEN_A, subject=CONSENT_SUBJECT, **payload):
+    grant_consent(app, subject=subject, token=token)
+    return call(app, "POST", "/v1/sessions", token=token,
+                payload={"consent_subject": subject, **payload})
+
+
 # -- config / fail-closed ---------------------------------------------------
 
 def check_health_reports_configuration_without_auth(tmp_path):
@@ -138,9 +156,8 @@ def check_load_encryption_key_rejects_wrong_length():
 def check_create_session_mints_scoped_token_with_disclosure(tmp_path):
     minter = FakeMinter()
     app = make_app(tmp_path, minter=minter)
-    status, body = call(app, "POST", "/v1/sessions",
-                        payload={"display_name": "Guest One",
-                                 "purpose": "intro call"})
+    status, body = create_session(app, display_name="Guest One",
+                                  purpose="intro call")
     assert status == 201
     assert body["participant_token"].startswith("fake-jwt-for-participant-")
     assert body["room"].startswith("ai-twin-")
@@ -152,15 +169,22 @@ def check_create_session_mints_scoped_token_with_disclosure(tmp_path):
     assert mint_call["ttl_seconds"] == 600
     assert mint_call["metadata"]["ai_disclosure"] is True
     assert mint_call["metadata"]["session_id"] == body["session_id"]
+    assert mint_call["metadata"]["consent_subject"] == CONSENT_SUBJECT
+    assert mint_call["metadata"]["room"] == body["room"]
+    assert mint_call["metadata"]["identity"] == body["identity"]
+    assert body["status"] == "created"
+    assert body["disclosure_given"] is False  # until playback confirmed
     # Session is persisted (encrypted) and listed for the owner.
     status, listing = call(app, "GET", "/v1/sessions")
     assert status == 200 and len(listing["sessions"]) == 1
     assert listing["sessions"][0]["purpose"] == "intro call"
+    assert listing["sessions"][0]["disclosure_given"] is False
+    assert listing["sessions"][0]["consent_subject"] == CONSENT_SUBJECT
 
 
 def check_session_events_ingest_and_list(tmp_path):
     app = make_app(tmp_path)
-    _, session = call(app, "POST", "/v1/sessions", payload={})
+    _, session = create_session(app)
     sid = session["session_id"]
     status, event = call(app, "POST", f"/v1/sessions/{sid}/events",
                          payload={"type": "disclosure.given",
@@ -174,7 +198,7 @@ def check_session_events_ingest_and_list(tmp_path):
 
 def check_event_validation(tmp_path):
     app = make_app(tmp_path)
-    _, session = call(app, "POST", "/v1/sessions", payload={})
+    _, session = create_session(app)
     sid = session["session_id"]
     assert call(app, "POST", f"/v1/sessions/{sid}/events",
                 payload={"type": "Bad Type!"})[0] == 400
@@ -236,7 +260,7 @@ def check_tampered_or_transplanted_record_is_absent(tmp_path):
 
 def check_cross_owner_access_denied_everywhere(tmp_path):
     app = make_app(tmp_path)
-    _, session = call(app, "POST", "/v1/sessions", payload={})
+    _, session = create_session(app)
     sid = session["session_id"]
     _, note = call(app, "POST", "/v1/notes",
                    payload={"title": "private", "body": "owner-a only"})

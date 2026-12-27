@@ -2,24 +2,132 @@
 /* Viswatra AI Twin — disclosed AI representative.
    Phase 1 web app: consent, meeting preparation, live session preview,
    notes / requirements, scripts, knowledge base and render queue.
-   All data stays in this browser (localStorage). No network calls. */
+   Data stays in this browser (localStorage) unless the user connects a
+   backend in Settings; then only the actions they press (test, sync,
+   create session, takeover event) call that backend. The backend URL and
+   token live in sessionStorage only — never localStorage, never export. */
 
 const main = document.querySelector('#main');
 const toast = document.querySelector('#toast');
 
 /* Safe-rendering helpers (esc, nl2br) live in assets/lib.js, loaded first. */
 
-/* ---------- Storage ---------- */
+/* ---------- Storage ----------
+   Failures are surfaced, not swallowed: a failed write toasts once per
+   failure burst (the flag resets on the next successful access), and a
+   corrupt saved value toasts once per key. set() returns whether the
+   write actually landed so callers can avoid claiming success. */
+let storageFailureWarned = false;
+const storageParseWarned = new Set();
+function warnStorageFailure() {
+  if (storageFailureWarned) return;
+  storageFailureWarned = true;
+  say('Storage full/blocked — changes may not save');
+}
 const store = {
   get(key, fallback) {
+    let raw;
     try {
-      const raw = localStorage.getItem('twin-' + key);
-      return raw === null ? fallback : JSON.parse(raw);
-    } catch { return fallback; }
+      raw = localStorage.getItem('twin-' + key);
+    } catch { warnStorageFailure(); return fallback; }
+    storageFailureWarned = false;
+    if (raw === null) return fallback;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      if (!storageParseWarned.has(key)) {
+        storageParseWarned.add(key);
+        say('Saved data could not be read — that section starts fresh');
+      }
+      return fallback;
+    }
   },
-  set(key, value) { try { localStorage.setItem('twin-' + key, JSON.stringify(value)); } catch { /* storage full/blocked */ } },
-  has(key) { return localStorage.getItem('twin-' + key) !== null; }
+  set(key, value) {
+    try {
+      localStorage.setItem('twin-' + key, JSON.stringify(value));
+      storageFailureWarned = false;
+      return true;
+    } catch { warnStorageFailure(); return false; }
+  },
+  has(key) {
+    try {
+      const present = localStorage.getItem('twin-' + key) !== null;
+      storageFailureWarned = false;
+      return present;
+    } catch { warnStorageFailure(); return false; }
+  }
 };
+
+/* ---------- Backend connection (sessionStorage only) ----------
+   URL + token are kept for this tab session only: never localStorage,
+   never in the JSON export, and cleared with all local data. "Connected"
+   is claimed only after a successful test in this page load; otherwise
+   the studio is honestly a local preview. */
+const BACKEND_URL_KEY = 'twin-backend-url';
+const BACKEND_TOKEN_KEY = 'twin-backend-token';
+const BACKEND_SESSION_KEY = 'twin-backend-session';
+function sessionGet(key) {
+  try { return sessionStorage.getItem(key) || ''; } catch { return ''; }
+}
+function sessionSet(key, value) {
+  try {
+    if (value) sessionStorage.setItem(key, value);
+    else sessionStorage.removeItem(key);
+    return true;
+  } catch { return false; }
+}
+const backendState = {
+  connected: false,
+  health: null,
+  metrics: null,
+  sessionId: sessionGet(BACKEND_SESSION_KEY),
+  consentSubject: '',
+  lastError: '',
+  message: ''
+};
+function backendConfig() {
+  return { url: sessionGet(BACKEND_URL_KEY), token: sessionGet(BACKEND_TOKEN_KEY) };
+}
+function normalizeBackendUrl(raw) {
+  const value = String(raw || '').trim().replace(/\/+$/, '');
+  if (!value) return '';
+  let parsed;
+  try { parsed = new URL(value); } catch { return null; }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  return value;
+}
+async function backendFetch(path, options) {
+  const { url, token } = backendConfig();
+  const base = normalizeBackendUrl(url);
+  if (!base) throw new Error('Enter a valid backend URL (https://…) in Settings first');
+  if (!token) throw new Error('Enter the backend token in Settings first');
+  const opts = options || {};
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  let response;
+  try {
+    response = await fetch(base + path, {
+      method: opts.method || 'GET',
+      headers: {
+        Authorization: 'Bearer ' + token,
+        ...(opts.body !== undefined ? { 'Content-Type': 'application/json' } : {})
+      },
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      signal: controller.signal
+    });
+  } catch (err) {
+    throw new Error(err && err.name === 'AbortError'
+      ? 'Backend request timed out'
+      : 'Could not reach the backend (offline, wrong URL, or CORS blocked)');
+  } finally { clearTimeout(timer); }
+  let data = null;
+  try { data = await response.json(); } catch { /* non-JSON body */ }
+  if (!response.ok) {
+    const detail = data && typeof data.error === 'string' ? data.error : '';
+    throw new Error(`Backend returned ${response.status}${detail ? ' — ' + detail : ''}`);
+  }
+  return data || {};
+}
 /* uid, nowISO, fmtDate live in assets/lib.js, loaded first. */
 
 /* ---------- View timer registry ----------
@@ -170,7 +278,10 @@ const meetingTitle = (id) => {
 };
 
 function previewBanner() {
-  return `<div class="preview-banner" role="note">Local studio preview — data stays in this browser, not connected to live agent/backend yet.</div>`;
+  if (backendState.connected) {
+    return `<div class="preview-banner" role="note">Backend connected for notes, knowledge and session records — the live meeting agent still needs its data channel / OBS bridge, so this page remains a preview for meetings.</div>`;
+  }
+  return `<div class="preview-banner" role="note">Local studio preview — data stays in this browser, not connected to live agent/backend yet. Connect a backend in Settings to sync.</div>`;
 }
 
 /* Shown wherever the user types data that will be persisted (audit #2
@@ -668,7 +779,7 @@ function viewLive() {
             .map((q) => `<button type="button" data-quick="${esc(q)}">${esc(q)}</button>`).join('')}
         </div>
         <p class="small-text" style="color:rgba(255,255,255,.75);margin-top:16px">
-          Human takeover pauses the twin immediately and cancels any pending answer; the disclosure stays on screen and a human speaks instead. Resume only when ready.
+          Human takeover pauses this local preview immediately and cancels any pending answer; the disclosure stays on screen. If a backend session exists, a takeover_requested event is also sent to the backend — taking over an external Zoom/Teams/Meet call still needs the agent data channel / OBS bridge, which this page cannot do by itself. Resume only when ready.
           Simulated preview: answers come from approved knowledge saved in this browser.
           Every question and answer is captured into Notes when you end the preview.
           Unknown answers are saved as open questions — never guessed.</p>
@@ -795,14 +906,27 @@ function bindLive() {
       setStatus('live', 'Preview running — disclosure on screen');
     }
   });
-  takeoverBtn.addEventListener('click', () => {
+  takeoverBtn.addEventListener('click', async () => {
     if (liveState.status !== 'live') return;
+    /* Local pause first, immediately — never wait on the network. */
     clearTrackedTimer(sessionTimer); sessionTimer = null;
     cancelPendingAnswers();
     clearTrackedTimer(speakingTimer); speakingTimer = null;
     root.classList.remove('speaking');
     setStatus('paused', 'Human takeover — twin paused, disclosure stays on screen');
-    say('Human takeover — twin paused');
+    if (!backendState.sessionId) {
+      say('Human takeover — local preview paused (no backend session; external meetings need the agent data channel / OBS bridge)');
+      return;
+    }
+    try {
+      await backendFetch(`/v1/sessions/${encodeURIComponent(backendState.sessionId)}/events`, {
+        method: 'POST',
+        body: { type: 'takeover_requested', payload: { source: 'studio' } }
+      });
+      say('Human takeover — preview paused and takeover_requested sent to backend (external meeting still needs agent data channel / OBS)');
+    } catch (err) {
+      say(`Human takeover — preview paused, but backend event failed: ${err.message}`);
+    }
   });
   endBtn.addEventListener('click', () => {
     stopSessionTimers();
@@ -1411,8 +1535,22 @@ function applyImportedData(data) {
 }
 
 function clearAllLocalData() {
-  Object.keys(localStorage).filter((k) => k.startsWith('twin-'))
-    .forEach((k) => localStorage.removeItem(k));
+  try {
+    Object.keys(localStorage).filter((k) => k.startsWith('twin-'))
+      .forEach((k) => localStorage.removeItem(k));
+  } catch { warnStorageFailure(); }
+  /* Backend URL/token/session are session-only, but clearing everything
+     must forget them too. */
+  sessionSet(BACKEND_URL_KEY, '');
+  sessionSet(BACKEND_TOKEN_KEY, '');
+  sessionSet(BACKEND_SESSION_KEY, '');
+  backendState.connected = false;
+  backendState.health = null;
+  backendState.metrics = null;
+  backendState.sessionId = '';
+  backendState.consentSubject = '';
+  backendState.lastError = '';
+  backendState.message = '';
   /* Empty markers only, so starter answers do not reappear after a clear. */
   store.set('kb', []);
   store.set('consent', false);
@@ -1423,11 +1561,12 @@ function clearAllLocalData() {
 function viewSettings() {
   const p = profile();
   const consentAt = store.get('consentAt', '');
+  const backend = backendConfig();
   return `
   <p class="eyebrow">Settings</p>
   <h2>Settings, provenance &amp; control</h2>
-  <p class="lead">Your data stays in this browser. Export it, import it on another device,
-  or revoke consent and delete everything at any time.</p>
+  <p class="lead">Your data stays in this browser unless you connect a backend below and press
+  sync. Export it, import it on another device, or revoke consent and delete everything at any time.</p>
   <div style="height:24px"></div>
   ${previewBanner()}
   <section class="grid">
@@ -1485,10 +1624,226 @@ function viewSettings() {
         <button class="btn danger" type="button" id="revoke">Revoke consent &amp; delete all data</button>
       </div>
     </div>
+  </section>
+
+  <section class="panel section" style="margin-top:36px" aria-labelledby="backend-title">
+    <h3 id="backend-title">Backend connection</h3>
+    <p class="mut">Optional. Connect the AI Twin backend to sync notes and knowledge and to
+    create backend sessions. The URL and token are kept in this tab's session storage only —
+    never in local storage, never in the JSON export, and forgotten when the tab closes or
+    you clear all data. Without a tested connection this studio is a local preview only.
+    The backend must allow this site's origin (CORS) or be served from the same origin.</p>
+    <p><span class="pill ${backendState.connected ? 'ok' : 'gold'}" id="backend-pill">${backendState.connected ? 'Connected' : 'Not connected — local preview'}</span>
+    ${backendState.sessionId ? `<span class="pill navy">Backend session ${esc(backendState.sessionId.slice(0, 8))}…</span>` : ''}</p>
+    <div class="field-row">
+      <div>
+        <label for="backend-url">Backend URL</label>
+        <input id="backend-url" type="url" inputmode="url" autocomplete="off"
+          placeholder="https://backend.example.com" value="${esc(backend.url)}">
+      </div>
+      <div>
+        <label for="backend-token">Backend token</label>
+        <input id="backend-token" type="password" autocomplete="off"
+          placeholder="${backend.token ? 'Saved for this tab — leave blank to keep' : 'Paste the backend token'}">
+        <p class="hint">Session storage only. Never exported.</p>
+      </div>
+    </div>
+    <label for="backend-consent-subject">Consent subject ID (required to create a backend session)</label>
+    <input id="backend-consent-subject" autocomplete="off"
+      placeholder="e.g. client-123 — who consented to this twin session"
+      value="${esc(backendState.consentSubject)}">
+    <p class="hint">Sent as consent_subject when recording consent and creating the session. Not stored.</p>
+    <div class="form-actions">
+      <button class="btn" type="button" id="backend-test">Test connection</button>
+      <button class="btn ghost" type="button" id="backend-sync">Sync notes + knowledge</button>
+      <button class="btn ghost" type="button" id="backend-create-session">Create backend session</button>
+      <button class="btn ghost" type="button" id="backend-disconnect">Forget connection</button>
+    </div>
+    <p class="small-text" id="backend-status" aria-live="polite">${esc(backendState.message || (backendState.connected
+      ? 'Connected — health and metrics verified in this page load.'
+      : 'Not connected. Test the connection to verify health and metrics; until then everything stays a local preview.'))}</p>
   </section>`;
 }
 
 function bindSettings() {
+  /* ---- Backend connection ---- */
+  const backendStatus = document.querySelector('#backend-status');
+  const backendPill = document.querySelector('#backend-pill');
+  const backendButtons = ['#backend-test', '#backend-sync', '#backend-create-session', '#backend-disconnect']
+    .map((sel) => document.querySelector(sel)).filter(Boolean);
+  const setBackendBusy = (busy) => backendButtons.forEach((b) => { b.disabled = busy; });
+  const showBackendStatus = (message) => { backendState.message = message; if (backendStatus) backendStatus.textContent = message; };
+  const refreshBackendPill = () => {
+    if (!backendPill) return;
+    backendPill.textContent = backendState.connected ? 'Connected' : 'Not connected — local preview';
+    backendPill.className = 'pill ' + (backendState.connected ? 'ok' : 'gold');
+  };
+  /* Read the form into sessionStorage. A blank token field keeps the
+     token already saved for this tab (it is never rendered back). */
+  const saveBackendForm = () => {
+    const urlInput = document.querySelector('#backend-url');
+    const tokenInput = document.querySelector('#backend-token');
+    const url = normalizeBackendUrl(urlInput ? urlInput.value : '');
+    if (url === null) throw new Error('Enter a valid backend URL starting with https:// (or http:// for local testing)');
+    if (!url) throw new Error('Enter the backend URL first');
+    const typedToken = tokenInput ? tokenInput.value.trim() : '';
+    const token = typedToken || sessionGet(BACKEND_TOKEN_KEY);
+    if (!token) throw new Error('Enter the backend token first');
+    if (!sessionSet(BACKEND_URL_KEY, url) || !sessionSet(BACKEND_TOKEN_KEY, token)) {
+      throw new Error('Session storage is blocked — the connection cannot be kept for this tab');
+    }
+    if (tokenInput) tokenInput.value = '';
+    return { url, token };
+  };
+  const summarizeMetrics = (metrics) => {
+    if (!metrics || typeof metrics !== 'object') return '';
+    const parts = Object.entries(metrics)
+      .filter(([, v]) => typeof v === 'number' || typeof v === 'string' || typeof v === 'boolean')
+      .slice(0, 8)
+      .map(([k, v]) => `${k}: ${v}`);
+    return parts.length ? ` Metrics — ${parts.join(' · ')}.` : '';
+  };
+
+  document.querySelector('#backend-test')?.addEventListener('click', async () => {
+    setBackendBusy(true);
+    try {
+      saveBackendForm();
+      showBackendStatus('Testing connection…');
+      const health = await backendFetch('/health');
+      let metrics = null;
+      let metricsError = '';
+      try {
+        metrics = await backendFetch('/v1/metrics');
+      } catch (err) { metricsError = err.message; }
+      backendState.health = health;
+      backendState.metrics = metrics;
+      backendState.connected = Boolean(metrics);
+      backendState.lastError = metricsError;
+      refreshBackendPill();
+      if (metrics) {
+        showBackendStatus(`Connected — health ok${health && health.service ? ` (${health.service})` : ''}.${summarizeMetrics(metrics)}`);
+        say('Backend connected');
+      } else {
+        showBackendStatus(`Backend reachable (health ok) but not fully connected — metrics check failed: ${metricsError}. Sync and sessions may still work; treat this as not connected until metrics passes.`);
+        say('Backend reachable — metrics check failed');
+      }
+    } catch (err) {
+      backendState.connected = false;
+      backendState.lastError = err.message;
+      refreshBackendPill();
+      showBackendStatus(`Not connected — ${err.message}. This studio remains a local preview.`);
+      say('Backend connection failed');
+    } finally { setBackendBusy(false); }
+  });
+
+  document.querySelector('#backend-sync')?.addEventListener('click', async () => {
+    setBackendBusy(true);
+    try {
+      saveBackendForm();
+      const noteItems = notes();
+      const kbItems = knowledge();
+      let sent = 0;
+      let failed = 0;
+      let firstError = '';
+      showBackendStatus(`Syncing ${noteItems.length} notes and ${kbItems.length} knowledge answers…`);
+      for (const note of noteItems) {
+        try {
+          await backendFetch('/v1/notes', {
+            method: 'POST',
+            body: {
+              title: String(note.title || 'Untitled').slice(0, 200),
+              body: String(note.body || note.title || 'Note').slice(0, 20000)
+            }
+          });
+          sent += 1;
+        } catch (err) { failed += 1; if (!firstError) firstError = err.message; }
+      }
+      for (const item of kbItems) {
+        try {
+          await backendFetch('/v1/knowledge', {
+            method: 'POST',
+            body: {
+              title: String(item.q || 'Question').slice(0, 200),
+              body: String(item.a || item.q || 'Answer').slice(0, 20000)
+                + (item.tags ? `\n\nKeywords: ${item.tags}` : '')
+            }
+          });
+          sent += 1;
+        } catch (err) { failed += 1; if (!firstError) firstError = err.message; }
+      }
+      if (failed === 0) {
+        showBackendStatus(`Sync complete — ${sent} item${sent === 1 ? '' : 's'} sent to the backend. Local copies are kept in this browser.`);
+        say('Notes and knowledge synced');
+      } else {
+        showBackendStatus(`Sync partial — ${sent} sent, ${failed} failed. First error: ${firstError}. Local data is unchanged.`);
+        say('Sync incomplete — see Settings status');
+      }
+    } catch (err) {
+      showBackendStatus(`Sync failed — ${err.message}. Local data is unchanged.`);
+      say('Sync failed');
+    } finally { setBackendBusy(false); }
+  });
+
+  document.querySelector('#backend-create-session')?.addEventListener('click', async () => {
+    setBackendBusy(true);
+    try {
+      saveBackendForm();
+      const subjectInput = document.querySelector('#backend-consent-subject');
+      const consentSubject = subjectInput ? subjectInput.value.trim() : '';
+      if (!consentSubject) {
+        showBackendStatus('Enter the consent subject ID first — a backend session is never created without recorded consent.');
+        say('Consent subject ID required');
+        subjectInput?.focus();
+        return;
+      }
+      backendState.consentSubject = consentSubject;
+      showBackendStatus('Recording consent, then creating the backend session…');
+      const consent = await backendFetch('/v1/consents', {
+        method: 'POST',
+        body: {
+          subject: consentSubject,
+          consent_subject: consentSubject,
+          scopes: ['meeting', 'notes']
+        }
+      });
+      const session = await backendFetch('/v1/sessions', {
+        method: 'POST',
+        body: {
+          consent_subject: consentSubject,
+          consent_id: consent.id || consent.consent_id || undefined,
+          display_name: displayName(),
+          purpose: 'Disclosed AI twin session from the studio'
+        }
+      });
+      const sessionId = session.session_id || session.id || '';
+      if (!sessionId) throw new Error('Backend did not return a session id');
+      backendState.sessionId = sessionId;
+      sessionSet(BACKEND_SESSION_KEY, sessionId);
+      /* Any participant token in the response is deliberately not stored
+         or shown — the agent/OBS bridge owns meeting media. */
+      showBackendStatus(`Backend session created (${sessionId.slice(0, 8)}…)${session.room ? ` in room ${session.room}` : ''}. Consent recorded for ${consentSubject}. Joining an external meeting still needs the agent data channel / OBS bridge.`);
+      say('Backend session created');
+      render();
+    } catch (err) {
+      showBackendStatus(`Could not create backend session — ${err.message}. No session was started from this page.`);
+      say('Backend session failed');
+    } finally { setBackendBusy(false); }
+  });
+
+  document.querySelector('#backend-disconnect')?.addEventListener('click', () => {
+    sessionSet(BACKEND_URL_KEY, '');
+    sessionSet(BACKEND_TOKEN_KEY, '');
+    sessionSet(BACKEND_SESSION_KEY, '');
+    backendState.connected = false;
+    backendState.health = null;
+    backendState.metrics = null;
+    backendState.sessionId = '';
+    backendState.lastError = '';
+    backendState.message = '';
+    say('Backend connection forgotten for this tab');
+    render();
+  });
+
   document.querySelector('#export-data')?.addEventListener('click', () => {
     download('viswatra-ai-twin-data.json', JSON.stringify(exportData(), null, 2), 'application/json');
     say('Data exported');
@@ -1573,12 +1928,31 @@ const ROUTES = {
 };
 
 let currentRoute = null;
+let restoringHash = false;
 function render() {
+  /* Restoring the hash after a cancelled live-session leave fires
+     hashchange again; swallow exactly that one event, no loop. */
+  if (restoringHash) { restoringHash = false; return; }
+  /* '#main' is the skip-link target, never a route: ignore it so it can
+     never render the 404 view (the click handler focuses #main). */
+  if (location.hash === '#main' && currentRoute !== null) return;
+  const route = location.hash === '#main' ? '/' : (location.hash.replace(/^#/, '') || '/');
+  /* Live preview navigate-away guard: leaving a running/paused preview
+     with a conversation log asks first. Cancelling restores '#/live'
+     and keeps the session, its timers and its log untouched. */
+  if (currentRoute === '/live' && route !== '/live'
+    && (liveState.status === 'live' || liveState.status === 'paused')
+    && liveState.log.length > 0) {
+    if (!confirm('Leave the live preview? The current session and its unsaved conversation will be discarded. End & save notes first to keep them.')) {
+      restoringHash = true;
+      location.hash = '#/live';
+      return;
+    }
+  }
   /* Central cleanup: every view timer (session clock, delayed preview
      answers, render-preview progress) stops on route change, so nothing
      fires after the user has left the view that created it. */
   clearViewTimers();
-  const route = location.hash.replace(/^#/, '') || '/';
   if (currentRoute === '/live' && route !== '/live') {
     liveState = { status: 'idle', meetingId: liveState.meetingId, log: [] };
   }
@@ -1601,12 +1975,31 @@ function render() {
   window.scrollTo({ top: 0 });
 }
 
+/* Skip link: move focus to <main> without touching the hash, so the
+   hash router never sees '#main' and never renders a 404 for it. */
+document.querySelector('.skip')?.addEventListener('click', (event) => {
+  event.preventDefault();
+  main.focus({ preventScroll: false });
+});
+
 const menuButton = document.querySelector('.menu');
+function closeMenu(returnFocus) {
+  const nav = document.querySelector('#nav');
+  if (!nav.classList.contains('open')) return false;
+  nav.classList.remove('open');
+  menuButton.setAttribute('aria-expanded', 'false');
+  menuButton.setAttribute('aria-label', 'Open menu');
+  if (returnFocus) menuButton.focus();
+  return true;
+}
 menuButton.addEventListener('click', () => {
   const nav = document.querySelector('#nav');
   const open = nav.classList.toggle('open');
   menuButton.setAttribute('aria-expanded', String(open));
   menuButton.setAttribute('aria-label', open ? 'Close menu' : 'Open menu');
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') closeMenu(true);
 });
 
 window.addEventListener('hashchange', render);

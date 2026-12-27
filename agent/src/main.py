@@ -7,10 +7,15 @@ pass before the Simli avatar starts. A watchdog ends the session at the
 reserved allowance even if no further user turn arrives, and a consent
 watchdog polls consent/cost limits every 2 seconds so a revocation (or
 cap breach) ends the session immediately, not at the next user turn.
+Any unexpected consent-check failure also ends the session (audit #3
+fail-closed: an unverifiable consent state is not consent). A human
+operator can take over / resume via room data messages
+{"type": "takeover"} / {"type": "resume"} (audit #3).
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from pathlib import Path
@@ -88,6 +93,138 @@ def _check_runtime_consent(runtime, participants=None) -> None:
     if store is not None and subject:
         for scope in ("meeting", "notes"):
             store.require(subject, scope)
+
+
+# -- human takeover via room data (audit #3) ---------------------------
+# Operator control messages are JSON data packets:
+#   {"type": "takeover"}  agent speech/turns suppressed immediately
+#   {"type": "resume"}    agent resumes
+# The agent acknowledges with {"type": "takeover_ack", ...} on topic
+# "takeover" when the room allows publishing. NOTE: any participant
+# who can publish data could send these, so operator tokens must be
+# the only ones granted data-publish permission for control; client
+# tokens should not be able to publish data at all.
+TAKEOVER_TOPIC = "takeover"
+_MAX_CONTROL_PAYLOAD_BYTES = 4096
+
+
+def parse_takeover_message(packet):
+    """Return "takeover"/"resume" for a control packet, else None.
+
+    Accepts a LiveKit DataPacket (``.data`` bytes), raw bytes/str, or
+    an already-decoded dict. Malformed, oversized or unrelated
+    payloads (including our own takeover_ack) return None and must
+    never change state.
+    """
+    data = getattr(packet, "data", packet)
+    if isinstance(data, (bytes, bytearray)):
+        if len(data) > _MAX_CONTROL_PAYLOAD_BYTES:
+            return None
+        try:
+            data = bytes(data).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if isinstance(data, str):
+        if len(data) > _MAX_CONTROL_PAYLOAD_BYTES:
+            return None
+        try:
+            data = json.loads(data)
+        except ValueError:
+            return None
+    if not isinstance(data, dict):
+        return None
+    kind = str(data.get("type") or "").strip().lower()
+    return kind if kind in ("takeover", "resume") else None
+
+
+async def _publish_takeover_ack(room, active: bool) -> bool:
+    """Publish the takeover ack if possible; never raises."""
+    participant = getattr(room, "local_participant", None)
+    publish = getattr(participant, "publish_data", None)
+    if not callable(publish):
+        return False
+    payload = json.dumps({
+        "type": "takeover_ack",
+        "takeover": bool(active),
+        "state": "takeover" if active else "resumed",
+    }).encode("utf-8")
+    try:
+        try:
+            result = publish(payload, reliable=True,
+                             topic=TAKEOVER_TOPIC)
+        except TypeError:
+            result = publish(payload)
+        if asyncio.iscoroutine(result) or hasattr(result, "__await__"):
+            await result
+        return True
+    except Exception:
+        log.warning("Takeover ack publish failed", exc_info=True)
+        return False
+
+
+async def handle_takeover_packet(packet, runtime, session,
+                                 room=None) -> bool:
+    """Apply one room data packet; True when it was a control message.
+
+    State is set BEFORE interrupting, so the TTS guard suppresses
+    speech immediately even if interrupt() is unavailable or fails.
+    Never raises: a bad control packet must not kill the session.
+    """
+    kind = parse_takeover_message(packet)
+    if kind is None:
+        return False
+    active = kind == "takeover"
+    setter = getattr(runtime, "set_takeover", None)
+    if callable(setter):
+        setter(active)
+    else:
+        runtime.takeover_active = active
+    log.warning("Human takeover %s via room data message",
+                "activated" if active else "released (resume)")
+    if active:
+        interrupt = getattr(session, "interrupt", None)
+        if callable(interrupt):
+            try:
+                try:
+                    # force: also stop uninterruptible (disclosure)
+                    # speech; older/fake sessions may not accept it.
+                    result = interrupt(force=True)
+                except TypeError:
+                    result = interrupt()
+                if asyncio.iscoroutine(result) \
+                        or hasattr(result, "__await__"):
+                    await result
+            except Exception:
+                log.warning("Session interrupt on takeover failed; "
+                            "TTS guard still suppresses speech",
+                            exc_info=True)
+    await _publish_takeover_ack(room, active)
+    return True
+
+
+def register_takeover_handler(room, runtime, session) -> bool:
+    """Register the room data_received takeover handler. Never raises."""
+    on_room = getattr(room, "on", None)
+    if not callable(on_room):
+        return False
+
+    def _on_data_received(packet):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            log.warning("Takeover packet received with no running "
+                        "loop; ignored")
+            return
+        loop.create_task(
+            handle_takeover_packet(packet, runtime, session, room))
+
+    try:
+        on_room("data_received", _on_data_received)
+    except Exception:
+        log.exception("Could not register data_received takeover "
+                      "handler")
+        return False
+    return True
 
 
 async def run_session(session, avatar, ctx, runtime, agent,
@@ -170,18 +307,23 @@ async def run_session(session, avatar, ctx, runtime, agent,
                 await end_once()
                 return
             except Exception:
-                # A non-consent failure in the check itself must not
-                # silently kill (or silently unguard) the session: log
-                # it and keep polling; consent-store corruption raises
-                # ConsentError above and fails closed.
-                log.exception("Consent watchdog check failed; "
-                              "continuing to poll")
+                # Fail closed (audit #3): if consent cannot be
+                # verified, it is not consent. An unexpected check
+                # failure ends the session exactly like a revocation;
+                # polling on would run the meeting unguarded.
+                log.exception("Consent watchdog check failed; ending "
+                              "session fail-closed")
+                await end_once()
+                return
 
     # Late joiners (audit #2 item 2): authenticate each new participant
     # immediately; unknown/unconsented joiner ends the session
     # fail-closed. The 2s poll below re-checks the full roster as a
     # belt-and-braces path if an event is ever missed.
     room = getattr(ctx, "room", None)
+    # Human takeover control channel (audit #3), armed before the
+    # avatar/session start so takeover works during disclosure too.
+    register_takeover_handler(room, runtime, session)
     on_room = getattr(room, "on", None)
     if callable(on_room):
         def _on_participant_connected(participant):
@@ -220,6 +362,51 @@ async def run_session(session, avatar, ctx, runtime, agent,
         runtime.finish()
 
 
+class _FinishOnce:
+    """Call runtime.finish() at most once, however many paths ask."""
+
+    def __init__(self, runtime):
+        self._runtime = runtime
+        self._original = runtime.finish
+        self.called = False
+
+    def __call__(self):
+        if self.called:
+            return ()
+        self.called = True
+        return self._original()
+
+
+async def run_after_reservation(runtime, operation):
+    """Run ``operation()`` (an awaitable factory) after reservation.
+
+    Reservation cleanup (audit #3): build_agent_session / attach /
+    agent construction / run_session failures must never leak the
+    reserved minutes or skip notes settlement. runtime.finish() is
+    invoked exactly once on every path - including when run_session's
+    own finally already called it - and the original exception is
+    re-raised (a finish() failure while handling it is logged, never
+    allowed to mask it). Cancellation counts as an exception here.
+    """
+    finish_once = _FinishOnce(runtime)
+    runtime.finish = finish_once
+    try:
+        result = await operation()
+    except BaseException:
+        log.exception("Session setup/run failed after reservation; "
+                      "finishing runtime to release it")
+        try:
+            finish_once()
+        except Exception:
+            log.exception("runtime.finish() failed during cleanup")
+        raise
+    else:
+        finish_once()
+        return result
+    finally:
+        runtime.finish = finish_once._original
+
+
 async def entrypoint(ctx) -> None:
     """Module-level so the job process pool can pickle it (forkserver)."""
     config = load_config()
@@ -236,12 +423,26 @@ async def entrypoint(ctx) -> None:
         log.warning("Refusing session before paid providers: %s", exc)
         runtime.finish()
         return
+    except BaseException:
+        # Unexpected start failure may still hold a partial
+        # reservation: settle/release it, then surface the failure.
+        log.exception("Session start failed; finishing runtime")
+        try:
+            runtime.finish()
+        except Exception:
+            log.exception("runtime.finish() failed during cleanup")
+        raise
     userdata = getattr(getattr(ctx, "proc", None), "userdata", {}) or {}
-    session, avatar = build_agent_session(config, vad=userdata.get("vad"))
-    attach_latency_metrics(session, runtime)
-    agent = make_agent_class(runtime)()
-    await run_session(session, avatar, ctx, runtime, agent,
-                      reservation.minutes)
+
+    async def _build_and_run():
+        session, avatar = build_agent_session(
+            config, vad=userdata.get("vad"))
+        attach_latency_metrics(session, runtime)
+        agent = make_agent_class(runtime)()
+        await run_session(session, avatar, ctx, runtime, agent,
+                          reservation.minutes)
+
+    await run_after_reservation(runtime, _build_and_run)
 
 
 def prewarm(proc) -> None:

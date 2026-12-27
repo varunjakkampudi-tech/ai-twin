@@ -59,7 +59,33 @@ checks = {
     "no-personal-name-ui": PERSONAL_NAME not in ui,
     "no-prices-ui": not PRICE_PATTERN.search(ui),
     "no-secrets-ui": not SECRET_PATTERN.search(ui),
-    "no-network-calls": "fetch(" not in js + lib and "XMLHttpRequest" not in js + lib,
+    # Network only to the user-configured backend, only from backendFetch:
+    # exactly one fetch call site, no XHR, no hardcoded http(s) endpoint.
+    "network-only-configured-backend": js.count("fetch(") == 1
+    and "fetch(base + path" in js
+    and "XMLHttpRequest" not in js + lib
+    and not re.search(r"fetch\(\s*['\"]https?://", js),
+    "backend-endpoints": all(
+        ep in js for ep in (
+            "'/health'", "'/v1/metrics'", "'/v1/notes'", "'/v1/knowledge'",
+            "'/v1/consents'", "'/v1/sessions'", "/events",
+            "takeover_requested", "consent_subject",
+        )),
+    # Backend URL/token: sessionStorage only, never localStorage/export.
+    "backend-token-session-only": "sessionStorage" in js
+    and "twin-backend-token" in js
+    and not re.search(r"localStorage\.(?:setItem|getItem)\([^)]*backend", js)
+    and "backend" not in js.split("EXPORT_KEYS = [")[1].split("]")[0],
+    "backend-honest-status": "Not connected — local preview" in js
+    and "agent data channel / OBS" in js,
+    "skip-link-focuses-main": "main.focus(" in js
+    and "location.hash === '#main'" in js,
+    "menu-escape-returns-focus": "event.key === 'Escape'" in js
+    and "closeMenu(true)" in js and "menuButton.focus()" in js,
+    "live-navigate-away-guard": "Leave the live preview?" in js
+    and "restoringHash" in js,
+    "storage-failures-surfaced": "Storage full/blocked — changes may not save" in js
+    and "storageParseWarned" in js and "return false; }" in js,
     "architecture-doc": (ROOT / "docs" / "ARCHITECTURE.md").exists(),
     "smoke-test-doc": (ROOT / "docs" / "SMOKE-TEST.md").exists(),
     "screen-map-doc": (ROOT / "docs" / "SCREEN-MAP.md").exists(),

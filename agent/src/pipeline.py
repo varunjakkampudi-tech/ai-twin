@@ -21,11 +21,13 @@ keyed run; guardrail interception in tts_node does not depend on metrics.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
 from pathlib import Path
 
+from .backend_sync import BackendSyncClient
 from .config import Config
 from .consent import (ConsentError, ConsentStore, is_agent_participant,
                       participant_consent_subject)
@@ -54,6 +56,16 @@ class DisclosureError(RuntimeError):
     """Conversation attempted before disclosure playback was confirmed."""
 
 
+class HumanTakeoverError(DisclosureError):
+    """User turn attempted while a human has taken over the meeting.
+
+    Subclasses DisclosureError so the agent turn handler drops the
+    turn (StopResponse) through the same fail-closed path: while
+    takeover is active the agent must not reply, speak or take notes
+    on the human's conversation.
+    """
+
+
 AGENT_DIR = Path(__file__).resolve().parent.parent
 
 
@@ -67,7 +79,7 @@ class TwinRuntime:
     """
 
     def __init__(self, config: Config, platform="", client="", goal="",
-                 consent_subject=""):
+                 consent_subject="", backend_sync=None):
         self.config = config
         self.kb = KnowledgeBase.load(AGENT_DIR / "knowledge.json")
         self.notes = SessionNotes(
@@ -105,6 +117,17 @@ class TwinRuntime:
         self.disclosure_state = "pending"  # pending|confirmed|failed
         self._disclosure_gate_armed = False
         self._disclosure_in_progress = False
+        # Human takeover (audit #3): while active the TTS guard
+        # suppresses all speech and user turns are blocked. Toggled
+        # by the room data_received handler in src/main.py.
+        self.takeover_active = False
+        # Optional backend sync (audit #3); inert unless BACKEND_URL,
+        # BACKEND_API_TOKEN and BACKEND_SESSION_ID are all set.
+        self.backend = backend_sync or BackendSyncClient.from_config(config)
+        if self.backend.partially_configured:
+            log.warning("Backend sync partially configured (need "
+                        "BACKEND_URL, BACKEND_API_TOKEN and "
+                        "BACKEND_SESSION_ID); sync disabled")
 
     # -- lifecycle --------------------------------------------------------
     def start(self, participants=None):
@@ -257,6 +280,21 @@ class TwinRuntime:
         """True while live conversation must wait for disclosure."""
         return self._disclosure_gate_armed and not self.disclosure_confirmed
 
+    # -- human takeover (audit #3) ---------------------------------------
+    def set_takeover(self, active: bool) -> bool:
+        """Set human-takeover state; returns True when it changed."""
+        active = bool(active)
+        changed = active != self.takeover_active
+        self.takeover_active = active
+        if changed:
+            log.warning("Human takeover %s",
+                        "ACTIVE: agent speech/turns suppressed"
+                        if active else "ended: agent resumed")
+        return changed
+
+    def is_takeover_active(self) -> bool:
+        return bool(self.takeover_active)
+
     async def deliver_disclosure(self, say) -> bool:
         """Speak the disclosure greeting; confirm only after playback.
 
@@ -269,6 +307,9 @@ class TwinRuntime:
         self.arm_disclosure_gate()
         self._disclosure_in_progress = True
         try:
+            if self.takeover_active:
+                raise DisclosureError(
+                    "Human takeover active; disclosure not delivered")
             handle = say(self.handle_agent_text(
                 greeting(self.config.display_name)))
             wait = getattr(handle, "wait_for_playout", None)
@@ -280,6 +321,11 @@ class TwinRuntime:
                     await handle
             if getattr(handle, "interrupted", False):
                 raise DisclosureError("Disclosure playback was interrupted")
+            if self.takeover_active:
+                # Speech was suppressed mid-disclosure: playback of
+                # silence must never count as confirmed disclosure.
+                raise DisclosureError(
+                    "Human takeover during disclosure playback")
             exception = getattr(handle, "exception", None)
             if callable(exception):
                 try:
@@ -299,6 +345,17 @@ class TwinRuntime:
             self._disclosure_in_progress = False
         self.disclosure_state = "confirmed"
         self.notes.disclosure_given = True
+        if self.backend.configured:
+            # Sync off the event loop; client never raises (3s cap).
+            # Guarded anyway: backend trouble must not un-confirm a
+            # disclosure that was actually played.
+            try:
+                await asyncio.to_thread(
+                    self.backend.disclosure_confirmed,
+                    {"agent_session_id": self.notes.session_id})
+            except Exception:
+                log.warning("Backend disclosure sync failed",
+                            exc_info=True)
         return True
 
     # -- TTS language safety (audit #2 item 5) ----------------------------
@@ -336,6 +393,9 @@ class TwinRuntime:
         Consent revocation or cost-cap expiry returns a stop reply instead
         of letting the LLM continue; the caller ends the session after it.
         """
+        if self.takeover_active:
+            raise HumanTakeoverError(
+                "Human takeover active; agent turn blocked")
         if self.conversation_blocked():
             raise DisclosureError(
                 "Conversation blocked until disclosure playback is "
@@ -431,15 +491,24 @@ class TwinRuntime:
         return spoken
 
     def handle_agent_text(self, text: str) -> str:
+        """Sanitize agent text. Credits are NOT counted here (audit #3):
+        canned/disclosure text counted here was counted again when it
+        reached TTS, while streamed LLM text was never counted. The
+        single counting point is guard_tts_text_stream(), which sees
+        the actual provider-bound text exactly once."""
         safe = sanitize_output(text, self.config.display_name,
                                self.spoken_language())
         if safe != text:
             log.warning("Blocked generated output; substituting policy reply")
-        self.credits.record(safe)
-        if self.credits.should_warn():
+        return safe
+
+    def record_spoken_chunk(self, text: str, stream_token=None) -> float:
+        """Count one provider-bound TTS chunk; warn once at threshold."""
+        credits = self.credits.record_chunk(text, stream_token)
+        if credits and self.credits.should_warn():
             log.warning("Credit estimate this session: %s",
                         self.credits.summary())
-        return safe
+        return credits
 
     def elapsed_minutes(self) -> float:
         return (time.monotonic() - self.started_monotonic) / 60.0
@@ -461,13 +530,40 @@ class TwinRuntime:
             minutes)
         key = (load_encryption_key(self.config.notes_encryption_key)
                if self.config.notes_encryption_key else None)
-        paths = self.notes.write(
-            self.config.sessions_dir, encryption_key=key,
-            require_encryption=bool(key) or self._started)
-        deleted = purge_expired(self.config.sessions_dir,
-                                self.config.notes_retention_days)
-        if deleted:
-            log.info("Retention purge deleted %d expired note file(s)", len(deleted))
+        paths = ()
+        try:
+            paths = self.notes.write(
+                self.config.sessions_dir, encryption_key=key,
+                require_encryption=bool(key) or self._started)
+            deleted = purge_expired(self.config.sessions_dir,
+                                    self.config.notes_retention_days)
+            if deleted:
+                log.info("Retention purge deleted %d expired note "
+                         "file(s)", len(deleted))
+        finally:
+            # Backend sync (audit #3) runs even if local notes write
+            # failed; the client never raises and is inert unless
+            # fully configured. Note first, then the finished event.
+            if self.backend.configured:
+                try:
+                    self.backend.post_note(self.notes.to_dict())
+                except Exception:
+                    log.warning("Backend note sync failed",
+                                exc_info=True)
+                try:
+                    self.backend.post_event("session_finished", {
+                        "agent_session_id": self.notes.session_id,
+                        "minutes_used": round(minutes, 2),
+                        "disclosure_given": self.notes.disclosure_given,
+                        "takeover_active": self.takeover_active,
+                        "credits": self.credits.summary(),
+                        "latency": {**self.latency.summary(),
+                                    "gate": self.latency.gate_verdict()},
+                        "notes_files_written": len(paths),
+                    })
+                except Exception:
+                    log.warning("Backend session-finished sync failed",
+                                exc_info=True)
         log.info("Session credit estimate: %s", self.credits.summary())
         log.info("Session notes written: %s", ", ".join(str(p) for p in paths))
         return paths
@@ -675,31 +771,58 @@ def attach_latency_metrics(session, runtime: TwinRuntime) -> None:
 
 
 async def guard_tts_text_stream(chunks, runtime: TwinRuntime):
-    """Last TTS guard: never synthesise unspeakable-language script.
+    """Last TTS guard + single credit-counting point (audit #3).
 
-    Each sentence chunk whose script the provider cannot speak is
-    replaced once by the English notice; further such chunks are
-    suppressed. While disclosure playback is unconfirmed, non-
-    disclosure speech is suppressed entirely (audit #2 items 5+9).
+    Every provider-bound chunk is counted exactly once here, as it is
+    yielded to TTS: streamed LLM chunks, canned replies and the
+    disclosure greeting all pass through this stream. Suppressed
+    chunks are never counted - speech before disclosure confirmation,
+    speech during human takeover, and repeated language notices.
+    A substituted English notice is counted as the notice text
+    actually spoken, not the suppressed script. One stream counts as
+    at most one spoken turn, however many chunks it carries.
+
+    Language safety: each sentence chunk whose script the provider
+    cannot speak is replaced once by the English notice; further
+    such chunks are suppressed.
     """
-    async for chunk in chunks:
-        if runtime.conversation_blocked() \
-                and not runtime._disclosure_in_progress:
-            log.warning("Suppressing speech before disclosure confirmed")
-            continue
-        spoken, _lang, substituted = safe_tts_text(
-            chunk, runtime.reply_language, runtime.config.tts_provider,
-            runtime.config.deepgram_tts_model)
-        if substituted:
-            log.warning("TTS provider %s cannot speak %s; substituted "
-                        "English notice (never garble Telugu/Hindi)",
-                        runtime.config.tts_provider,
-                        script_language(chunk) or runtime.reply_language)
-            if not runtime.consume_tts_notice():
+    credits = getattr(runtime, "credits", None)
+    record = getattr(runtime, "record_spoken_chunk", None)
+    stream_token = credits.begin_stream() if credits is not None else None
+    try:
+        async for chunk in chunks:
+            if getattr(runtime, "takeover_active", False):
+                log.warning("Suppressing speech during human takeover")
                 continue
-            yield spoken + " "
-        else:
-            yield chunk
+            if runtime.conversation_blocked() \
+                    and not runtime._disclosure_in_progress:
+                log.warning("Suppressing speech before disclosure "
+                            "confirmed")
+                continue
+            spoken, _lang, substituted = safe_tts_text(
+                chunk, runtime.reply_language,
+                runtime.config.tts_provider,
+                runtime.config.deepgram_tts_model)
+            if substituted:
+                log.warning("TTS provider %s cannot speak %s; "
+                            "substituted English notice (never garble "
+                            "Telugu/Hindi)",
+                            runtime.config.tts_provider,
+                            script_language(chunk)
+                            or runtime.reply_language)
+                if not runtime.consume_tts_notice():
+                    continue
+                out = spoken + " "
+            else:
+                out = chunk
+            if callable(record):
+                record(out, stream_token)
+            elif credits is not None:
+                credits.record_chunk(out, stream_token)
+            yield out
+    finally:
+        if credits is not None:
+            credits.end_stream(stream_token)
 
 
 def set_tts_language(tts, runtime: TwinRuntime) -> bool:
@@ -792,11 +915,20 @@ def make_agent_class(runtime: TwinRuntime):
         async def on_user_turn_completed(self, turn_ctx, new_message):
             # Signature + StopResponse verified on livekit-agents 1.8.13.
             text = getattr(new_message, "text_content", "") or ""
+            if runtime.takeover_active:
+                # Human has the meeting: no reply, no notes, no LLM.
+                log.warning("User turn blocked during human takeover")
+                try:
+                    from livekit.agents import StopResponse
+                    raise StopResponse()
+                except ImportError:
+                    return
             runtime.begin_turn()
             try:
                 canned = runtime.handle_user_text(text)
             except DisclosureError:
-                # Blocked until disclosure playback confirms (item 9):
+                # Blocked until disclosure confirms (item 9) or while
+                # a human takeover is active (audit #3):
                 # drop this turn, no LLM reply, user repeats after.
                 log.warning("User turn blocked before disclosure "
                             "confirmation")

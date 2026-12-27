@@ -176,20 +176,21 @@ class TestConsentWatchdog(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(task, timeout=2)
         self.assertEqual(runtime.finish_calls, 1)
 
-    async def test_unexpected_check_error_does_not_kill_or_unguard(self):
+    async def test_unexpected_check_error_ends_session_fail_closed(self):
+        # Audit #3: unverifiable consent is not consent. An unexpected
+        # check failure ends the session on the first poll instead of
+        # continuing to run unguarded.
         class FlakyRuntime(FakeRuntime):
             def check_live_limits(self):
                 self.check_calls += 1
-                if self.check_calls == 1:
-                    raise RuntimeError("transient store read glitch")
-                if self.check_calls >= 3:
-                    raise ConsentError("meeting consent was revoked")
+                raise RuntimeError("transient store read glitch")
 
         session, runtime = FakeSession(), FlakyRuntime()
         with self.assertLogs("ai-twin-agent", level="ERROR"):
             await self._run(session, runtime)
         self.assertEqual(session.aclose_calls, 1,
-                         "polling stopped after a transient error")
+                         "unexpected consent error did not end session")
+        self.assertEqual(runtime.check_calls, 1)
         self.assertEqual(runtime.finish_calls, 1)
 
     async def test_start_failure_still_finishes_once(self):

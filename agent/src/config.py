@@ -82,6 +82,11 @@ class Config:
     consent_subject: str = ""         # operator-set subject for this deployment
     notes_encryption_key: str = ""    # base64 32-byte key; required live
     notes_retention_days: int = 30
+    # Optional backend sync (audit #3): all three or none. BACKEND_URL
+    # is the API base; events/notes POST under /sessions/<id>/...
+    backend_url: str = ""
+    backend_api_token: str = ""
+    backend_session_id: str = ""
 
     @classmethod
     def from_env(cls, env=None) -> "Config":
@@ -120,6 +125,9 @@ class Config:
             consent_subject=get("CONSENT_SUBJECT"),
             notes_encryption_key=get("NOTES_ENCRYPTION_KEY"),
             notes_retention_days=_int(env, "NOTES_RETENTION_DAYS", 30),
+            backend_url=get("BACKEND_URL").rstrip("/"),
+            backend_api_token=get("BACKEND_API_TOKEN"),
+            backend_session_id=get("BACKEND_SESSION_ID"),
         )
         if cfg.max_session_minutes > cfg.max_monthly_minutes:
             raise ConfigError("MAX_SESSION_MINUTES cannot exceed MAX_MONTHLY_MINUTES")
@@ -137,6 +145,23 @@ class Config:
             raise ConfigError("LLM_BASE_URL must be https:// (keys in transit)")
         if cfg.livekit_url and not cfg.livekit_url.startswith(("wss://", "https://")):
             raise ConfigError("LIVEKIT_URL must be wss:// or https://")
+        if cfg.backend_url:
+            # The API token rides in the Authorization header: https
+            # everywhere except a local development backend.
+            from urllib.parse import urlparse
+            parsed = urlparse(cfg.backend_url)
+            local = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+            if parsed.scheme != "https" and not (parsed.scheme == "http" and local):
+                raise ConfigError(
+                    "BACKEND_URL must be https:// (http:// only for "
+                    "localhost) so the API token is never sent in clear")
+            if parsed.query or parsed.fragment:
+                raise ConfigError(
+                    "BACKEND_URL must not contain a query or fragment")
+            if parsed.username or parsed.password:
+                raise ConfigError(
+                    "BACKEND_URL must not embed credentials; use "
+                    "BACKEND_API_TOKEN")
         return cfg
 
     def missing_for_live(self) -> list:

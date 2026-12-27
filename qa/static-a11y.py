@@ -72,6 +72,20 @@ checks = {
     "no-fixed-body-width": not re.search(r"body\{[^}]*width:\d+px", css),
     "preview-banner-all-routes": js.count("previewBanner()") >= 12,
     "takeover-control": 'id="session-takeover"' in js,
+    # Skip link must focus <main>, never hash-route to a 404.
+    "skip-link-focuses-main": "main.focus(" in js
+    and "event.preventDefault()" in js
+    and "location.hash === '#main'" in js,
+    "main-focusable": '<main id="main" tabindex="-1">' in html,
+    # Mobile menu: Escape closes and returns focus to the menu button.
+    "menu-escape-returns-focus": "event.key === 'Escape'" in js
+    and "closeMenu(true)" in js and "menuButton.focus()" in js,
+    "live-navigate-away-guard": "Leave the live preview?" in js
+    and "restoringHash" in js,
+    "backend-panel-labelled": 'id="backend-title"' in js
+    and 'for="backend-url"' in js and 'for="backend-token"' in js
+    and 'for="backend-consent-subject"' in js
+    and 'aria-live="polite"' in js,
     **{f"contrast-aa-{n}": contrast(fg, bg) >= 4.5 for n, (fg, bg) in pairs.items()},
 }
 

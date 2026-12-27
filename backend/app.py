@@ -1,4 +1,4 @@
-"""AI Twin backend bridge (audit #2, items 3+10) — safe slice, not full SaaS.
+"""AI Twin backend bridge (audits #2-#3) — safe slice, not full SaaS.
 
 Stdlib-only HTTP layer (``http.server``) plus two pinned dependencies already
 present in the agent venv: ``cryptography`` (AES-256-GCM at rest) and
@@ -23,18 +23,28 @@ Security properties
 - Per-owner isolation: records live under ``sha256(owner_id)`` and every
   lookup is scoped to the caller's owner directory, so a cross-owner id is
   indistinguishable from a missing one (404, no enumeration oracle).
-- AES-256-GCM encryption at rest for session, event, note and knowledge
-  record bodies; AAD binds ciphertext to ``owner:kind:id`` so a record file
+- AES-256-GCM encryption at rest for session, event, note, knowledge
+  and consent record bodies; AAD binds ciphertext to ``owner:kind:id``
+  so a record file
   copied into another owner's tree will not decrypt. Only non-sensitive
   envelope metadata (id, kind, timestamps) is plaintext.
 - Files 0600 in 0700 directories, atomic write-then-rename.
 - LiveKit participant tokens are minted server-side only, short TTL
   (default 10 min, capped 60), room-scoped, ``can_update_own_metadata``
   disabled, and carry an AI-disclosure flag in participant metadata.
-- Request bodies capped (64 KiB), simple per-owner fixed-window rate limit
-  (single-process only), ``Cache-Control: no-store``, no CORS headers
-  (cross-origin browser access denied by default), no secrets or bodies in
-  logs.
+- Session creation requires an active, unexpired, owner-scoped consent
+  record covering both the ``meeting`` and ``notes`` scopes for the named
+  consent subject; disclosure starts unconfirmed and is only marked given
+  when a ``disclosure_playback_confirmed`` event arrives.
+- Request bodies capped (64 KiB) with framing validated *before* any body
+  read (invalid/negative ``Content-Length`` 400, oversized 413, chunked
+  411), a socket timeout on every connection, simple per-owner
+  fixed-window rate limit (single-process only), ``Cache-Control:
+  no-store``, CORS restricted to an explicit origin allowlist
+  (``BACKEND_CORS_ORIGINS``, localhost studio origins by default; no
+  wildcard, no credentials), and structured logs/metrics that carry
+  only method, route template and status — never headers, bodies,
+  tokens or record ids.
 """
 from __future__ import annotations
 
@@ -44,6 +54,7 @@ import hmac
 import json
 import os
 import re
+import sys
 import threading
 import time
 import uuid
@@ -55,6 +66,7 @@ from urllib.parse import urlparse
 
 MAX_BODY_BYTES = 64 * 1024
 MAX_TEXT_CHARS = 20_000
+SOCKET_TIMEOUT_SECONDS = 10
 DEFAULT_TOKEN_TTL_SECONDS = 600
 MAX_TOKEN_TTL_SECONDS = 3600
 DEFAULT_RETENTION_DAYS = 30
@@ -65,11 +77,89 @@ DISCLOSURE_TEXT = (
 _OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 _ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _EVENT_TYPE_RE = re.compile(r"^[a-z][a-z0-9_.\-]{0,63}$")
-_KINDS = ("sessions", "events", "notes", "knowledge")
+_KINDS = ("sessions", "events", "notes", "knowledge", "consents")
+CONSENT_SCOPES = ("meeting", "notes")
+REQUIRED_SESSION_SCOPES = frozenset(CONSENT_SCOPES)
+SESSION_STATUSES = ("created", "consented", "active", "paused",
+                    "completed", "terminated")
+# Allowed lifecycle edges. ``completed``/``terminated`` are terminal.
+# Early states may end directly (cancel/complete before going active);
+# anything not listed here is rejected with 409.
+SESSION_TRANSITIONS = {
+    "created": frozenset({"consented", "completed", "terminated"}),
+    "consented": frozenset({"active", "completed", "terminated"}),
+    "active": frozenset({"paused", "completed", "terminated"}),
+    "paused": frozenset({"active", "completed", "terminated"}),
+    "completed": frozenset(),
+    "terminated": frozenset(),
+}
+DISCLOSURE_EVENT_TYPE = "disclosure_playback_confirmed"
+DEFAULT_CORS_ORIGINS = ("http://localhost:4173", "http://127.0.0.1:4173")
+CORS_ALLOW_METHODS = ("GET", "POST", "DELETE", "OPTIONS")
+CORS_ALLOW_HEADERS = ("Authorization", "Content-Type")
 
 
 class ConfigError(RuntimeError):
     pass
+
+
+def normalize_origin(value) -> str | None:
+    """Normalise an Origin value to ``scheme://host[:port]`` or None.
+
+    Scheme/host are lowercased and default ports dropped (browsers omit
+    them in ``Origin``); anything with a path, query, fragment or
+    userinfo is not an origin and is rejected, as is ``*``/``null``.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or text in ("*", "null") or any(c.isspace() for c in text):
+        return None
+    parsed = urlparse(text)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return None
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment \
+            or parsed.username or parsed.password:
+        return None
+    try:
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if not host:
+        return None
+    host = host.lower()
+    if ":" in host:  # IPv6 literal
+        host = f"[{host}]"
+    scheme = parsed.scheme.lower()
+    if port is None or (scheme, port) in (("http", 80), ("https", 443)):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+def parse_cors_origins(raw=None) -> tuple:
+    """Parse ``BACKEND_CORS_ORIGINS`` (comma list) into an origin tuple.
+
+    ``None`` (unset) means the localhost studio defaults; an empty
+    string/list disables CORS entirely. Invalid entries (including
+    ``*``) raise ConfigError — fail loud at startup, never widen access
+    silently.
+    """
+    if raw is None:
+        return DEFAULT_CORS_ORIGINS
+    entries = raw.split(",") if isinstance(raw, str) else list(raw)
+    origins = []
+    for entry in entries:
+        if isinstance(entry, str) and not entry.strip():
+            continue
+        origin = normalize_origin(entry)
+        if origin is None:
+            raise ConfigError(
+                f"invalid CORS origin in BACKEND_CORS_ORIGINS: {entry!r} "
+                "(expected scheme://host[:port], no wildcard/path)")
+        if origin not in origins:
+            origins.append(origin)
+    return tuple(origins)
 
 
 def _utcnow() -> datetime:
@@ -78,6 +168,86 @@ def _utcnow() -> datetime:
 
 def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _parse_datetime(value) -> datetime | None:
+    """Parse an ISO-8601 datetime; return aware UTC or None if invalid."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:  # naive input is read as UTC, never local
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def route_template(raw_path: str) -> str:
+    """Map a request path to a bounded, id-free route template.
+
+    Used for metrics keys and log lines so record ids, query strings and
+    attacker-chosen path segments can never leak into either (and cannot
+    blow up metric cardinality).
+    """
+    path = urlparse(raw_path or "").path.rstrip("/") or "/"
+    parts = [p for p in path.split("/") if p]
+    if parts == ["health"]:
+        return "/health"
+    if len(parts) >= 2 and parts[0] == "v1":
+        resource = parts[1]
+        if resource == "sessions":
+            if len(parts) == 2:
+                return "/v1/sessions"
+            if len(parts) == 3:
+                return "/v1/sessions/{id}"
+            if len(parts) == 4 and parts[3] in ("events", "transition"):
+                return f"/v1/sessions/{{id}}/{parts[3]}"
+        elif resource in ("notes", "knowledge", "consents"):
+            if len(parts) == 2:
+                return f"/v1/{resource}"
+            if len(parts) == 3:
+                return f"/v1/{resource}/{{id}}"
+        elif resource in ("export", "metrics") and len(parts) == 2:
+            return f"/v1/{resource}"
+        elif resource == "retention" and parts[2:] == ["cleanup"]:
+            return "/v1/retention/cleanup"
+    return "unmatched"
+
+
+def format_structured_log(event: str, *, method: str | None = None,
+                          path: str | None = None,
+                          status: int | None = None,
+                          duration_ms: float | None = None) -> str:
+    """One redacted JSON log line.
+
+    Allowlist by construction: the only fields that can appear are the
+    timestamp, event name, HTTP method, route *template* (never the raw
+    path/query), status and duration. Headers, bodies and tokens have no
+    parameter to arrive through, so they cannot be logged by accident.
+    """
+    record = {"ts": _iso(_utcnow()), "event": str(event)[:64]}
+    if method:
+        record["method"] = re.sub(r"[^A-Z]", "", str(method).upper())[:16]
+    if path:
+        record["route"] = route_template(path)
+    if status is not None:
+        record["status"] = int(status)
+    if duration_ms is not None:
+        record["duration_ms"] = round(float(duration_ms), 3)
+    return json.dumps(record, separators=(",", ":"))
+
+
+def log_structured(event: str, *, stream=None, **fields) -> None:
+    """Write :func:`format_structured_log` output (stderr by default)."""
+    target = sys.stderr if stream is None else stream
+    try:
+        target.write(format_structured_log(event, **fields) + "\n")
+    except Exception:
+        pass  # logging must never break request handling
 
 
 def load_encryption_key(raw: str) -> bytes:
@@ -103,6 +273,12 @@ class BackendConfig:
     token_ttl_seconds: int = DEFAULT_TOKEN_TTL_SECONDS
     retention_days: int = DEFAULT_RETENTION_DAYS
     rate_limit_per_minute: int = 120
+    # Exact origins allowed cross-origin browser access (studio). Empty
+    # tuple disables CORS; never a wildcard.
+    cors_origins: tuple = DEFAULT_CORS_ORIGINS
+
+    def __post_init__(self):
+        self.cors_origins = parse_cors_origins(self.cors_origins)
 
     @classmethod
     def from_env(cls, env=None) -> "BackendConfig":
@@ -147,6 +323,10 @@ class BackendConfig:
             token_ttl_seconds=max(60, min(ttl, MAX_TOKEN_TTL_SECONDS)),
             retention_days=retention,
             rate_limit_per_minute=int(env.get("BACKEND_RATE_LIMIT_PER_MINUTE") or 120),
+            # Unset -> localhost studio defaults; set-but-empty disables.
+            cors_origins=parse_cors_origins(
+                env["BACKEND_CORS_ORIGINS"]
+                if "BACKEND_CORS_ORIGINS" in env else None),
         )
 
     @property
@@ -313,18 +493,102 @@ class BackendApp:
             self._mint = None
         self._rate: dict = {}
         self._rate_lock = threading.Lock()
+        # "METHOD /route/template" -> {status-as-str: count}; in-process
+        # only, reset on restart (documented in README).
+        self._metrics: dict = {}
+        self._metrics_lock = threading.Lock()
+
+    # -- metrics -----------------------------------------------------------
+    def record_metric(self, method: str, raw_path: str, status: int) -> None:
+        key = f"{str(method).upper()} {route_template(raw_path)}"
+        with self._metrics_lock:
+            by_status = self._metrics.setdefault(key, {})
+            by_status[str(int(status))] = by_status.get(str(int(status)), 0) + 1
+
+    def metrics_snapshot(self) -> dict:
+        with self._metrics_lock:
+            counters = {route: dict(by_status)
+                        for route, by_status in sorted(self._metrics.items())}
+        return {
+            "requests_total": sum(sum(s.values()) for s in counters.values()),
+            "by_route_status": counters,
+        }
+
+    # -- CORS --------------------------------------------------------------
+    def cors_headers(self, origin) -> dict:
+        """CORS response headers for a request ``Origin`` value.
+
+        ``Access-Control-Allow-Origin`` is emitted only when the origin
+        exactly matches the configured allowlist (echoing the configured
+        origin, never raw header bytes). ``Vary: Origin`` is always set
+        so caches key on it. No credentials header: auth is a bearer
+        token, not cookies.
+        """
+        headers = {"Vary": "Origin"}
+        normalized = normalize_origin(origin)
+        if normalized is not None and normalized in self.config.cors_origins:
+            headers.update({
+                "Access-Control-Allow-Origin": normalized,
+                "Access-Control-Allow-Headers":
+                    ", ".join(CORS_ALLOW_HEADERS),
+                "Access-Control-Allow-Methods":
+                    ", ".join(CORS_ALLOW_METHODS),
+                "Access-Control-Max-Age": "600",
+            })
+        return headers
+
+    def cors_preflight(self, headers: dict) -> tuple | None:
+        """Answer a CORS preflight, or None if this is not one.
+
+        A preflight is OPTIONS + Origin + Access-Control-Request-Method.
+        It never requires auth (browsers send no Authorization on
+        preflight) and never touches routing/rate limits. Returns
+        ``(status, response_headers)``: 204 for an allowlisted origin
+        requesting an allowed method/headers, else 403 with no
+        ``Access-Control-Allow-Origin``.
+        """
+        def _get(name):
+            return headers.get(name) or headers.get(name.title()) or ""
+        origin = _get("origin")
+        requested_method = _get("access-control-request-method").strip()
+        if not origin or not requested_method:
+            return None
+        normalized = normalize_origin(origin)
+        if normalized is None \
+                or normalized not in self.config.cors_origins:
+            return 403, {"Vary": "Origin"}
+        if requested_method.upper() not in CORS_ALLOW_METHODS:
+            return 403, {"Vary": "Origin"}
+        requested_headers = {
+            h.strip().lower()
+            for h in _get("access-control-request-headers").split(",")
+            if h.strip()
+        }
+        if not requested_headers.issubset(
+                {h.lower() for h in CORS_ALLOW_HEADERS}):
+            return 403, {"Vary": "Origin"}
+        return 204, self.cors_headers(origin)
 
     # -- auth / guards -----------------------------------------------------
     def _authenticate(self, headers: dict) -> str | None:
         header = headers.get("authorization") or headers.get("Authorization") or ""
-        if not header.startswith("Bearer "):
+        if isinstance(header, bytes):  # raw-socket callers; http.server
+            header = header.decode("latin-1")  # already decodes this way
+        if not isinstance(header, str):
             return None
-        presented = header[len("Bearer "):].strip()
+        scheme, _, presented = header.strip().partition(" ")
+        if scheme.lower() != "bearer":
+            return None
+        presented = presented.strip()
         if not presented:
             return None
+        # Compare as bytes: hmac.compare_digest(str, str) raises TypeError
+        # on non-ASCII input, which must be a plain 401, never a crash.
+        presented_bytes = presented.encode("utf-8", "surrogatepass")
         owner = None
         for token, token_owner in self.config.tokens.items():
-            if hmac.compare_digest(presented, token):
+            if hmac.compare_digest(presented_bytes,
+                                   str(token).encode("utf-8")):
                 owner = token_owner  # no early exit: timing must not
                 # reveal which configured token matched
         return owner
@@ -344,6 +608,12 @@ class BackendApp:
     # -- routing -----------------------------------------------------------
     def handle(self, method: str, raw_path: str, headers: dict,
                body: bytes = b"") -> tuple:
+        status, payload = self._handle(method, raw_path, headers, body)
+        self.record_metric(method, raw_path, status)
+        return status, payload
+
+    def _handle(self, method: str, raw_path: str, headers: dict,
+                body: bytes = b"") -> tuple:
         path = urlparse(raw_path).path.rstrip("/") or "/"
         if method == "GET" and path == "/health":
             return 200, {
@@ -394,11 +664,45 @@ class BackendApp:
                 return self._list(owner, "sessions")
             if len(parts) == 3 and method == "GET":
                 return self._get(owner, "sessions", parts[2])
+            if len(parts) == 3 and method == "DELETE":
+                return self._delete_session(owner, parts[2])
             if len(parts) == 4 and parts[3] == "events" and method == "POST":
                 return self._create_event(owner, parts[2], payload)
             if len(parts) == 4 and parts[3] == "events" and method == "GET":
                 return self._list_events(owner, parts[2])
+            if len(parts) == 4 and parts[3] == "transition" \
+                    and method == "POST":
+                return self._transition_session(owner, parts[2], payload)
             return 405, {"error": "method not allowed"}
+
+        if resource == "consents":
+            if len(parts) == 2 and method == "POST":
+                return self._create_consent(owner, payload)
+            if len(parts) == 2 and method == "GET":
+                return self._list(owner, "consents")
+            if len(parts) == 3 and method == "GET":
+                return self._get(owner, "consents", parts[2])
+            if len(parts) == 3 and method == "DELETE":
+                return self._revoke_consent(owner, parts[2])
+            return 405, {"error": "method not allowed"}
+
+        if resource == "export" and len(parts) == 2:
+            if method != "GET":
+                return 405, {"error": "method not allowed"}
+            return self._export(owner)
+
+        if resource == "metrics" and len(parts) == 2:
+            if method != "GET":
+                return 405, {"error": "method not allowed"}
+            # Snapshot excludes the in-flight request (recorded by the
+            # handle() wrapper once this returns); add it back so the
+            # numbers a caller sees include their own metrics call.
+            snapshot = self.metrics_snapshot()
+            key = "GET /v1/metrics"
+            by_status = snapshot["by_route_status"].setdefault(key, {})
+            by_status["200"] = by_status.get("200", 0) + 1
+            snapshot["requests_total"] += 1
+            return 200, snapshot
 
         if resource in ("notes", "knowledge"):
             if len(parts) == 2 and method == "POST":
@@ -423,12 +727,146 @@ class BackendApp:
         return 404, {"error": "not found"}
 
     # -- handlers ----------------------------------------------------------
+    def _create_consent(self, owner: str, payload: dict):
+        """Record a verified consent grant for a subject.
+
+        Owner-authenticated (the route already required a bearer token):
+        the authenticated owner is asserting this grant was verified with
+        the subject. Revocation is a soft delete so the grant/revoke
+        audit trail survives.
+        """
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        # Studio integration sends either {subject} or {consent_subject};
+        # accept both, reject if they disagree.
+        subject = payload.get("subject")
+        alias = payload.get("consent_subject")
+        if subject is not None and alias is not None:
+            if not isinstance(subject, str) or not isinstance(alias, str) \
+                    or subject.strip() != alias.strip():
+                return 400, {"error": "subject and consent_subject differ"}
+        if subject is None:
+            subject = alias
+        if not isinstance(subject, str) or not subject.strip() \
+                or len(subject.strip()) > 200:
+            return 400, {"error": "subject is required (max 200 chars)"}
+        # Omitted scopes default to the full meeting+notes grant the
+        # studio flow records; provided scopes must be a valid subset.
+        scopes = payload.get("scopes", list(CONSENT_SCOPES))
+        if not isinstance(scopes, list) or not scopes \
+                or any(not isinstance(s, str) or s not in CONSENT_SCOPES
+                       for s in scopes):
+            return 400, {"error": "scopes must be a non-empty subset of "
+                                  f"{list(CONSENT_SCOPES)}"}
+        scopes = list(dict.fromkeys(scopes))  # dedupe, keep order
+        expires_at = payload.get("expires_at")
+        if expires_at is not None:
+            parsed = _parse_datetime(expires_at)
+            if parsed is None:
+                return 400, {"error": "expires_at must be an ISO-8601 "
+                                      "datetime"}
+            expires_at = _iso(parsed)
+        now = _iso(_utcnow())
+        record = self.store.put(owner, "consents", {
+            "subject": subject.strip(),
+            "consent_subject": subject.strip(),
+            "scopes": scopes,
+            "status": "active",
+            "verified": True,
+            "granted_at": now,
+            "expires_at": expires_at,
+            "revoked_at": None,
+        })
+        # consent_id alias so studio code can pass it straight back to
+        # POST /v1/sessions without renaming fields.
+        return 201, {**record, "consent_id": record["id"]}
+
+    def _revoke_consent(self, owner: str, consent_id: str):
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        record = self.store.get(owner, "consents", consent_id)
+        if record is None:
+            return 404, {"error": "not found"}
+        if record.get("status") != "revoked":  # idempotent re-revoke
+            record = {**record, "status": "revoked",
+                      "revoked_at": _iso(_utcnow())}
+            record = self.store.put(owner, "consents", record)
+        return 200, {"revoked": True, "id": record["id"],
+                     "consent_id": record["id"],
+                     "subject": record.get("subject"),
+                     "consent_subject": record.get("subject"),
+                     "status": "revoked",
+                     "revoked_at": record.get("revoked_at")}
+
+    def _consent_is_active(self, record, required=REQUIRED_SESSION_SCOPES):
+        """Active, unexpired, and covering every required scope."""
+        if not record or record.get("status") != "active":
+            return False
+        if not required.issubset(set(record.get("scopes") or [])):
+            return False
+        expires_at = record.get("expires_at")
+        if expires_at is not None:
+            parsed = _parse_datetime(expires_at)
+            if parsed is None or parsed <= _utcnow():
+                return False
+        return True
+
+    def _active_consent(self, owner: str, subject,
+                        required=REQUIRED_SESSION_SCOPES):
+        """The owner's active, unexpired consent for subject covering
+        every required scope in a single grant, else None."""
+        if not isinstance(subject, str) or not subject.strip():
+            return None
+        for record in self.store.list(owner, "consents"):
+            if record.get("subject") == subject.strip() \
+                    and self._consent_is_active(record, required):
+                return record
+        return None
+
+    def _active_consent_by_id(self, owner: str, consent_id, subject=None):
+        """Validate an explicit consent_id for session creation.
+
+        The grant must belong to this owner, be active/unexpired and
+        cover meeting+notes; when a subject is also named it must match
+        the grant's subject. Any failure is None (-> 403, no oracle
+        distinguishing missing from another owner's grant).
+        """
+        if not isinstance(consent_id, str) \
+                or not _ID_RE.match(consent_id.strip()):
+            return None
+        record = self.store.get(owner, "consents", consent_id.strip())
+        if not self._consent_is_active(record):
+            return None
+        if subject is not None:
+            if not isinstance(subject, str) \
+                    or record.get("subject") != subject.strip():
+                return None
+        return record
+
     def _create_session(self, owner: str, payload: dict):
         blocked = self._require_store()
         if blocked:
             return blocked
         if self._mint is None:
             return 503, {"error": "LiveKit is not configured"}
+        consent_subject = payload.get("consent_subject")
+        if consent_subject is None:
+            consent_subject = payload.get("subject")
+        consent_id = payload.get("consent_id")
+        if consent_id is not None:
+            # Explicit id is validated strictly; no fallback to a
+            # different grant for the subject if the id is wrong.
+            consent = self._active_consent_by_id(
+                owner, consent_id, subject=consent_subject)
+        else:
+            consent = self._active_consent(owner, consent_subject)
+        if consent is None:
+            return 403, {"error": "an active, unexpired consent covering "
+                                  "the meeting and notes scopes is required "
+                                  "for consent_subject"}
+        consent_subject = consent["subject"]
         display_name = str(payload.get("display_name") or "Guest")[:80]
         purpose = str(payload.get("purpose") or "")[:500]
         session_id = uuid.uuid4().hex
@@ -437,7 +875,10 @@ class BackendApp:
         metadata = {
             "ai_disclosure": True,
             "disclosure_text": DISCLOSURE_TEXT,
+            "consent_subject": consent_subject,
             "session_id": session_id,
+            "room": room,
+            "identity": identity,
             "role": "participant",
         }
         ttl = self.config.token_ttl_seconds
@@ -446,12 +887,22 @@ class BackendApp:
         record = self.store.put(owner, "sessions", {
             "id": session_id, "room": room, "identity": identity,
             "display_name": display_name, "purpose": purpose,
-            "disclosure_given": True, "status": "created",
+            "consent_subject": consent_subject,
+            "consent_id": consent["id"],
+            # Disclosure is NOT given yet: it flips only when a
+            # disclosure_playback_confirmed event is posted.
+            "disclosure_given": False,
+            "disclosure_confirmed_at": None,
+            "status": "created",
         })
         return 201, {
             "session_id": session_id,
             "room": room,
             "identity": identity,
+            "consent_subject": consent_subject,
+            "consent_id": consent["id"],
+            "status": record["status"],
+            "disclosure_given": False,
             "livekit_url": self.config.livekit_url,
             "participant_token": token,
             "expires_in_seconds": ttl,
@@ -459,11 +910,63 @@ class BackendApp:
             "created_at": record["created_at"],
         }
 
-    def _create_event(self, owner: str, session_id: str, payload: dict):
+    def _transition_session(self, owner: str, session_id: str,
+                            payload: dict):
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        session = self.store.get(owner, "sessions", session_id)
+        if session is None:
+            return 404, {"error": "session not found"}
+        target = payload.get("to")
+        if not isinstance(target, str) or target not in SESSION_STATUSES:
+            return 400, {"error": f"to must be one of {list(SESSION_STATUSES)}"}
+        current = session.get("status") or "created"
+        if target not in SESSION_TRANSITIONS.get(current, frozenset()):
+            return 409, {"error": f"cannot transition from {current} "
+                                  f"to {target}",
+                         "status": current}
+        updated = {**session, "status": target,
+                   "updated_at": _iso(_utcnow())}
+        saved = self.store.put(owner, "sessions", updated)
+        return 200, {"session_id": session_id, "status": saved["status"],
+                     "previous_status": current,
+                     "disclosure_given": bool(saved.get("disclosure_given")),
+                     "updated_at": saved["updated_at"]}
+
+    def _delete_session(self, owner: str, session_id: str):
+        """Delete a session and cascade to its events and linked notes."""
         blocked = self._require_store()
         if blocked:
             return blocked
         if self.store.get(owner, "sessions", session_id) is None:
+            return 404, {"error": "session not found"}
+        deleted = {"events": 0, "notes": 0}
+        for kind in ("events", "notes"):
+            for record in self.store.list(owner, kind):
+                if record.get("session_id") == session_id \
+                        and self.store.delete(owner, kind, record["id"]):
+                    deleted[kind] += 1
+        self.store.delete(owner, "sessions", session_id)
+        return 200, {"deleted": True, "id": session_id,
+                     "deleted_events": deleted["events"],
+                     "deleted_notes": deleted["notes"]}
+
+    def _export(self, owner: str):
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        return 200, {
+            "exported_at": _iso(_utcnow()),
+            **{kind: self.store.list(owner, kind) for kind in _KINDS},
+        }
+
+    def _create_event(self, owner: str, session_id: str, payload: dict):
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        session = self.store.get(owner, "sessions", session_id)
+        if session is None:
             return 404, {"error": "session not found"}
         event_type = payload.get("type")
         if not isinstance(event_type, str) or not _EVENT_TYPE_RE.match(event_type):
@@ -475,8 +978,29 @@ class BackendApp:
             "session_id": session_id, "type": event_type,
             "payload": event_payload,
         })
-        return 201, {"id": record["id"], "session_id": session_id,
-                     "type": event_type, "created_at": record["created_at"]}
+        response = {"id": record["id"], "session_id": session_id,
+                    "type": event_type, "created_at": record["created_at"]}
+        if event_type == DISCLOSURE_EVENT_TYPE:
+            # Disclosure playback confirmed: mark it given and go active
+            # from created/consented. An already active/paused session
+            # keeps its status; a terminal session is never resurrected
+            # (the event is still recorded above). Other event types
+            # never touch session state.
+            current = session.get("status") or "created"
+            if current not in ("completed", "terminated"):
+                now = _iso(_utcnow())
+                updated = {**session, "disclosure_given": True,
+                           "disclosure_confirmed_at": now,
+                           "updated_at": now}
+                if current in ("created", "consented"):
+                    updated["status"] = "active"
+                session = self.store.put(owner, "sessions", updated)
+            response["status"] = session.get("status")
+            response["disclosure_given"] = bool(
+                session.get("disclosure_given"))
+            response["disclosure_confirmed_at"] = session.get(
+                "disclosure_confirmed_at")
+        return 201, response
 
     def _list_events(self, owner: str, session_id: str):
         blocked = self._require_store()
@@ -514,9 +1038,7 @@ class BackendApp:
         blocked = self._require_store()
         if blocked:
             return blocked
-        key = {"sessions": "sessions", "notes": "notes",
-               "knowledge": "knowledge"}[kind]
-        return 200, {key: self.store.list(owner, kind)}
+        return 200, {kind: self.store.list(owner, kind)}
 
     def _get(self, owner: str, kind: str, record_id: str):
         blocked = self._require_store()
@@ -536,23 +1058,135 @@ class BackendApp:
         return 200, {"deleted": True, "id": record_id}
 
 
+def validate_framing(headers) -> tuple:
+    """Validate request framing BEFORE any body byte is read.
+
+    Returns ``(length, error_status, error_message)``; exactly one of
+    ``length`` / ``error_status`` is set. Chunked (or any other
+    ``Transfer-Encoding``) is rejected 411 — this server only speaks
+    ``Content-Length`` framing. Invalid or negative lengths are 400 and
+    lengths over the body cap are 413, all without touching the body.
+    """
+    transfer_encoding = headers.get("Transfer-Encoding")
+    if transfer_encoding is not None and transfer_encoding.strip():
+        return None, 411, "chunked transfer encoding is not supported; " \
+                          "send Content-Length"
+    values = headers.get_all("Content-Length") \
+        if hasattr(headers, "get_all") else None
+    if values is None:
+        single = headers.get("Content-Length")
+        values = [] if single is None else [single]
+    if len(values) > 1:
+        return None, 400, "multiple Content-Length headers"
+    if not values:
+        return 0, None, None
+    raw = str(values[0]).strip()
+    if not re.fullmatch(r"[0-9]+", raw):  # negative, float, junk, "+5"
+        return None, 400, "invalid Content-Length"
+    length = int(raw)
+    if length > MAX_BODY_BYTES:
+        return None, 413, "request body too large"
+    return length, None, None
+
+
 def make_handler(app: BackendApp):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        # StreamRequestHandler applies this to the connection socket, so
+        # a stalled/slow-loris client is dropped instead of holding a
+        # thread forever.
+        timeout = SOCKET_TIMEOUT_SECONDS
 
-        def _dispatch(self, method: str):
-            length = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(length) if length > 0 else b""
-            headers = {k.lower(): v for k, v in self.headers.items()}
-            status, payload = app.handle(method, self.path, headers, body)
-            data = json.dumps(payload).encode("utf-8")
+        def handle(self):
+            try:
+                super().handle()
+            except (TimeoutError, ConnectionError, BrokenPipeError):
+                self.close_connection = True  # stalled/gone client: quiet
+
+        def _send_json(self, status: int, payload: dict | None,
+                       close: bool = False, extra_headers: dict | None = None):
+            data = b"" if payload is None \
+                else json.dumps(payload).encode("utf-8")
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            if payload is not None:
+                self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            # CORS on every response (incl. errors) so an allowlisted
+            # studio origin can read them; extra_headers (preflight
+            # result) wins over the computed set.
+            cors = app.cors_headers(self.headers.get("Origin"))
+            if extra_headers:
+                cors = {**cors, **extra_headers}
+                if "Access-Control-Allow-Origin" not in extra_headers:
+                    cors.pop("Access-Control-Allow-Origin", None)
+                    cors.pop("Access-Control-Allow-Headers", None)
+                    cors.pop("Access-Control-Allow-Methods", None)
+                    cors.pop("Access-Control-Max-Age", None)
+            for name, value in cors.items():
+                self.send_header(name, value)
+            if close:
+                # Body was not (fully) read: the connection cannot be
+                # reused, or leftover bytes would parse as a request.
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
-            self.wfile.write(data)
+            if data:
+                self.wfile.write(data)
+
+        def _reject_framing(self, method: str, status: int, message: str):
+            app.record_metric(method, self.path, status)
+            log_structured("http_request", method=method, path=self.path,
+                           status=status)
+            self._send_json(status, {"error": message}, close=True)
+
+        def handle_expect_100(self):
+            # Validate framing before inviting the body: an oversized or
+            # chunked request is refused here, never read.
+            _length, error_status, message = validate_framing(self.headers)
+            if error_status is not None:
+                self._reject_framing(self.command, error_status, message)
+                return False
+            return super().handle_expect_100()
+
+        def _dispatch(self, method: str):
+            started = time.monotonic()
+            length, error_status, message = validate_framing(self.headers)
+            if error_status is not None:
+                self._reject_framing(method, error_status, message)
+                return
+            if method == "OPTIONS":
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                preflight = app.cors_preflight(headers)
+                if preflight is not None:
+                    if length > 0:  # discard; keep connection reusable
+                        self.rfile.read(length)
+                    status, cors = preflight
+                    app.record_metric(method, self.path, status)
+                    log_structured(
+                        "http_request", method=method, path=self.path,
+                        status=status,
+                        duration_ms=(time.monotonic() - started) * 1000)
+                    if status == 204:
+                        self._send_json(status, None, extra_headers=cors)
+                    else:
+                        self._send_json(
+                            status,
+                            {"error": "origin, method or headers not "
+                                      "allowed by CORS policy"},
+                            extra_headers=cors)
+                    return
+            body = self.rfile.read(length) if length > 0 else b""
+            if len(body) < length:  # client went away mid-body
+                self._reject_framing(method, 400, "incomplete request body")
+                return
+            headers = {k.lower(): v for k, v in self.headers.items()}
+            status, payload = app.handle(method, self.path, headers, body)
+            log_structured("http_request", method=method, path=self.path,
+                           status=status,
+                           duration_ms=(time.monotonic() - started) * 1000)
+            self._send_json(status, payload)
 
         def do_GET(self):
             self._dispatch("GET")
@@ -563,9 +1197,17 @@ def make_handler(app: BackendApp):
         def do_DELETE(self):
             self._dispatch("DELETE")
 
-        def log_message(self, fmt, *args):  # path + status only, no headers
-            import sys
-            sys.stderr.write(f"{self.command} {urlparse(self.path).path}\n")
+        def do_PUT(self):
+            self._dispatch("PUT")
+
+        def do_PATCH(self):
+            self._dispatch("PATCH")
+
+        def do_OPTIONS(self):
+            self._dispatch("OPTIONS")
+
+        def log_message(self, fmt, *args):
+            pass  # structured log above replaces it; never log raw paths
 
     return Handler
 
