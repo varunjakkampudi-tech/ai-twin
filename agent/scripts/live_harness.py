@@ -137,17 +137,70 @@ def rms(pcm: bytes) -> float:
     return math.sqrt(sum(s * s for s in samples) / n)
 
 
+def first_energy_time(frames, speech_end: float,
+                      threshold: float = ENERGY_RMS):
+    """First frame time with RMS above threshold AFTER speech end.
+
+    Pure helper (audit #2 item 1): ``frames`` is an iterable of
+    (monotonic_time, rms) captured CONCURRENTLY while the question was
+    being published (including the trailing-silence window), so a reply
+    that starts during trailing silence is timestamped at its true
+    first frame - not at the latest energy seen when polling resumed,
+    which was the old harness defect. Returns None when no frame after
+    speech end exceeds the threshold.
+    """
+    for frame_time, frame_rms in frames:
+        if frame_time > speech_end and frame_rms > threshold:
+            return frame_time
+    return None
+
+
+class EnergyTracker:
+    """Timestamped RMS frames from remote audio, captured continuously."""
+
+    def __init__(self, threshold: float = ENERGY_RMS, max_frames=60000):
+        self.threshold = threshold
+        self.max_frames = max_frames
+        self.frames = []  # [(monotonic_time, rms)], arrival order
+        self.last_energy = 0.0
+
+    def record(self, frame_time: float, frame_rms: float) -> None:
+        self.frames.append((frame_time, frame_rms))
+        if len(self.frames) > self.max_frames:
+            del self.frames[: len(self.frames) - self.max_frames]
+        if frame_rms > self.threshold:
+            self.last_energy = frame_time
+
+    def first_after(self, speech_end: float):
+        return first_energy_time(self.frames, speech_end, self.threshold)
+
+
 class Listener:
-    """Collects remote audio with timestamps; tracks speaking segments."""
+    """Collects remote audio with timestamps; tracks speaking segments.
+
+    Audio tasks run concurrently with publishing, so first-response
+    energy during the trailing-silence window is captured with its true
+    timestamp (audit #2 item 1).
+    """
 
     def __init__(self):
         self.buffers = {}  # identity -> [bytearray, start_time]
-        self.last_energy = 0.0
-        self.first_energy_after = {}
+        self.energy = EnergyTracker()
         self.video_frames = 0
         self.video_frame_times = []  # monotonic arrival, participant-side
         self.participants = set()
         self.lock = asyncio.Lock()
+
+    @property
+    def last_energy(self) -> float:
+        return self.energy.last_energy
+
+    @last_energy.setter
+    def last_energy(self, value: float) -> None:
+        self.energy.last_energy = value
+
+    def first_energy_after(self, speech_end: float):
+        return self.energy.first_after(speech_end)
 
     async def audio_task(self, track, identity="avatar"):
         from livekit import rtc
@@ -159,8 +212,7 @@ class Listener:
             async with self.lock:
                 buf = self.buffers.setdefault(identity, [bytearray(), now])
                 buf[0].extend(data)
-                if rms(data) > ENERGY_RMS:
-                    self.last_energy = now
+                self.energy.record(now, rms(data))
 
     async def video_task(self, track):
         from livekit import rtc
@@ -186,12 +238,26 @@ class Listener:
         return best
 
 
-async def publish_pcm(source, pcm: bytes) -> float:
-    """Publish realtime-paced; returns monotonic end-of-speech time."""
+TRAILING_SILENCE_S = 1.0
+
+
+async def publish_pcm(source, pcm: bytes,
+                      trailing_silence_s: float = TRAILING_SILENCE_S) -> float:
+    """Publish realtime-paced; returns monotonic end-of-speech time.
+
+    Speech end is start + speech duration, computed up front - NOT
+    "now minus the trailing silence" after publishing (the old code
+    drifted with pacing jitter and, worse, first-response detection
+    only began after the full trailing silence had been published, so
+    replies starting inside that window were timestamped late). The
+    Listener captures response energy concurrently throughout.
+    """
     from livekit import rtc
-    pcm = pcm + b"\x00\x00" * SR  # 1s trailing silence for endpointing
+    speech_s = len(pcm) / 2 / SR
+    pcm = pcm + b"\x00\x00" * int(SR * trailing_silence_s)
     chunk = SR * FRAME_MS // 1000 * 2
     start = time.monotonic()
+    speech_end = start + speech_s
     sent = 0
     for i in range(0, len(pcm), chunk):
         part = pcm[i:i + chunk]
@@ -204,7 +270,7 @@ async def publish_pcm(source, pcm: bytes) -> float:
         delay = target - time.monotonic()
         if delay > 0:
             await asyncio.sleep(delay)
-    return time.monotonic() - 1.0
+    return speech_end
 
 
 async def wait_response(listener, t_end, timeout=30.0, silence=1.6,
@@ -214,19 +280,20 @@ async def wait_response(listener, t_end, timeout=30.0, silence=1.6,
     Returns (latency_ms or None, response_pcm, t_first, t_done)."""
     deadline = time.monotonic() + timeout
     t_first = None
-    # energy already flowing from greeting/previous reply: require a
-    # quiet gap first if agent is mid-speech at t_end
+    # First energy frame after speech end, from the concurrently
+    # captured frame history - including frames that arrived during
+    # the trailing-silence publish window. Never last_energy (the
+    # latest frame), which overstates latency by the whole window.
     while time.monotonic() < deadline:
-        if listener.last_energy > t_end + 0.05:
-            t_first = listener.last_energy
+        t_first = listener.first_energy_after(t_end)
+        if t_first is not None:
             break
         await asyncio.sleep(0.02)
     if t_first is None:
         return None, b"", None, time.monotonic()
     if first_only:
         return (t_first - t_end) * 1000, b"", t_first, time.monotonic()
-    # find true start: scan buffer backwards from first detected energy
-    # (detection polls at 20ms, good enough) then wait for silence
+    # t_first is already the true first frame; wait for silence.
     while time.monotonic() < deadline:
         if time.monotonic() - listener.last_energy > silence:
             break
@@ -256,8 +323,17 @@ async def ask(env, source, listener, text, language="en", voice_id=None,
                 avatar_frame_ms = round((ft - t_end) * 1000)
                 break
     transcript = await deepgram_transcribe(env, pcm_r) if pcm_r else ""
+    # Schema-compatible: latency_ms unchanged in meaning (speech end ->
+    # first response energy); extra fields document the measurement.
     return {"question": text, "language": language,
             "latency_ms": round(latency) if latency else None,
+            "latency_method": "first_energy_after_speech_end_concurrent",
+            "first_response_after_speech_end_ms":
+                round(latency) if latency else None,
+            "trailing_silence_s": TRAILING_SILENCE_S,
+            "response_started_during_trailing_silence":
+                bool(latency is not None
+                     and latency < TRAILING_SILENCE_S * 1000),
             "avatar_first_frame_ms": avatar_frame_ms,
             "response": transcript[:400],
             "response_seconds": round(len(pcm_r) / 2 / SR, 1)}

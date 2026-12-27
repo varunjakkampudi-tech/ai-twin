@@ -55,18 +55,33 @@ async def _end_session(session, ctx) -> None:
         shutdown()
 
 
-def _check_runtime_consent(runtime) -> None:
+def _room_participants(ctx) -> list:
+    room = getattr(ctx, "room", None)
+    remote = getattr(room, "remote_participants", None)
+    if remote is None:
+        return []
+    if hasattr(remote, "values"):
+        return list(remote.values())
+    return list(remote or [])
+
+
+def _check_runtime_consent(runtime, participants=None) -> None:
     """Raise ConsentError/CostCapExceeded if the session may not continue.
 
-    Prefers runtime.check_live_limits() (consent scopes + reserved-minutes
-    cost check). Falls back to consent_store.require() for both scopes
-    when a runtime exposes only the store. A runtime exposing neither
-    (legacy test doubles) is a no-op so lifecycle behaviour is unchanged;
-    the real TwinRuntime always exposes check_live_limits().
+    Prefers runtime.check_live_limits(participants) (every participant's
+    consent scopes + reserved-minutes cost check + usage checkpoint).
+    Falls back to consent_store.require() for both scopes when a runtime
+    exposes only the store. A runtime exposing neither (legacy test
+    doubles) is a no-op so lifecycle behaviour is unchanged; the real
+    TwinRuntime always exposes check_live_limits().
     """
     check = getattr(runtime, "check_live_limits", None)
     if callable(check):
-        check()
+        import inspect
+        if len(inspect.signature(check).parameters) >= 1:
+            check(participants)
+        else:
+            check()  # legacy test double without the roster argument
         return
     store = getattr(runtime, "consent_store", None)
     subject = getattr(runtime, "consent_subject", "")
@@ -147,7 +162,7 @@ async def run_session(session, avatar, ctx, runtime, agent,
             if closed.is_set():
                 return
             try:
-                _check_runtime_consent(runtime)
+                _check_runtime_consent(runtime, _room_participants(ctx))
             except (ConsentError, CostCapExceeded) as exc:
                 log.warning(
                     "Consent/cost gate revoked mid-session; ending "
@@ -161,6 +176,34 @@ async def run_session(session, avatar, ctx, runtime, agent,
                 # ConsentError above and fails closed.
                 log.exception("Consent watchdog check failed; "
                               "continuing to poll")
+
+    # Late joiners (audit #2 item 2): authenticate each new participant
+    # immediately; unknown/unconsented joiner ends the session
+    # fail-closed. The 2s poll below re-checks the full roster as a
+    # belt-and-braces path if an event is ever missed.
+    room = getattr(ctx, "room", None)
+    on_room = getattr(room, "on", None)
+    if callable(on_room):
+        def _on_participant_connected(participant):
+            verify = getattr(runtime, "verify_participant", None)
+            if not callable(verify):
+                return
+            try:
+                verify(participant)
+            except (ConsentError, CostCapExceeded) as exc:
+                log.warning("Unconsented late joiner; ending session "
+                            "fail-closed: %s", exc)
+                asyncio.get_running_loop().create_task(end_once())
+            except Exception:
+                log.exception("Late-joiner consent check failed; "
+                              "ending session fail-closed")
+                asyncio.get_running_loop().create_task(end_once())
+
+        try:
+            on_room("participant_connected", _on_participant_connected)
+        except Exception:
+            log.exception("Could not register participant_connected "
+                          "handler; roster poll still guards consent")
 
     watchdog_task = asyncio.create_task(watchdog())
     consent_task = asyncio.create_task(consent_watchdog())
@@ -181,14 +224,14 @@ async def entrypoint(ctx) -> None:
     """Module-level so the job process pool can pickle it (forkserver)."""
     config = load_config()
     await ctx.connect()
-    participants = list(getattr(ctx.room, "remote_participants", {}).values()) \
-        if hasattr(getattr(ctx.room, "remote_participants", None), "values") \
-        else list(getattr(ctx.room, "remote_participants", []) or [])
+    participants = _room_participants(ctx)
     runtime = TwinRuntime(
         config, platform="livekit",
         consent_subject=consent_subject_from_participants(participants))
     try:
-        reservation = runtime.start()  # consent + atomic cost reservation
+        # Every current participant authenticated + atomic reservation;
+        # late joiners are gated in run_session (audit #2 item 2).
+        reservation = runtime.start(participants=participants)
     except (ConsentError, CostCapExceeded) as exc:
         log.warning("Refusing session before paid providers: %s", exc)
         runtime.finish()

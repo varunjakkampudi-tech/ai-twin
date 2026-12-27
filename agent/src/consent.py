@@ -148,3 +148,65 @@ class ConsentStore:
         if not record.active(when):
             raise ConsentError(f"{scope} consent expired; refusing to start")
         return record
+
+
+# -- Per-participant authentication (audit #2 item 2) --------------------
+# Consent must hold for EVERY human participant, not just the first one
+# whose metadata carried a subject. A participant with no authenticated
+# consent_subject (missing/malformed metadata, unknown subject, revoked
+# or expired record) fails closed: the session must not start, and a
+# late joiner in that state ends/pauses the live session.
+# Only server-minted agent-kind participants (the Simli avatar, kind
+# PARTICIPANT_KIND_AGENT=4 in livekit-agents 1.8.13) are exempt - a
+# human cannot mint an agent token, whereas name/identity are
+# participant-chosen and are never trusted for exemption.
+AGENT_PARTICIPANT_KIND = 4
+_AGENT_KIND_NAMES = {"agent", "participant_kind_agent"}
+
+
+def is_agent_participant(participant) -> bool:
+    kind = getattr(participant, "kind", None)
+    if isinstance(kind, bool):
+        return False
+    if isinstance(kind, int):
+        return kind == AGENT_PARTICIPANT_KIND
+    return str(kind or "").strip().lower() in _AGENT_KIND_NAMES
+
+
+def participant_consent_subject(participant) -> str:
+    """Authenticated consent subject from token metadata, else "".
+
+    Identity/name are never treated as consent.
+    """
+    import json
+    metadata = getattr(participant, "metadata", "") or ""
+    try:
+        data = json.loads(metadata) if isinstance(metadata, str) else metadata
+    except ValueError:
+        return ""
+    if isinstance(data, dict):
+        return str(data.get("consent_subject") or "").strip()
+    return ""
+
+
+def verify_participants(store, participants, scopes=("meeting", "notes"),
+                        when=None) -> dict:
+    """Require active consent for every human participant.
+
+    Returns {identity: subject}. Raises ConsentError on the first
+    unknown/unconsented human participant (fail closed).
+    """
+    verified = {}
+    for participant in participants or []:
+        if is_agent_participant(participant):
+            continue
+        subject = participant_consent_subject(participant)
+        identity = str(getattr(participant, "identity", "") or "")
+        if not subject:
+            raise ConsentError(
+                "Participant without authenticated consent subject "
+                f"(identity={identity or 'unknown'}); refusing session")
+        for scope in scopes:
+            store.require(subject, scope, when)
+        verified[identity or subject] = subject
+    return verified

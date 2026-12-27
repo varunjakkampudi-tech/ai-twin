@@ -27,12 +27,15 @@ import uuid
 from pathlib import Path
 
 from .config import Config
-from .consent import ConsentError, ConsentStore
+from .consent import (ConsentError, ConsentStore, is_agent_participant,
+                      participant_consent_subject)
 from .cost import CostCapExceeded, CostGuard
 from .guardrails import (canned_reply, check_input, intercept_text_stream,
                          sanitize_output)
-from .language import (REPLY_INSTRUCTIONS, SWITCH_ACK, detect_language,
-                       detect_language_request)
+from .language import (REPLY_INSTRUCTIONS, SWITCH_ACK, TTS_LANGUAGE_NOTICE,
+                       detect_language, detect_language_request,
+                       safe_tts_text, script_language,
+                       tts_supports_language)
 from .knowledge import KnowledgeBase, classify_turn
 from .latency import LatencyTracker, TurnTimer
 from .notes import (SessionNotes, has_next_step_intent, load_encryption_key,
@@ -40,6 +43,16 @@ from .notes import (SessionNotes, has_next_step_intent, load_encryption_key,
 from .prompt import build_system_prompt, greeting
 
 log = logging.getLogger("ai-twin-agent")
+
+# Usage checkpoint cadence: persisted into the reservation so a crash
+# loses at most this much uncounted usage (audit #2 item 7).
+CHECKPOINT_INTERVAL_S = 30.0
+
+
+class DisclosureError(RuntimeError):
+    """Conversation attempted before disclosure playback was confirmed."""
+
+
 AGENT_DIR = Path(__file__).resolve().parent.parent
 
 
@@ -75,17 +88,50 @@ class TwinRuntime:
         self._turn_timer = None
         self._last_question = ""
         self.reply_language = "en"
+        # Per-participant consent (audit #2 item 2): identity -> subject
+        # for every authenticated human; re-checked on every turn/poll.
+        self._participant_subjects = {}
+        self._last_checkpoint_monotonic = 0.0
+        # Disclosure gate (audit #2 item 9): armed when the live agent
+        # starts speaking the greeting; conversation is blocked until
+        # playback completion is confirmed, and only then is
+        # notes.disclosure_given set.
+        self.disclosure_state = "pending"  # pending|confirmed|failed
+        self._disclosure_gate_armed = False
+        self._disclosure_in_progress = False
 
     # -- lifecycle --------------------------------------------------------
-    def start(self):
-        """Verify consent + reserve minutes. Raise before any paid call."""
+    def start(self, participants=None):
+        """Verify consent + reserve minutes. Raise before any paid call.
+
+        ``participants`` (live room roster) is authenticated one by one:
+        EVERY human participant needs active meeting+notes consent, not
+        just the first with metadata (audit #2 item 2). The operator
+        CONSENT_SUBJECT default may cover exactly one metadata-less
+        participant at start (single-client deployment); it never covers
+        additional or late-joining participants. With no roster at all
+        (console/dry-run) the config subject alone is required.
+        """
+        # Startup reconcile (audit #2 item 7): a previous crashed
+        # session's checkpointed minutes count before new minutes are
+        # reserved, never silently refunded.
+        counted = self.cost.reconcile_expired()
+        if counted:
+            log.warning("Reconciled %d expired reservation(s), %.1f "
+                        "checkpointed minute(s) counted as usage",
+                        len(counted),
+                        sum(c["minutes_counted"] for c in counted))
         if self.config.consent_required:
-            if not self.consent_subject:
-                raise ConsentError(
-                    "No consent subject for this session (participant metadata "
-                    "or CONSENT_SUBJECT); refusing to start")
-            for scope in ("meeting", "notes"):
-                self.consent_store.require(self.consent_subject, scope)
+            if participants is not None:
+                self.verify_participants(
+                    participants, allow_config_fallback=True)
+            if not self._participant_subjects:
+                if not self.consent_subject:
+                    raise ConsentError(
+                        "No consent subject for this session (participant "
+                        "metadata or CONSENT_SUBJECT); refusing to start")
+                for scope in ("meeting", "notes"):
+                    self.consent_store.require(self.consent_subject, scope)
             self.notes.consent_scope = "meeting,notes"
         reservation = self.cost.reserve_session()
         self._started = True
@@ -95,12 +141,71 @@ class TwinRuntime:
                  self.config.max_monthly_minutes)
         return reservation
 
-    def check_live_limits(self) -> None:
-        """Per-turn gate: consent still active + inside reserved minutes."""
-        if self.config.consent_required and self.consent_subject:
+    def verify_participants(self, participants,
+                            allow_config_fallback=False) -> dict:
+        """Authenticate every human participant; fail closed (item 2).
+
+        Already-registered identities are re-checked for revocation.
+        A new identity without a consent_subject in its token metadata
+        raises ConsentError - including late joiners, for whom the
+        config-subject fallback is never available.
+        """
+        if not self.config.consent_required:
+            return dict(self._participant_subjects)
+        humans = [p for p in (participants or [])
+                  if not is_agent_participant(p)]
+        for participant in humans:
+            identity = str(getattr(participant, "identity", "") or "")
+            known = self._participant_subjects.get(identity) if identity else None
+            subject = participant_consent_subject(participant) or known
+            if not subject and allow_config_fallback \
+                    and len(humans) == 1 and self.consent_subject \
+                    and not self._participant_subjects:
+                subject = self.consent_subject
+            if not subject:
+                raise ConsentError(
+                    "Participant without authenticated consent subject "
+                    f"(identity={identity or 'unknown'}); refusing session")
             for scope in ("meeting", "notes"):
-                self.consent_store.require(self.consent_subject, scope)
-        self.cost.check_session(self.elapsed_minutes())
+                self.consent_store.require(subject, scope)
+            self._participant_subjects[identity or subject] = subject
+        return dict(self._participant_subjects)
+
+    def verify_participant(self, participant) -> dict:
+        """Late-joiner gate: one new participant, no config fallback."""
+        return self.verify_participants([participant],
+                                        allow_config_fallback=False)
+
+    def check_live_limits(self, participants=None) -> None:
+        """Per-turn/poll gate: all consent active + inside allowance.
+
+        Also checkpoints elapsed usage into the reservation (throttled)
+        so a crash cannot refund spent minutes (audit #2 item 7).
+        """
+        if participants is not None:
+            self.verify_participants(participants)
+        if self.config.consent_required:
+            subjects = set(self._participant_subjects.values())
+            if not subjects and self.consent_subject:
+                subjects = {self.consent_subject}
+            for subject in subjects:
+                for scope in ("meeting", "notes"):
+                    self.consent_store.require(subject, scope)
+        elapsed = self.elapsed_minutes()
+        self.cost.check_session(elapsed)
+        self._checkpoint(elapsed)
+
+    def _checkpoint(self, elapsed_minutes=None, force=False) -> None:
+        if not self._started or self.cost.reservation is None:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_checkpoint_monotonic \
+                < CHECKPOINT_INTERVAL_S:
+            return
+        self._last_checkpoint_monotonic = now
+        self.cost.checkpoint(
+            self.elapsed_minutes() if elapsed_minutes is None
+            else elapsed_minutes)
 
     def system_prompt(self) -> str:
         return build_system_prompt(
@@ -134,12 +239,93 @@ class TwinRuntime:
         self._turn_timer = None
         return self.latency.record(turn)
 
+    # -- disclosure gate (audit #2 item 9) --------------------------------
+    def arm_disclosure_gate(self) -> None:
+        self._disclosure_gate_armed = True
+
+    @property
+    def disclosure_confirmed(self) -> bool:
+        return self.disclosure_state == "confirmed"
+
+    def conversation_blocked(self) -> bool:
+        """True while live conversation must wait for disclosure."""
+        return self._disclosure_gate_armed and not self.disclosure_confirmed
+
+    async def deliver_disclosure(self, say) -> bool:
+        """Speak the disclosure greeting; confirm only after playback.
+
+        ``say(text)`` returns a SpeechHandle (wait_for_playout /
+        interrupted / exception) or an awaitable. notes.disclosure_given
+        is set ONLY after confirmed, uninterrupted playback; failure or
+        interruption leaves the gate blocked and returns False so the
+        caller ends the session fail-closed.
+        """
+        self.arm_disclosure_gate()
+        self._disclosure_in_progress = True
+        try:
+            handle = say(self.handle_agent_text(
+                greeting(self.config.display_name)))
+            wait = getattr(handle, "wait_for_playout", None)
+            if callable(wait):
+                await wait()
+            elif handle is not None:
+                import inspect
+                if inspect.isawaitable(handle):
+                    await handle
+            if getattr(handle, "interrupted", False):
+                raise DisclosureError("Disclosure playback was interrupted")
+            exception = getattr(handle, "exception", None)
+            if callable(exception):
+                try:
+                    error = exception()
+                except Exception:
+                    error = None
+                if error is not None:
+                    raise DisclosureError(
+                        f"Disclosure playback failed: {error}")
+        except Exception as exc:
+            self.disclosure_state = "failed"
+            self.notes.disclosure_given = False
+            log.warning("Disclosure not confirmed; blocking conversation: %s",
+                        exc)
+            return False
+        finally:
+            self._disclosure_in_progress = False
+        self.disclosure_state = "confirmed"
+        self.notes.disclosure_given = True
+        return True
+
+    # -- TTS language safety (audit #2 item 5) ----------------------------
+    def tts_can_speak(self, language: str) -> bool:
+        return tts_supports_language(self.config.tts_provider, language,
+                                     self.config.deepgram_tts_model)
+
+    def spoken_language(self) -> str:
+        """Language replies will actually be spoken in."""
+        return self.reply_language if self.tts_can_speak(
+            self.reply_language) else "en"
+
+    def _canned(self, category: str) -> str:
+        """Canned reply in a language the TTS voice can actually speak."""
+        if self.tts_can_speak(self.reply_language):
+            return canned_reply(category, self.reply_language,
+                                self.config.display_name)
+        log.warning("TTS provider %s cannot speak %s; using English "
+                    "notice + English reply instead of garbled script",
+                    self.config.tts_provider, self.reply_language)
+        return (TTS_LANGUAGE_NOTICE + " " + canned_reply(
+            category, "en", self.config.display_name))
+
     def handle_user_text(self, text: str):
         """Return a canned reply when policy/knowledge decides, else None (LLM).
 
         Consent revocation or cost-cap expiry returns a stop reply instead
         of letting the LLM continue; the caller ends the session after it.
         """
+        if self.conversation_blocked():
+            raise DisclosureError(
+                "Conversation blocked until disclosure playback is "
+                "confirmed")
         self._last_question = (text or "").strip()
         # Reply in the client's language (live finding 2026-12-27:
         # Telugu/Hindi questions got English answers). Explicit switch
@@ -157,8 +343,7 @@ class TwinRuntime:
         except ConsentError as exc:
             log.warning("Consent gate stopped session: %s", exc)
             self.notes.add_follow_up("Session stopped: consent not active")
-            return canned_reply("consent", self.reply_language,
-                                self.config.display_name)
+            return self._canned("consent")
         except CostCapExceeded as exc:
             log.warning("Cost gate stopped session: %s", exc)
             return ("We have reached the time limit for this session. "
@@ -169,11 +354,14 @@ class TwinRuntime:
             self.notes.add_qa(text, result.reply, source=f"policy:{result.category}")
             if result.category in ("pricing", "commitment"):
                 self.notes.add_follow_up(f"Written proposal/next steps for: {text.strip()}")
-            return result.reply
+            return self._safe_spoken(result.reply)
         if requested:
             # Acknowledge in the newly chosen language; preference
-            # persists for following turns until changed.
-            ack = SWITCH_ACK[requested]
+            # persists for following turns until changed. If the TTS
+            # voice cannot speak it (Aura English-only), say so in
+            # English instead of garbling the acknowledgement.
+            ack = (SWITCH_ACK[requested] if self.tts_can_speak(requested)
+                   else TTS_LANGUAGE_NOTICE)
             self.notes.add_qa(text, ack, source="language-switch")
             return ack
         # Grounding (audit fix): match in every language (native-script
@@ -182,15 +370,24 @@ class TwinRuntime:
         # phrases the same approved knowledge in-language (it is in the
         # system prompt), so a match there still goes to the LLM.
         kind = classify_turn(text)
-        match = self.kb.match(text)
+        assessment = self.kb.assess(text)
+        match = assessment.match
         if kind != "question" or has_next_step_intent(text):
             # Requirement statements, greetings, acknowledgements,
             # clarifications and next-step asks are conversation: the
             # LLM replies, and structured notes capture the turn.
             self.notes.extract_from_turn(text)
             return None
+        if assessment.status == "ambiguous":
+            # Top-2 approved entries are too close (audit #2 item 8):
+            # clarify/defer, never guess between approved answers.
+            reply = self._canned("clarify")
+            self.notes.add_qa(text, reply, source="knowledge-ambiguous")
+            self.notes.add_follow_up(text.strip())
+            return reply
         if match:
-            if self.reply_language != "en":
+            if self.spoken_language() != "en":
+                # LLM phrases the approved answer in-language.
                 self.notes.extract_from_turn(text)
                 return None
             safe = self.handle_agent_text(match.entry.answer)
@@ -199,15 +396,26 @@ class TwinRuntime:
         # Unknown factual/company question: never let the LLM invent an
         # answer. Deterministic follow-up in the reply language, saved
         # as an owed follow-up in the notes.
-        reply = canned_reply("follow_up", self.reply_language,
-                             self.config.display_name)
+        reply = self._canned("follow_up")
         self.notes.add_qa(text, reply, source="follow-up")
         self.notes.add_follow_up(text.strip())
         return reply
 
+    def _safe_spoken(self, text: str) -> str:
+        """Replace unspeakable-language text with the English notice."""
+        spoken, _lang, substituted = safe_tts_text(
+            text, self.reply_language, self.config.tts_provider,
+            self.config.deepgram_tts_model)
+        if substituted:
+            log.warning("TTS provider %s cannot speak %s; substituted "
+                        "English notice (never garble Telugu/Hindi)",
+                        self.config.tts_provider,
+                        script_language(text) or self.reply_language)
+        return spoken
+
     def handle_agent_text(self, text: str) -> str:
         safe = sanitize_output(text, self.config.display_name,
-                               self.reply_language)
+                               self.spoken_language())
         if safe != text:
             log.warning("Blocked generated output; substituting policy reply")
         return safe
@@ -278,9 +486,11 @@ def _build_tts(config, cartesia, deepgram):
     """Cartesia Samar voice primary; Deepgram Aura fallback.
 
     Cartesia free credits exhausted 2026-12-27 (HTTP 402 in live
-    session). Aura uses the existing Deepgram credit, English voice
-    only - Hindi/Telugu spoken quality drops until Cartesia is funded
-    through the payment gate or voice cloning lands.
+    session). Aura uses the existing Deepgram credit and is ENGLISH
+    ONLY: Telugu/Hindi replies are never fed to it (that garbles
+    script) - the runtime speaks a safe English notice instead
+    (audit #2 item 5, src/language.py). Cartesia is required for
+    spoken Telugu/Hindi.
     """
     if config.tts_provider == "deepgram":
         return deepgram.TTS(model=config.deepgram_tts_model,
@@ -358,12 +568,21 @@ def build_agent_session(config: Config, vad=None):
             "interruption": {"enabled": True,
                              "min_duration": INTERRUPTION_MIN_DURATION_S},
         },
-        # Multilingual Nova-3: the plugin language list has en-IN/hi/multi
-        # but no Telugu ("te"), so Telugu STT is a live-gate risk to prove,
-        # not a promised capability. Default en-US would fail Hindi outright.
+        # Multilingual Nova-3 with en/hi/te hints. Deepgram docs list
+        # Telugu (te) as supported by Nova-3 multilingual streaming and
+        # as a valid language_hint under language=multi:
+        # https://developers.deepgram.com/docs/nova-3-language-prompting
+        # https://developers.deepgram.com/docs/models-languages-overview
+        # The pinned livekit-agents 1.8.13 plugin DeepgramLanguages
+        # Literal lacks "te", but STT(language=...) accepts str and
+        # language_hint is list[str] passed through unchecked (verified
+        # in the installed SDK), so hinting "te" works without forking
+        # the plugin. language="multi" (not monolingual "te") keeps
+        # English/Hindi turns working in the same session.
         stt=deepgram.STT(model=config.deepgram_model,
                          api_key=config.deepgram_api_key,
-                         language="multi", language_hint=["en", "hi"]),
+                         language="multi",
+                         language_hint=["en", "hi", "te"]),
         llm=llm,
         tts=_build_tts(config, cartesia, deepgram),
     )
@@ -414,6 +633,36 @@ def attach_latency_metrics(session, runtime: TwinRuntime) -> None:
     session.on("conversation_item_added", _on_item)
 
 
+async def guard_tts_text_stream(chunks, runtime: TwinRuntime):
+    """Last TTS guard: never synthesise unspeakable-language script.
+
+    Each sentence chunk whose script the provider cannot speak is
+    replaced once by the English notice; further such chunks are
+    suppressed. While disclosure playback is unconfirmed, non-
+    disclosure speech is suppressed entirely (audit #2 items 5+9).
+    """
+    notice_sent = False
+    async for chunk in chunks:
+        if runtime.conversation_blocked() \
+                and not runtime._disclosure_in_progress:
+            log.warning("Suppressing speech before disclosure confirmed")
+            continue
+        spoken, _lang, substituted = safe_tts_text(
+            chunk, runtime.reply_language, runtime.config.tts_provider,
+            runtime.config.deepgram_tts_model)
+        if substituted:
+            log.warning("TTS provider %s cannot speak %s; substituted "
+                        "English notice (never garble Telugu/Hindi)",
+                        runtime.config.tts_provider,
+                        script_language(chunk) or runtime.reply_language)
+            if notice_sent:
+                continue
+            notice_sent = True
+            yield spoken + " "
+        else:
+            yield chunk
+
+
 def make_agent_class(runtime: TwinRuntime):
     """Agent subclass: policy short-circuit per turn + TTS interception."""
     from livekit.agents import Agent
@@ -423,9 +672,17 @@ def make_agent_class(runtime: TwinRuntime):
             super().__init__(instructions=runtime.system_prompt())
 
         async def on_enter(self):
-            runtime.notes.disclosure_given = True
-            await self.session.say(
-                runtime.handle_agent_text(greeting(runtime.config.display_name)))
+            # Disclosure flag only after confirmed playback (item 9);
+            # uninterruptible so it cannot be talked over. Failure
+            # ends the session fail-closed - no undisclosed meeting.
+            confirmed = await runtime.deliver_disclosure(
+                lambda text: self.session.say(
+                    text, allow_interruptions=False))
+            if not confirmed:
+                log.warning("Disclosure unconfirmed; ending session")
+                aclose = getattr(self.session, "aclose", None)
+                if aclose is not None:
+                    await aclose()
 
         async def tts_node(self, text, model_settings):
             """Intercept every generated sentence BEFORE synthesis.
@@ -441,9 +698,10 @@ def make_agent_class(runtime: TwinRuntime):
                         first = False
                     yield chunk
 
-            safe_text = intercept_text_stream(
-                timed_text(), runtime.config.display_name,
-                runtime.reply_language)
+            safe_text = guard_tts_text_stream(
+                intercept_text_stream(
+                    timed_text(), runtime.config.display_name,
+                    runtime.spoken_language()), runtime)
             first_frame = True
             try:
                 async for frame in Agent.default.tts_node(
@@ -463,7 +721,9 @@ def make_agent_class(runtime: TwinRuntime):
             update = getattr(tts, "update_options", None)
             if update is not None:
                 try:
-                    update(language=runtime.reply_language)
+                    # Only a language the voice can speak (item 5):
+                    # Aura has no update_options and stays English.
+                    update(language=runtime.spoken_language())
                 except Exception:
                     log.warning("TTS language switch failed", exc_info=True)
 
@@ -471,7 +731,18 @@ def make_agent_class(runtime: TwinRuntime):
             # Signature + StopResponse verified on livekit-agents 1.8.13.
             text = getattr(new_message, "text_content", "") or ""
             runtime.begin_turn()
-            canned = runtime.handle_user_text(text)
+            try:
+                canned = runtime.handle_user_text(text)
+            except DisclosureError:
+                # Blocked until disclosure playback confirms (item 9):
+                # drop this turn, no LLM reply, user repeats after.
+                log.warning("User turn blocked before disclosure "
+                            "confirmation")
+                try:
+                    from livekit.agents import StopResponse
+                    raise StopResponse()
+                except ImportError:
+                    return
             self._set_tts_language()
             if canned:
                 await self.session.say(runtime.handle_agent_text(canned))
@@ -485,7 +756,7 @@ def make_agent_class(runtime: TwinRuntime):
                 try:
                     turn_ctx.add_message(
                         role="system",
-                        content=REPLY_INSTRUCTIONS[runtime.reply_language])
+                        content=REPLY_INSTRUCTIONS[runtime.spoken_language()])
                 except Exception:
                     log.warning("turn language instruction failed",
                                 exc_info=True)
@@ -494,11 +765,12 @@ def make_agent_class(runtime: TwinRuntime):
 
 
 def consent_subject_from_participants(participants) -> str:
-    """Explicit consent subject from participant metadata, else "".
+    """First explicit consent subject from participant metadata, else "".
 
-    The meeting backend sets ``{"consent_subject": "<client-id>"}`` in the
-    participant token metadata after collecting consent. Identity/name are
-    never treated as consent.
+    Retained for operator/logging use only: session authorisation must
+    authenticate EVERY participant via TwinRuntime.verify_participants
+    (audit #2 item 2), never this first-match helper alone. Identity/
+    name are never treated as consent.
     """
     import json
     for participant in participants or []:

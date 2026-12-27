@@ -7,11 +7,7 @@
 const main = document.querySelector('#main');
 const toast = document.querySelector('#toast');
 
-/* ---------- Safe rendering ---------- */
-const esc = (value) => String(value ?? '')
-  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-  .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-const nl2br = (value) => esc(value).replace(/\n/g, '<br>');
+/* Safe-rendering helpers (esc, nl2br) live in assets/lib.js, loaded first. */
 
 /* ---------- Storage ---------- */
 const store = {
@@ -24,14 +20,7 @@ const store = {
   set(key, value) { try { localStorage.setItem('twin-' + key, JSON.stringify(value)); } catch { /* storage full/blocked */ } },
   has(key) { return localStorage.getItem('twin-' + key) !== null; }
 };
-const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-const nowISO = () => new Date().toISOString();
-const fmtDate = (iso) => {
-  if (!iso) return '';
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? esc(iso)
-    : d.toLocaleString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' });
-};
+/* uid, nowISO, fmtDate live in assets/lib.js, loaded first. */
 
 /* ---------- View timer registry ----------
    Every timer created by a view (preview session clock, speaking
@@ -184,6 +173,13 @@ function previewBanner() {
   return `<div class="preview-banner" role="note">Local studio preview — data stays in this browser, not connected to live agent/backend yet.</div>`;
 }
 
+/* Shown wherever the user types data that will be persisted (audit #2
+   item 10): localStorage is unencrypted, so warn at entry point, not
+   only in Settings. Clear-all lives in Settings. */
+function storageNotice() {
+  return `<p class="hint" role="note">Saved unencrypted in this browser only — do not enter passwords, API keys, payment details or other secrets. Clear all local data anytime in <a href="#/settings">Settings</a>.</p>`;
+}
+
 function consentNotice() {
   if (consentActive()) return '';
   return `<div class="notice" role="note">
@@ -199,6 +195,7 @@ function viewLanding() {
     ['Voice synthesis', 240], ['Avatar & lip-sync', 120]
   ];
   return `
+  ${previewBanner()}
   <section class="hero">
     <div>
       <span class="badge">${shieldSVG} Disclosed AI Avatar</span>
@@ -248,7 +245,7 @@ function viewLanding() {
     <div class="section-head">
       <p class="eyebrow">Meeting platforms</p>
       <h2 id="platforms-title">Desktop-first, on the tools clients already use</h2>
-      <p class="lead">Prepare once, then join from the desktop app as a virtual camera and microphone.
+      <p class="lead">Prepare once here; joining from the desktop app as a virtual camera and microphone is the supervised meeting bridge being validated — it is not connected from this preview yet.
       Phone-call support follows in a later phase.</p>
     </div>
     <div class="grid">
@@ -307,6 +304,7 @@ function viewOnboarding() {
   <p class="lead">Your twin is created only from media you own, only for uses you approve,
   and every output stays labelled. All three checks are required.</p>
   <div style="height:26px"></div>
+  ${previewBanner()}
   <form class="panel" id="consent-form" novalidate>
     <div class="field-row">
       <div>
@@ -332,6 +330,7 @@ function viewOnboarding() {
       I understand it must never be used for impersonation, interviews, or undisclosed calls.</label>
     <label class="check"><input type="checkbox" class="consent-check" required>
       I agree every meeting and video shows a clear AI disclosure.</label>
+    ${storageNotice()}
     <div class="form-actions">
       <button class="btn" type="submit" id="consent-submit" disabled>Save consent &amp; continue</button>
       <span class="small-text" id="consent-hint">Enter a display name and complete all three checks to continue.</span>
@@ -452,6 +451,7 @@ function viewMeeting() {
   <p class="lead">Set the platform, client and goal. The disclosure message updates as you type —
   send it before the meeting so every participant knows in advance.</p>
   <div style="height:24px"></div>
+  ${previewBanner()}
   ${consentNotice()}
   <section class="split wide-left">
     <form class="panel" id="meeting-form">
@@ -473,6 +473,7 @@ function viewMeeting() {
       <input id="m-goal" name="goal" required placeholder="e.g. understand their website requirement and agree next steps" autocomplete="off">
       <label for="m-agenda">Agenda</label>
       <textarea id="m-agenda" name="agenda" placeholder="1. Introduction and disclosure&#10;2. Their business and customers&#10;3. Requirement and timeline&#10;4. Next steps"></textarea>
+      ${storageNotice()}
       <div class="form-actions">
         <button class="btn" type="submit">Save meeting</button>
         <a class="btn ghost" href="#/live">Open live preview</a>
@@ -643,6 +644,7 @@ function viewLive() {
         <div class="form-actions">
           <button class="btn gold" type="button" id="session-start">Start preview</button>
           <button class="btn ghost" type="button" id="session-pause" style="color:#fff;border-color:#fff" disabled>Pause</button>
+          <button class="btn ghost" type="button" id="session-takeover" style="color:#fff;border-color:#fff" disabled>Human takeover</button>
           <button class="btn ghost" type="button" id="session-end" style="color:#fff;border-color:#fff" disabled>End &amp; save notes</button>
         </div>
         <div class="latency-panel" aria-label="Simulated response latency preview">
@@ -666,6 +668,7 @@ function viewLive() {
             .map((q) => `<button type="button" data-quick="${esc(q)}">${esc(q)}</button>`).join('')}
         </div>
         <p class="small-text" style="color:rgba(255,255,255,.75);margin-top:16px">
+          Human takeover pauses the twin immediately and cancels any pending answer; the disclosure stays on screen and a human speaks instead. Resume only when ready.
           Simulated preview: answers come from approved knowledge saved in this browser.
           Every question and answer is captured into Notes when you end the preview.
           Unknown answers are saved as open questions — never guessed.</p>
@@ -682,6 +685,7 @@ function bindLive() {
   const timerEl = root.querySelector('#session-timer');
   const startBtn = root.querySelector('#session-start');
   const pauseBtn = root.querySelector('#session-pause');
+  const takeoverBtn = root.querySelector('#session-takeover');
   const endBtn = root.querySelector('#session-end');
   const askForm = root.querySelector('#ask-form');
   const askInput = root.querySelector('#ask-input');
@@ -712,6 +716,7 @@ function bindLive() {
     askSubmit.disabled = !active;
     startBtn.disabled = status === 'live' || status === 'paused';
     pauseBtn.disabled = !(status === 'live' || status === 'paused');
+    takeoverBtn.disabled = status !== 'live';
     pauseBtn.textContent = status === 'paused' ? 'Resume' : 'Pause';
     endBtn.disabled = status === 'idle';
   };
@@ -790,6 +795,15 @@ function bindLive() {
       setStatus('live', 'Preview running — disclosure on screen');
     }
   });
+  takeoverBtn.addEventListener('click', () => {
+    if (liveState.status !== 'live') return;
+    clearTrackedTimer(sessionTimer); sessionTimer = null;
+    cancelPendingAnswers();
+    clearTrackedTimer(speakingTimer); speakingTimer = null;
+    root.classList.remove('speaking');
+    setStatus('paused', 'Human takeover — twin paused, disclosure stays on screen');
+    say('Human takeover — twin paused');
+  });
   endBtn.addEventListener('click', () => {
     stopSessionTimers();
     root.classList.remove('speaking');
@@ -859,6 +873,7 @@ function viewNotes() {
   <p class="lead">Everything your twin captures — requirements, decisions, action items and open
   questions — ready to export as a clear follow-up plan.</p>
   <div style="height:24px"></div>
+  ${previewBanner()}
   <section class="split wide-left">
     <div>
       <div class="toolbar" style="margin-top:0">
@@ -893,6 +908,7 @@ function viewNotes() {
         <option value="">No linked meeting</option>
         ${ms.map((m) => `<option value="${esc(m.id)}" ${editing && editing.meetingId === m.id ? 'selected' : ''}>${esc(m.client || 'Client meeting')} · ${esc(m.platform || '')}</option>`).join('')}
       </select>
+      ${storageNotice()}
       <div class="form-actions">
         <button class="btn" type="submit">${editing ? 'Save changes' : 'Add to notes'}</button>
         ${editing ? '<button class="btn ghost" type="button" id="cancel-edit">Cancel</button>' : ''}
@@ -988,12 +1004,14 @@ function viewScript() {
   <p class="lead">Write and approve the words in advance. Start from a professional template,
   edit freely, and nothing is spoken or rendered without your approval.</p>
   <div style="height:24px"></div>
+  ${previewBanner()}
   ${consentNotice()}
   <section class="split wide-left">
     <div class="panel">
       <label for="script-text">Approved script</label>
       <textarea id="script-text" class="tall" placeholder="Hello, I am a disclosed AI representative speaking from an approved script…">${esc(script)}</textarea>
       <p class="small-text" id="script-count" aria-live="polite"></p>
+      ${storageNotice()}
       <div class="form-actions">
         <button class="btn" type="button" id="save-script">Save script</button>
         <button class="btn ghost" type="button" id="copy-script">Copy</button>
@@ -1063,6 +1081,7 @@ function viewKnowledge() {
   <p class="lead">Your twin answers client questions from this list. Anything not covered here is
   saved as an open question for follow-up — never guessed, and pricing is never shared in meetings.</p>
   <div style="height:24px"></div>
+  ${previewBanner()}
   <section class="split wide-left">
     <div>
       <h3>Answers (${kb.length})</h3>
@@ -1089,6 +1108,7 @@ function viewKnowledge() {
       <label for="k-tags">Keywords</label>
       <input id="k-tags" placeholder="small business startup local shop" value="${esc(editing ? editing.tags || '' : '')}" autocomplete="off">
       <p class="hint">Keywords help match differently-worded questions.</p>
+      ${storageNotice()}
       <div class="form-actions">
         <button class="btn" type="submit">${editing ? 'Save changes' : 'Add answer'}</button>
         ${editing ? '<button class="btn ghost" type="button" id="cancel-kb-edit">Cancel</button>' : ''}
@@ -1140,7 +1160,7 @@ function viewRender() {
   const jobs = [...renders()].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
   return `
   <p class="eyebrow">Render preview</p>
-  <h2>Render &amp; share</h2>
+  <h2>Render preview</h2>
   <p class="lead">Preview how an approved script will be presented as a labelled studio video.
   Preview only — no video is rendered yet, and nothing leaves this browser.</p>
   <div style="height:24px"></div>
@@ -1167,7 +1187,7 @@ function viewRender() {
     <div style="height:14px"></div>
     ${jobs.length ? `<div class="item-list">${jobs.map((job) => `
       <article class="item">
-        <div class="item-head"><h3>${esc(job.title || 'Studio render')}</h3>
+        <div class="item-head"><h3>${esc(job.title || 'Studio render preview')}</h3>
         <span class="pill ${job.status === 'cancelled' ? 'bad' : 'ok'}">${job.status === 'cancelled' ? 'Cancelled' : 'Preview complete · No video rendered'}</span></div>
         <p>Preview only — no video was rendered for this job.</p>
         <p class="small-text">${esc(fmtDate(job.createdAt))} · ${Number(job.chars) || 0} characters · Disclosure label previewed</p>
@@ -1531,6 +1551,8 @@ function viewNotFound() {
   <p class="eyebrow">404</p>
   <h2>Page not found</h2>
   <p class="lead">This page does not exist. Your twin, meetings and notes are safe in the Studio.</p>
+  <div style="height:24px"></div>
+  ${previewBanner()}
   <div class="actions">
     <a class="btn" href="#/">Go to Overview</a>
     <a class="btn ghost" href="#/studio">Open Studio</a>

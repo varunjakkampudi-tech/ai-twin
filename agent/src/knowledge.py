@@ -26,13 +26,14 @@ STOPWORDS = set(
 STOPWORDS |= set(
     "మీరు నువ్వు నా నాకు మాకు మీ కోసం ఏమి ఎలా ఎక్కడ ఎప్పుడు ఎవరు ఎందుకు ఉందా ఎంత "
     "meeru nuvvu naa naaku maaku kosam enti ela ekkada eppudu evaru enduku "
-    "unda unnara".split()
+    "unda unnara cheyagalara cheyandi cheppandi chestara".split()
 )
 STOPWORDS |= set(
     "आप तुम क्या मेरा मेरी मेरे मुझे लिए कैसे कब कहाँ कौन क्यों है हैं का की के कितना कितने "
     "में और "
     "aap tum kya mera meri mere mujhe liye kaise kab kahan kaun kyun hai "
-    "hain ka ki ke mein aur".split()
+    "hain ka ki ke mein aur bana banaye sakte sakta sakti karenge "
+    "kijiye bataiye batao".split()
 )
 GENERIC = set(
     "support help work works need needs start begin make give tell know want "
@@ -92,6 +93,35 @@ class Entry:
 class Match:
     entry: Entry
     score: int
+    confidence: float = 0.0
+    runner_up_score: int = 0
+
+
+# Confidence/ambiguity gates (audit #2 item 8). A single strong token in
+# a long unrelated question, or two entries scoring almost equally, must
+# not produce a confident approved answer: weak -> unknown (follow-up),
+# ambiguous -> clarify/defer. Weighted hits: strong token 2, other 1,
+# generic 0.5; confidence = weighted hits / weighted query tokens.
+MIN_CONFIDENCE = 0.30
+AMBIGUITY_RATIO = 0.80   # runner-up >= 80% of best weighted score ...
+AMBIGUITY_MIN_SCORE = 2  # ... and itself a plausible match
+
+
+def _weight(token: str) -> float:
+    if token in GENERIC:
+        return 0.5
+    return 2.0 if _strong(token) else 1.0
+
+
+@dataclass(frozen=True)
+class Assessment:
+    """status: 'match' | 'ambiguous' | 'unknown'."""
+    status: str
+    match: object = None          # Match when status == 'match'
+    confidence: float = 0.0
+    best_score: int = 0
+    runner_up_score: int = 0
+    candidates: tuple = ()        # top entries (Entry, score), best first
 
 
 class KnowledgeBase:
@@ -107,26 +137,54 @@ class KnowledgeBase:
         raw = data["entries"] if isinstance(data, dict) else data
         return cls(Entry(q.get("q", ""), q.get("a", ""), q.get("tags", "")) for q in raw)
 
-    def match(self, question: str):
-        """Best approved answer, or None (caller uses the follow-up reply).
+    def assess(self, question: str) -> Assessment:
+        """Classify a question: confident match, ambiguous, or unknown.
 
         Works for English, Telugu and Hindi (script or transliteration)
         questions against entry questions/tags in the same languages.
         """
         q_tokens = tokens(question)
         if not q_tokens:
-            return None
-        best, best_score, best_strong = None, 0, False
+            return Assessment("unknown")
+        # Plural folds (business/busines) count once in the denominator.
+        query_weight = sum(_weight(t) for t in q_tokens
+                           if not (t + "s" in q_tokens)) or 1.0
+        scored = []
         for entry in self.entries:
             hay = tokens(entry.question) | tokens(entry.tags)
             hits = q_tokens & hay
-            strong = any(_strong(t) for t in hits)
-            if len(hits) > best_score or (
-                    len(hits) == best_score and strong and not best_strong):
-                best, best_score, best_strong = entry, len(hits), strong
-        if best is not None and (best_score >= 2 or best_strong):
-            return Match(best, best_score)
-        return None
+            if not hits:
+                continue
+            scored.append((entry, len(hits),
+                           sum(_weight(t) for t in hits),
+                           any(_strong(t) for t in hits)))
+        if not scored:
+            return Assessment("unknown")
+        scored.sort(key=lambda item: (item[2], item[1]), reverse=True)
+        entry, score, weight, strong = scored[0]
+        runner_score = scored[1][1] if len(scored) > 1 else 0
+        runner_weight = scored[1][2] if len(scored) > 1 else 0.0
+        confidence = weight / query_weight
+        candidates = tuple((e, sc) for e, sc, _w, _s in scored[:2])
+        plausible = score >= 2 or strong
+        if not plausible or confidence < MIN_CONFIDENCE:
+            return Assessment("unknown", None, confidence, score,
+                              runner_score, candidates)
+        if (runner_score >= AMBIGUITY_MIN_SCORE
+                and runner_weight >= AMBIGUITY_RATIO * weight):
+            return Assessment("ambiguous", None, confidence, score,
+                              runner_score, candidates)
+        return Assessment(
+            "match", Match(entry, score, round(confidence, 3), runner_score),
+            confidence, score, runner_score, candidates)
+
+    def match(self, question: str):
+        """Best approved answer, or None (weak/ambiguous/unknown).
+
+        Callers that need to distinguish ambiguity (clarify) from
+        unknown (follow-up) use assess() instead.
+        """
+        return self.assess(question).match
 
     def as_prompt_block(self) -> str:
         lines = ["Approved knowledge (answer only from this; otherwise follow up):"]

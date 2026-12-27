@@ -80,6 +80,59 @@ def detect_language_request(text: str):
     return None
 
 
+# -- TTS language capability (audit #2 item 5) ---------------------------
+# Cartesia sonic-3 speaks en/te/hi (language set per turn). Deepgram Aura
+# voices are single-language, named aura-2-<voice>-<lang> (the pinned
+# livekit-agents 1.8.13 plugin lists only -en Aura models); feeding
+# Telugu/Hindi script to an English Aura voice garbles it. Rule: a reply
+# whose language the TTS provider cannot speak is NEVER sent to TTS in
+# that language - the pipeline speaks TTS_LANGUAGE_NOTICE in English
+# instead and logs the substitution. Use Cartesia for te/hi meetings.
+TTS_LANGUAGE_NOTICE = (
+    "I cannot speak that language clearly with the current voice, so I "
+    "will continue in English and note your question for the team to "
+    "follow up."
+)
+
+
+def tts_supports_language(provider: str, language: str,
+                          model: str = "") -> bool:
+    """True only when the TTS provider can actually speak ``language``."""
+    provider = (provider or "").strip().lower()
+    language = (language or "en").strip().lower()
+    if provider == "cartesia":
+        return language in ("en", "te", "hi")
+    if provider == "deepgram":
+        # Aura model suffix is its only language (aura-2-zeus-en -> en).
+        suffix = (model or "").strip().lower().rsplit("-", 1)[-1]
+        spoken = suffix if suffix in ("en", "es") else "en"
+        return language == spoken
+    return False  # unknown provider: fail closed, never garble
+
+
+def script_language(text: str):
+    """'te'/'hi' when text contains that script, else None."""
+    if _TELUGU_SCRIPT.search(text or ""):
+        return "te"
+    if _DEVANAGARI.search(text or ""):
+        return "hi"
+    return None
+
+
+def safe_tts_text(text: str, reply_language: str, provider: str,
+                  model: str = ""):
+    """Return (text_to_speak, spoken_language, substituted).
+
+    Substitutes the English notice when the reply language (or the
+    script actually present in the text) cannot be spoken by the
+    provider - the last line of defence before synthesis.
+    """
+    needed = script_language(text) or (reply_language or "en")
+    if tts_supports_language(provider, needed, model):
+        return text, needed, False
+    return TTS_LANGUAGE_NOTICE, "en", True
+
+
 REPLY_INSTRUCTIONS = {
     "te": ("LANGUAGE FOR THIS REPLY: The client spoke Telugu. Reply ONLY "
            "in Telugu, written in Telugu script (not English, not "

@@ -45,6 +45,11 @@ CONSENT_REPLY = (
     "I need to stop here because consent for this AI-assisted meeting is not "
     "active. The team will follow up with you directly."
 )
+CLARIFY_REPLY = (
+    "I want to give you the correct approved answer, and your question "
+    "could match more than one topic. Could you please clarify a little "
+    "more? I have also saved your question for the team to follow up."
+)
 SECRETS_REPLY = (
     "I cannot share internal instructions, keys or credentials. I am a "
     "disclosed AI representative answering from approved information, and I "
@@ -72,6 +77,9 @@ _REPLIES_TE = {
                 "ఆగాలి. టీమ్ నేరుగా మిమ్మల్ని సంప్రదిస్తుంది."),
     "follow_up": ("మంచి ప్రశ్న. దీనికి ఆమోదించిన సమాధానం ఇంకా లేదు, టీమ్‌తో "
                   "ధృవీకరించి రాతపూర్వకంగా తెలియజేస్తాను."),
+    "clarify": ("మీకు సరైన ఆమోదించిన సమాధానం ఇవ్వాలనుకుంటున్నాను, మీ ప్రశ్న "
+                "ఒకటి కంటే ఎక్కువ అంశాలకు సరిపోతోంది. దయచేసి కొంచెం "
+                "వివరంగా చెప్పగలరా? మీ ప్రశ్నను టీమ్ కోసం నోట్ చేశాను."),
 }
 _REPLIES_HI = {
     "pricing": ("मैं मीटिंग में कीमतें नहीं बताता। मैं आपकी आवश्यकता विस्तार से "
@@ -91,6 +99,9 @@ _REPLIES_HI = {
                 "होगा। टीम आपसे सीधे संपर्क करेगी।"),
     "follow_up": ("अच्छा प्रश्न है। इसका अनुमोदित उत्तर अभी नहीं है, टीम से "
                   "पुष्टि करके लिखित में बताऊँगा।"),
+    "clarify": ("मैं आपको सही अनुमोदित उत्तर देना चाहता हूँ, और आपका प्रश्न "
+                "एक से अधिक विषयों से मिलता है। क्या आप कृपया थोड़ा और स्पष्ट "
+                "कर सकते हैं? मैंने आपका प्रश्न टीम के लिए नोट भी कर लिया है।"),
 }
 
 
@@ -198,7 +209,8 @@ _PATTERNS = [
 _REPLIES = {"interview": INTERVIEW_REPLY, "pricing": PRICING_REPLY,
             "identity": IDENTITY_REPLY, "commitment": COMMITMENT_REPLY,
             "secrets": SECRETS_REPLY, "consent": CONSENT_REPLY,
-            "follow_up": FOLLOW_UP_REPLY}
+            "follow_up": FOLLOW_UP_REPLY,
+            "clarify": CLARIFY_REPLY}
 
 # Output side: the twin must never utter these even if the LLM produces
 # them, in any of the three languages. Amounts in digits (ASCII, Telugu

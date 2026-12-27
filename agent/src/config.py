@@ -131,6 +131,8 @@ class Config:
                               "(supported: en, te, hi)")
         if cfg.llm_provider not in ("openrouter", "groq"):
             raise ConfigError("LLM_PROVIDER must be openrouter or groq")
+        if cfg.tts_provider not in ("cartesia", "deepgram"):
+            raise ConfigError("TTS_PROVIDER must be cartesia or deepgram")
         if cfg.llm_base_url and not cfg.llm_base_url.startswith("https://"):
             raise ConfigError("LLM_BASE_URL must be https:// (keys in transit)")
         if cfg.livekit_url and not cfg.livekit_url.startswith(("wss://", "https://")):
@@ -138,7 +140,16 @@ class Config:
         return cfg
 
     def missing_for_live(self) -> list:
-        """Env names still needed before a real (paid) session can start."""
+        """Env names still needed before a real (paid) session can start.
+
+        Provider requirements are conditional (audit #2 item 6): Cartesia
+        keys are required only when TTS_PROVIDER=cartesia. With
+        TTS_PROVIDER=deepgram the Aura voice reuses DEEPGRAM_API_KEY
+        (already required for STT), so no Cartesia key/voice is needed;
+        conversely Cartesia TTS needs no Deepgram TTS model/key beyond
+        the STT key. Deepgram Aura is English-only - see
+        src/language.py tts_supports_language().
+        """
         required = {
             "LIVEKIT_URL": self.livekit_url,
             "LIVEKIT_API_KEY": self.livekit_api_key,
@@ -146,12 +157,17 @@ class Config:
             "SIMLI_API_KEY": self.simli_api_key,
             "SIMLI_FACE_ID": self.simli_face_id,
             "DEEPGRAM_API_KEY": self.deepgram_api_key,
-            "CARTESIA_API_KEY": self.cartesia_api_key,
-            "CARTESIA_VOICE_ID": self.cartesia_voice_id,
             ("GROQ_API_KEY" if self.llm_provider == "groq" else "LLM_API_KEY"):
                 self.groq_api_key if self.llm_provider == "groq" else self.llm_api_key,
             "NOTES_ENCRYPTION_KEY": self.notes_encryption_key,
         }
+        if self.tts_provider == "cartesia":
+            required["CARTESIA_API_KEY"] = self.cartesia_api_key
+            required["CARTESIA_VOICE_ID"] = self.cartesia_voice_id
+        elif self.tts_provider == "deepgram":
+            required["DEEPGRAM_TTS_MODEL"] = self.deepgram_tts_model
+        else:  # direct Config(...) bypassing from_env validation
+            required["TTS_PROVIDER (cartesia|deepgram)"] = ""
         return [name for name, value in required.items() if not value]
 
     def require_live(self) -> None:

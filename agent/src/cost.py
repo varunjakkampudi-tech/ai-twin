@@ -10,8 +10,12 @@ Fail-closed rules (audit P0):
 - Actual minutes are settled against the reservation at session end;
   unused reserved minutes return to the pool.
 - Reservations expire after the reserved minutes plus a grace window so a
-  crashed process cannot block the month forever; expiry is pruned under
-  the same lock and only ever frees minutes, never invents usage.
+  crashed process cannot block the month forever. Usage is CHECKPOINTED
+  into the reservation during the session (audit #2 item 7); on expiry /
+  startup reconcile, a checkpointed reservation counts its checkpointed
+  minutes as usage instead of being silently discarded, so a crash can
+  never refund minutes that were actually spent. An expired reservation
+  with no checkpoint (never really started) frees its minutes.
 - Ledger writes are atomic (temp file + fsync + replace).
 
 The guard never bills anything; it only refuses/ends sessions.
@@ -119,8 +123,25 @@ class CostGuard:
                 raise LedgerCorruptError(f"Reservation {rid!r} expires_at invalid")
             if parsed.tzinfo is None:
                 raise LedgerCorruptError(f"Reservation {rid!r} expires_at needs timezone")
+            checkpoint = _finite_nonnegative(
+                rec.get("checkpoint_minutes", 0), f"reservation {rid} checkpoint")
+            checkpoint_at = rec.get("checkpoint_at", "")
+            if checkpoint_at:
+                if not isinstance(checkpoint_at, str):
+                    raise LedgerCorruptError(
+                        f"Reservation {rid!r} checkpoint_at invalid")
+                try:
+                    parsed_cp = datetime.fromisoformat(checkpoint_at)
+                except ValueError:
+                    raise LedgerCorruptError(
+                        f"Reservation {rid!r} checkpoint_at invalid")
+                if parsed_cp.tzinfo is None:
+                    raise LedgerCorruptError(
+                        f"Reservation {rid!r} checkpoint_at needs timezone")
             clean_res[str(rid)] = {"month": month, "minutes": minutes,
-                                   "expires_at": expires}
+                                   "expires_at": expires,
+                                   "checkpoint_minutes": checkpoint,
+                                   "checkpoint_at": checkpoint_at or ""}
         return {"version": 2, "months": clean_months, "reservations": clean_res}
 
     def _load_locked(self) -> dict:
@@ -143,13 +164,33 @@ class CostGuard:
         return file_lock(self.ledger_path)
 
     @staticmethod
-    def _prune_expired(data, now) -> bool:
-        changed = False
+    def _reconcile_expired(data, now, exclude_id=None) -> list:
+        """Expire reservations; checkpointed usage counts, never vanishes.
+
+        Returns [{"reservation_id", "month", "minutes_counted"}] for
+        expired reservations whose checkpoint was charged to the month.
+        ``exclude_id`` protects the caller's own reservation (settle()
+        charges actual minutes itself; counting its checkpoint too
+        would double-charge).
+        """
+        counted = []
         for rid, rec in list(data["reservations"].items()):
+            if rid == exclude_id:
+                continue
             if datetime.fromisoformat(rec["expires_at"]) <= now:
+                checkpoint = float(rec.get("checkpoint_minutes") or 0)
+                if checkpoint > 0:
+                    month = rec["month"]
+                    data["months"][month] = round(
+                        data["months"].get(month, 0.0) + checkpoint, 3)
+                    counted.append({"reservation_id": rid, "month": month,
+                                    "minutes_counted": checkpoint})
                 del data["reservations"][rid]
-                changed = True
-        return changed
+        return counted
+
+    @classmethod
+    def _prune_expired(cls, data, now, exclude_id=None) -> bool:
+        return bool(cls._reconcile_expired(data, now, exclude_id))
 
     def _remaining_locked(self, data, month, exclude_reservation=None) -> float:
         used = data["months"].get(month, 0.0)
@@ -203,10 +244,51 @@ class CostGuard:
                                       expires.isoformat(timespec="seconds"))
             data["reservations"][reservation.reservation_id] = {
                 "month": month, "minutes": reservation.minutes,
-                "expires_at": reservation.expires_at}
+                "expires_at": reservation.expires_at,
+                "checkpoint_minutes": 0.0, "checkpoint_at": ""}
             self._save_locked(data)
             self._reservation = reservation
             return reservation
+
+    def checkpoint(self, elapsed_minutes, when=None) -> float:
+        """Persist elapsed usage into this reservation (crash safety).
+
+        Monotonic: a smaller later value never lowers the checkpoint.
+        Raises CostCapExceeded when there is no live reservation record
+        to checkpoint into (already settled/reconciled) - fail closed
+        rather than pretending usage is recorded.
+        """
+        elapsed = self._validate_minutes(elapsed_minutes)
+        now = when or datetime.now(timezone.utc)
+        if self._reservation is None:
+            raise CostCapExceeded("No reservation to checkpoint")
+        with self._locked():
+            data = self._load_locked()
+            rec = data["reservations"].get(self._reservation.reservation_id)
+            if rec is None:
+                raise CostCapExceeded(
+                    "Reservation record missing; cannot checkpoint usage")
+            value = round(max(float(rec.get("checkpoint_minutes") or 0),
+                              elapsed), 3)
+            rec["checkpoint_minutes"] = value
+            rec["checkpoint_at"] = now.isoformat(timespec="seconds")
+            self._save_locked(data)
+            return value
+
+    def reconcile_expired(self, when=None) -> list:
+        """Startup reconcile: charge expired checkpointed reservations.
+
+        Call on process start (and it also runs inside reserve/remaining)
+        so a crashed session's spent minutes are counted, not discarded.
+        Returns the list of charged reservations.
+        """
+        now = when or datetime.now(timezone.utc)
+        own = self._reservation.reservation_id if self._reservation else None
+        with self._locked():
+            data = self._load_locked()
+            counted = self._reconcile_expired(data, now, exclude_id=own)
+            self._save_locked(data)
+            return counted
 
     def settle(self, actual_minutes, when=None) -> float:
         """Charge actual minutes, release this guard's reservation.
@@ -218,7 +300,8 @@ class CostGuard:
         now = when or datetime.now(timezone.utc)
         with self._locked():
             data = self._load_locked()
-            self._prune_expired(data, now)
+            own = self._reservation.reservation_id if self._reservation else None
+            self._reconcile_expired(data, now, exclude_id=own)
             reservation, self._reservation = self._reservation, None
             month = reservation.month if reservation else self._month_key(now)
             if reservation:
@@ -242,9 +325,18 @@ class CostGuard:
         now = when or datetime.now(timezone.utc)
         with self._locked():
             data = self._load_locked()
-            self._prune_expired(data, now)
+            own = self._reservation.reservation_id if self._reservation else None
+            self._reconcile_expired(data, now, exclude_id=own)
             if self._reservation:
-                data["reservations"].pop(self._reservation.reservation_id, None)
+                rec = data["reservations"].pop(
+                    self._reservation.reservation_id, None)
+                # A checkpoint proves minutes were spent; releasing must
+                # not refund them even on the never-started path.
+                checkpoint = float((rec or {}).get("checkpoint_minutes") or 0)
+                if checkpoint > 0:
+                    month = self._reservation.month
+                    data["months"][month] = round(
+                        data["months"].get(month, 0.0) + checkpoint, 3)
                 self._reservation = None
             self._save_locked(data)
 

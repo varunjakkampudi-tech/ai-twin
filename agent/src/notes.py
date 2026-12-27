@@ -5,8 +5,10 @@ Privacy rules (audit P0/P1):
   ciphertext (``.json.enc`` / ``.md.enc``); no plaintext copy is left.
   ``require_encryption=True`` (live default) refuses to write plaintext
   when no key is configured - fail closed, never silently downgrade.
-- Retention: ``purge_expired`` deletes note files older than the retention
-  window; the runtime runs it at every session finish.
+- Retention: ``cleanup_retention`` deletes note files older than the
+  retention window. It runs at session finish AND standalone via
+  scripts/retention_cleanup.py (cron/systemd timer), so expiry does not
+  depend on a future session happening (audit #2 item 16).
 - Minimisation: government-ID / payment-card shaped numbers are redacted
   before they can enter notes.
 - Files are owner-only (0600) in an owner-only directory (0700), and the
@@ -99,28 +101,45 @@ def decrypt_notes_text(envelope: str, key: bytes, associated: str) -> str:
         raise NotesError("Notes decryption failed (wrong key or tampered file)") from exc
 
 
-def purge_expired(directory, retention_days=DEFAULT_RETENTION_DAYS, now=None) -> list:
-    """Delete note files older than retention. Returns deleted paths.
+_RETAINED_STORES = ("usage-ledger.json", "consent.json")
+_NOTE_SUFFIXES = (".json", ".md", ".enc")
 
-    Only files this module writes (``*.json``, ``*.md``, ``*.enc``) are
-    touched; the ledger/consent stores in the same directory are kept.
+
+def cleanup_retention(directory, retention_days=DEFAULT_RETENTION_DAYS,
+                      now=None, dry_run=False) -> dict:
+    """Delete expired session notes; standalone, session-independent.
+
+    Safe to run from cron/a timer when no session is live (and harmless
+    during one: only files older than the retention window go). Walks
+    the sessions directory recursively so per-session subdirectories are
+    covered; the usage ledger and consent store are never touched, and
+    only note-shaped files (``*.json``/``*.md``/``*.enc``) are deleted.
+    Returns {"deleted": [Path], "kept": int, "dry_run": bool}.
     """
     if retention_days <= 0:
         raise NotesError("retention_days must be positive")
     directory = Path(directory)
+    result = {"deleted": [], "kept": 0, "dry_run": bool(dry_run)}
     if not directory.exists():
-        return []
+        return result
     cutoff = (now if now is not None else time.time()) - retention_days * 86400
-    deleted = []
-    for path in sorted(directory.iterdir()):
-        if not path.is_file() or path.suffix not in (".json", ".md", ".enc"):
+    for path in sorted(directory.rglob("*")):
+        if not path.is_file() or path.suffix not in _NOTE_SUFFIXES:
             continue
-        if path.name in ("usage-ledger.json", "consent.json"):
+        if path.name in _RETAINED_STORES:
             continue
         if path.stat().st_mtime < cutoff:
-            path.unlink()
-            deleted.append(path)
-    return deleted
+            if not dry_run:
+                path.unlink()
+            result["deleted"].append(path)
+        else:
+            result["kept"] += 1
+    return result
+
+
+def purge_expired(directory, retention_days=DEFAULT_RETENTION_DAYS, now=None) -> list:
+    """Back-compat wrapper: deleted paths from cleanup_retention()."""
+    return cleanup_retention(directory, retention_days, now)["deleted"]
 
 
 # Deterministic extraction from normal (LLM) turns, so requirements and

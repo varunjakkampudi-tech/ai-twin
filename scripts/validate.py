@@ -12,8 +12,9 @@ import sys
 ROOT = pathlib.Path(__file__).parent.parent
 html = (ROOT / "index.html").read_text(encoding="utf-8")
 js = (ROOT / "assets" / "app.js").read_text(encoding="utf-8")
+lib = (ROOT / "assets" / "lib.js").read_text(encoding="utf-8")
 css = (ROOT / "assets" / "app.css").read_text(encoding="utf-8")
-ui = html + js + css
+ui = html + js + lib + css
 
 ROUTES = [
     "/", "/onboarding", "/studio", "/meeting", "/live",
@@ -43,11 +44,22 @@ checks = {
     "nav-links": all(
         f'href="#{route}"' in html for route in ROUTES if route != "/"
     ),
-    "esc-helper": "const esc =" in js and "&lt;" in js and "&quot;" in js,
+    "esc-helper": "const esc =" in lib and "&lt;" in lib and "&quot;" in lib,
+    "lib-loaded-before-app": 0 < html.find("assets/lib.js") < html.find("assets/app.js"),
+    # preview banner on all 10 routes + 404 (definition + 11 call sites)
+    "preview-banner-all-routes": js.count("previewBanner()") >= 12,
+    "render-preview-labelled": "Preview only — no video is rendered yet" in js
+    and "Render Preview" in html,
+    "human-takeover-control": 'id="session-takeover"' in js
+    and "Human takeover — twin paused" in js,
+    "storage-warning-entry-points": js.count("storageNotice()") >= 6
+    and "Stored unencrypted in this browser" in js,
+    "clear-all-local-data": 'id="clear-local-data"' in js
+    and "clearAllLocalData" in js,
     "no-personal-name-ui": PERSONAL_NAME not in ui,
     "no-prices-ui": not PRICE_PATTERN.search(ui),
     "no-secrets-ui": not SECRET_PATTERN.search(ui),
-    "no-network-calls": "fetch(" not in js and "XMLHttpRequest" not in js,
+    "no-network-calls": "fetch(" not in js + lib and "XMLHttpRequest" not in js + lib,
     "architecture-doc": (ROOT / "docs" / "ARCHITECTURE.md").exists(),
     "smoke-test-doc": (ROOT / "docs" / "SMOKE-TEST.md").exists(),
     "screen-map-doc": (ROOT / "docs" / "SCREEN-MAP.md").exists(),
