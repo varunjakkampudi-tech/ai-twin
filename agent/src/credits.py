@@ -35,8 +35,13 @@ def estimate_credits(text: str) -> float:
 class CreditMeter:
     """Per-session spoken-text credit estimate with a soft warning."""
 
-    def __init__(self, warn_at: float = 5_000):
+    def __init__(self, warn_at: float = 5_000,
+                 monthly_credits: float = MONTHLY_CREDITS):
         self.warn_at = warn_at
+        # Per-account plan budget (product for all users): default is
+        # the current plan, callers on other plans pass their own.
+        self.monthly_credits = monthly_credits \
+            if monthly_credits and monthly_credits > 0 else MONTHLY_CREDITS
         self.spoken_chars = 0
         self.turns = 0
         self._warned = False
@@ -147,7 +152,7 @@ class CreditMeter:
             "spoken_turns": self.turns,
             "estimated_credits": round(self.estimated_credits, 1),
             "estimated_speech_minutes": round(self.estimated_minutes, 2),
-            "monthly_credit_budget": MONTHLY_CREDITS,
+            "monthly_credit_budget": self.monthly_credits,
             "estimated_budget_pct": round(
-                100.0 * self.estimated_credits / MONTHLY_CREDITS, 2),
+                100.0 * self.estimated_credits / self.monthly_credits, 2),
         }

@@ -1,0 +1,20 @@
+[Unit]
+Description=AI Twin usage / credit threshold alert (local records only)
+After=network.target
+Documentation=file:/opt/ai-twin/docs/OPS-AUTOMATION.md
+
+[Service]
+Type=oneshot
+User=ai-twin
+Group=ai-twin
+WorkingDirectory=/opt/ai-twin
+EnvironmentFile=/etc/ai-twin/ops.env
+# Exit 1 = new threshold crossed (alert recorded); not a unit failure.
+ExecStart=/opt/ai-twin/agent/.venv/bin/python /opt/ai-twin/ops/usage_alert.py --json
+SuccessExitStatus=1
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ai-twin/ops
+ReadOnlyPaths=/opt/ai-twin/agent/sessions

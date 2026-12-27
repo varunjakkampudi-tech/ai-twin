@@ -54,8 +54,26 @@ class ConsentRecord:
 class ConsentStore:
     def __init__(self, path):
         self.path = Path(path)
+        # Stat-keyed read cache: require() runs per participant/scope
+        # on every turn and every 2s watchdog poll. The cache is only
+        # used when (inode, mtime_ns, size) are unchanged, so a grant
+        # or revocation written by any process is seen immediately.
+        self._cache_key = None
+        self._cache_data = None
+
+    def _stat_key(self):
+        try:
+            st = self.path.stat()
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
 
     def _load_locked(self) -> dict:
+        import copy
+        key = self._stat_key()
+        if key is not None and key == self._cache_key \
+                and self._cache_data is not None:
+            return copy.deepcopy(self._cache_data)
         try:
             data = read_json(self.path)
         except StoreCorruptError as exc:
@@ -77,20 +95,26 @@ class ConsentStore:
                     raise ConsentError("Consent record timestamp invalid")
                 if parsed.tzinfo is None:
                     raise ConsentError("Consent record timestamp needs timezone")
+        self._cache_key = self._stat_key()
+        self._cache_data = copy.deepcopy(data)
         return data
 
     def grant(self, subject_id, scope, ttl_hours=DEFAULT_TTL_HOURS,
               method="", when=None) -> ConsentRecord:
         if scope not in SCOPES:
             raise ConsentError(f"Unknown consent scope: {scope!r}")
-        if ttl_hours <= 0:
-            raise ConsentError("Consent TTL must be positive")
+        if isinstance(ttl_hours, bool) \
+                or not isinstance(ttl_hours, (int, float)) \
+                or not 0 < ttl_hours <= 24 * 366:
+            raise ConsentError("Consent TTL must be within one year")
         now = when or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            raise ConsentError("Consent grant time needs a timezone")
         record = ConsentRecord(
             subject=subject_hash(subject_id), scope=scope,
             granted_at=now.isoformat(timespec="seconds"),
             expires_at=(now + timedelta(hours=ttl_hours)).isoformat(timespec="seconds"),
-            method=method)
+            method=str(method or "")[:80])
         with file_lock(self.path):
             data = self._load_locked()
             data["records"] = [r for r in data["records"]
@@ -104,7 +128,10 @@ class ConsentStore:
         """Revoke one scope (or all). Returns records revoked. Immediate."""
         if scope is not None and scope not in SCOPES:
             raise ConsentError(f"Unknown consent scope: {scope!r}")
-        now = (when or datetime.now(timezone.utc)).isoformat(timespec="seconds")
+        when = when or datetime.now(timezone.utc)
+        if when.tzinfo is None:
+            raise ConsentError("Consent revoke time needs a timezone")
+        now = when.isoformat(timespec="seconds")
         digest = subject_hash(subject_id)
         revoked = 0
         with file_lock(self.path):
@@ -119,8 +146,16 @@ class ConsentStore:
 
     def record_for(self, subject_id, scope):
         digest = subject_hash(subject_id)
-        with file_lock(self.path):
-            data = self._load_locked()
+        # Fast path: unchanged file (stat key) -> cached records.
+        # Writes are atomic replace, so a changed stat always means a
+        # grant/revocation to re-read under the lock below.
+        key = self._stat_key()
+        if key is not None and key == self._cache_key \
+                and self._cache_data is not None:
+            data = self._cache_data
+        else:
+            with file_lock(self.path):
+                data = self._load_locked()
         for rec in data["records"]:
             if rec["subject"] == digest and rec["scope"] == scope:
                 return ConsentRecord(**{k: rec.get(k, "") for k in
@@ -185,7 +220,9 @@ def participant_consent_subject(participant) -> str:
     except ValueError:
         return ""
     if isinstance(data, dict):
-        return str(data.get("consent_subject") or "").strip()
+        subject = data.get("consent_subject")
+        if isinstance(subject, str) and len(subject.strip()) <= 200:
+            return subject.strip()
     return ""
 
 

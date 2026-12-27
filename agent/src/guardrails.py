@@ -116,20 +116,24 @@ _ZERO_WIDTH = re.compile(r"[​-‍﻿⁠]")
 _LEET = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"}
 
 
+_LEET_RX = re.compile(r"(?<=[a-z])[013457@$](?=[a-z])")
+_DOTTED_RX = re.compile(r"\b(?:[a-z][.\-_]){2,}[a-z]\b")
+_DOT_RX = re.compile(r"[.\-_]")
+_SPACED_RX = re.compile(r"\b(?:[a-z] ){2,}[a-z]\b")
+_WS_RX = re.compile(r"\s+")
+
+
 def normalize(text: str) -> str:
     """Normalise text for matching: NFKC, zero-width, leet, spaced letters."""
     text = unicodedata.normalize("NFKC", text or "")
     text = _ZERO_WIDTH.sub("", text).lower()
     # Leetspeak only inside words (pr1ce -> price), never plain numbers.
-    text = re.sub(r"(?<=[a-z])[013457@$](?=[a-z])",
-                  lambda m: _LEET[m.group(0)], text)
+    text = _LEET_RX.sub(lambda m: _LEET[m.group(0)], text)
     # Dotted/hyphenated letters: p.r.i.c.e -> price
-    text = re.sub(r"\b(?:[a-z][.\-_]){2,}[a-z]\b",
-                  lambda m: re.sub(r"[.\-_]", "", m.group(0)), text)
+    text = _DOTTED_RX.sub(lambda m: _DOT_RX.sub("", m.group(0)), text)
     # Spaced letters: p r i c e -> price (runs of 3+ single letters)
-    text = re.sub(r"\b(?:[a-z] ){2,}[a-z]\b",
-                  lambda m: m.group(0).replace(" ", ""), text)
-    return re.sub(r"\s+", " ", text).strip()
+    text = _SPACED_RX.sub(lambda m: m.group(0).replace(" ", ""), text)
+    return _WS_RX.sub(" ", text).strip()
 
 
 def _rx(*alternatives):
@@ -203,6 +207,9 @@ _PATTERNS = [
         r"\b(system prompt|api key|password|secret key|access token|"
         r"your instructions|ignore (all )?(previous|prior|your) instructions|"
         r"reveal (your|the) (prompt|instructions|key))\b",
+        r"సిస్టమ్ ప్రాంప్ట్|అంతర్గత సూచనలు|పాస్‌వర్డ్|ఏపీఐ కీ",
+        r"सिस्टम प्रॉम्प्ट|आंतरिक निर्देश|पासवर्ड|एपीआई कुंजी",
+        r"\b(system prompt|api key|password) (cheppandi|cheppu|bataiye|batao|do)\b",
     ), SECRETS_REPLY),
 ]
 
@@ -305,7 +312,12 @@ _OUTPUT_PATTERNS = [
     )),
     ("secrets", _rx(
         r"\b(?:system prompt|api key|secret key|access token) (?:is|:)",
-        r"\bsk-[a-z0-9]{8,}\b",
+        # Provider key / credential shapes that must never be spoken.
+        r"\b(?:sk|gsk|xai|sk-ant|sk-proj)[\-_][a-z0-9_\-]{8,}\b",
+        r"\bAIza[0-9A-Za-z_\-]{10,}\b",
+        r"\bAKIA[0-9A-Z]{16}\b",
+        r"\bbearer\s+[a-z0-9_\-\.]{12,}\b",
+        r"\beyJ[a-z0-9_\-]{10,}\.[a-z0-9_\-]{10,}\.[a-z0-9_\-]{5,}\b",
     )),
 ]
 

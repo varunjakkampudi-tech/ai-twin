@@ -1,0 +1,12 @@
+[Unit]
+Description=Run AI Twin usage / credit alert hourly
+
+[Timer]
+OnBootSec=10m
+OnUnitActiveSec=1h
+Persistent=true
+RandomizedDelaySec=5m
+Unit=ai-twin-usage-alert.service
+
+[Install]
+WantedBy=timers.target

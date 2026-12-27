@@ -24,7 +24,7 @@ PROVIDERS = {
     "simli": (
         ("SIMLI_API_KEY", "SIMLI_FACE_ID"),
         "Simli dashboard -> API keys: copy the key into SIMLI_API_KEY; "
-        "Avatars -> pick a stock/template avatar -> copy its Face ID into "
+        "Avatars -> pick an avatar -> copy its Face ID into "
         "SIMLI_FACE_ID. No photo/video upload, no payment.",
     ),
     "deepgram": (
@@ -35,7 +35,7 @@ PROVIDERS = {
     "cartesia": (
         ("CARTESIA_API_KEY", "CARTESIA_VOICE_ID"),
         "Cartesia dashboard -> API Keys -> create key into CARTESIA_API_KEY; "
-        "CARTESIA_VOICE_ID is already prefilled (Krishna) - keep it.",
+        "copy the chosen voice ID into CARTESIA_VOICE_ID.",
     ),
     "llm": (
         ("LLM_API_KEY",),

@@ -51,24 +51,24 @@ def _int(env, name, default):
 @dataclass(frozen=True)
 class Config:
     livekit_url: str = ""
-    livekit_api_key: str = ""
-    livekit_api_secret: str = ""
+    livekit_api_key: str = field(default="", repr=False)
+    livekit_api_secret: str = field(default="", repr=False)
     agent_name: str = "viswatra-ai-twin"
     livekit_region: str = ""  # e.g. us / ap-south (Mumbai); recorded with latency
-    simli_api_key: str = ""
+    simli_api_key: str = field(default="", repr=False)
     simli_face_id: str = ""
-    deepgram_api_key: str = ""
+    deepgram_api_key: str = field(default="", repr=False)
     deepgram_model: str = "nova-3"
-    cartesia_api_key: str = ""
+    cartesia_api_key: str = field(default="", repr=False)
     cartesia_voice_id: str = ""
     cartesia_model: str = "sonic-3"
     tts_provider: str = "cartesia"  # cartesia | deepgram (Aura fallback)
     deepgram_tts_model: str = "aura-2-zeus-en"
-    llm_api_key: str = ""
+    llm_api_key: str = field(default="", repr=False)
     llm_model: str = "gpt-4.1-mini"
     llm_base_url: str = ""  # empty = OpenAI; set for OpenRouter-compatible endpoints
     llm_provider: str = "openrouter"  # openrouter | groq
-    groq_api_key: str = ""
+    groq_api_key: str = field(default="", repr=False)
     groq_model: str = "openai/gpt-oss-20b"
     display_name: str = "Viswatra AI Representative"
     languages: tuple = ("en", "te", "hi")
@@ -80,14 +80,19 @@ class Config:
     consent_required: bool = True
     consent_store_path: str = ""      # default: <sessions_dir>/consent.json
     consent_subject: str = ""         # operator-set subject for this deployment
-    notes_encryption_key: str = ""    # base64 32-byte key; required live
+    notes_encryption_key: str = field(default="", repr=False)  # base64 32-byte key; required live
     notes_retention_days: int = 30
     # Optional backend sync (audit #3): all three or none. BACKEND_URL
     # is the API base; events/notes POST under /sessions/<id>/...
     backend_url: str = ""
-    backend_api_token: str = ""
+    backend_api_token: str = field(default="", repr=False)
     backend_session_id: str = ""
     meeting_mode: str = "participate"  # listen | participate | present
+    # Identities allowed to send takeover/resume control messages.
+    # Empty = nobody (fail closed); a client participant can never
+    # take over the meeting. Server-minted metadata role="operator"
+    # is also accepted by the handler.
+    operator_identities: tuple = ()
     agency_template: str = ""          # web | ads | branding | support
 
     @classmethod
@@ -132,7 +137,17 @@ class Config:
             backend_session_id=get("BACKEND_SESSION_ID"),
             meeting_mode=get("MEETING_MODE", "participate").lower(),
             agency_template=get("AGENCY_TEMPLATE").lower(),
+            operator_identities=tuple(
+                x.strip() for x in get("OPERATOR_IDENTITIES").split(",")
+                if x.strip()),
         )
+        if not cfg.display_name or len(cfg.display_name) > 80 \
+                or any(ord(c) < 32 for c in cfg.display_name):
+            raise ConfigError(
+                "TWIN_DISPLAY_NAME must be 1..80 chars, no control chars")
+        if not cfg.agent_name or len(cfg.agent_name) > 64 \
+                or any(c.isspace() for c in cfg.agent_name):
+            raise ConfigError("LIVEKIT_AGENT_NAME must be one token, max 64 chars")
         if cfg.max_session_minutes > cfg.max_monthly_minutes:
             raise ConfigError("MAX_SESSION_MINUTES cannot exceed MAX_MONTHLY_MINUTES")
         if cfg.notes_retention_days > 365:

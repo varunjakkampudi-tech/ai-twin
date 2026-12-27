@@ -33,6 +33,24 @@ import urllib.request
 log = logging.getLogger("ai-twin-agent")
 
 DEFAULT_TIMEOUT_S = 3.0
+# Backend note body cap is 20,000 chars; chunk longer notes into
+# ordered parts instead of one oversized POST the backend rejects
+# (which silently lost long-meeting notes).
+NOTE_CHUNK_CHARS = 19_000
+_MAX_RESPONSE_BYTES = 65_536
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: the Authorization header must not be
+    forwarded to a redirected host. A 3xx is a sync failure."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _default_opener(request, timeout=None):
+    opener = urllib.request.build_opener(_NoRedirect)
+    return opener.open(request, timeout=timeout)
 
 
 class BackendSyncClient:
@@ -52,7 +70,7 @@ class BackendSyncClient:
         self.timeout = timeout if timeout > 0 else DEFAULT_TIMEOUT_S
         # opener(request, timeout=...) -> response; injectable for
         # offline tests. Defaults to urllib.request.urlopen.
-        self._opener = opener or urllib.request.urlopen
+        self._opener = opener or _default_opener
 
     # -- construction ---------------------------------------------------
     @classmethod
@@ -106,11 +124,19 @@ class BackendSyncClient:
         else:
             body_text = json.dumps(note, indent=2, default=str,
                                    ensure_ascii=False)
-        body = {"title": str(title or
-                             f"Session notes {self.session_id}")[:200],
-                "body": body_text,
-                "session_id": self.session_id}
-        return self._post("notes", body, "note")
+        base_title = str(title or
+                         f"Session notes {self.session_id}")[:180]
+        chunks = [body_text[i:i + NOTE_CHUNK_CHARS]
+                  for i in range(0, len(body_text), NOTE_CHUNK_CHARS)] \
+            or [""]
+        ok = True
+        for index, chunk in enumerate(chunks, 1):
+            part_title = base_title if len(chunks) == 1 else \
+                f"{base_title} (part {index}/{len(chunks)})"
+            body = {"title": part_title[:200], "body": chunk,
+                    "session_id": self.session_id}
+            ok = self._post("notes", body, "note") and ok
+        return ok
 
     def disclosure_confirmed(self, payload=None) -> bool:
         # Exact backend event type: flips disclosure_given + active.
@@ -160,7 +186,10 @@ class BackendSyncClient:
         try:
             read = getattr(response, "read", None)
             if callable(read):
-                read()
+                try:
+                    read(_MAX_RESPONSE_BYTES)
+                except TypeError:
+                    read()
         except Exception:
             pass
         try:

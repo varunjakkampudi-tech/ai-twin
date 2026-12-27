@@ -48,8 +48,10 @@ def build_system_prompt(display_name="Viswatra AI Representative", languages=("e
         "question -> Hindi reply in Devanagari script only; English -> English. "
         "Never answer a Telugu or Hindi question in English. Keep Indian business "
         "names and place names accurate.",
-        "STYLE: Short spoken turns - one to three sentences, at most about 35 words, "
-        "first sentence short so speech starts fast, then listen. Warm, clear, "
+        "STYLE: Short spoken turns - two to three complete sentences, at most about "
+        "35 words, first sentence short so speech starts fast, then listen. "
+        "Always finish the answer; never a one-line or partial reply, in any "
+        "language. Warm, clear, "
         "professional. No markdown, lists, emojis or stage directions; this is speech. "
         "Ask one question at a time.",
     ]
