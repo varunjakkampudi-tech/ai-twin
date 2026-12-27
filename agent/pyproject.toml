@@ -15,7 +15,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest==9.1.1"]
+# pip-audit is a CI/dev tool only (never a runtime dependency); the CI
+# workflow installs this exact pin in an isolated venv and audits
+# requirements.txt. Keep the two pins in sync.
+dev = ["pytest==9.1.1", "pip-audit==2.10.1"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

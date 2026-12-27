@@ -123,6 +123,40 @@ def purge_expired(directory, retention_days=DEFAULT_RETENTION_DAYS, now=None) ->
     return deleted
 
 
+# Deterministic extraction from normal (LLM) turns, so requirements and
+# next steps are captured even when no canned/knowledge reply fires.
+# Keyword-based on purpose: no extra LLM call, no invented detail - the
+# client's own words are stored (redacted, deduped).
+_REQUIREMENT_INTENT = re.compile(
+    r"(\b(i|we) (need|want|require|are looking for|am looking for)\b|"
+    r"\bour requirement is\b|\blooking for (a|an)\b|"
+    r"కావాలి|అవసరం|चाहिए|जरूरत|"
+    r"\b(kavali|kaavali|chahiye)\b)", re.I)
+_FEATURE_NOUNS = re.compile(
+    r"\b(website|web ?site|app|application|booking|e-?commerce|online store|"
+    r"online ordering|payments?|whatsapp|seo|logo|branding|chatbot|"
+    r"dashboard|portal|redesign|landing page)\b|"
+    r"వెబ్‌?సైట్|యాప్|బుకింగ్|वेबसाइट|ऐप|बुकिंग", re.I)
+_NEXT_STEP_INTENT = re.compile(
+    r"(\b(send|share) (me )?(the )?(proposal|details|quotation|quote|"
+    r"information)\b|"
+    r"\b(schedule|book|arrange) (a )?(call|demo|meeting)\b|"
+    r"\b(call|contact|reach) me\b|\bfollow up\b|\bnext steps?\b|"
+    r"\b(send|share) .{0,24}\b(whatsapp|email)\b|"
+    r"కాల్ చేయండి|పంపండి|संपर्क (कीजिए|करें)|कॉल कीजिए|भेजिए|"
+    r"\b(call cheyyandi|pampandi|call kijiye|bhejiye|sampark kijiye)\b)",
+    re.I)
+_FOLLOW_UP_INTENT = re.compile(
+    r"(\b(please )?(confirm|check) (and|then) (tell|let) (me|us)\b|"
+    r"\blet (me|us) know\b|"
+    r"ధృవీకరించి చెప్పండి|पुष्टि करके बताइए)", re.I)
+
+
+def has_next_step_intent(text: str) -> bool:
+    """True for schedule/send/contact-me turns (conversation, not facts)."""
+    return bool(_NEXT_STEP_INTENT.search(text or ""))
+
+
 @dataclass
 class SessionNotes:
     session_id: str
@@ -138,6 +172,7 @@ class SessionNotes:
     requirements: list = field(default_factory=list)  # strings
     action_items: list = field(default_factory=list)  # {task, owner, due}
     follow_ups: list = field(default_factory=list)    # open questions owed an answer
+    next_steps: list = field(default_factory=list)    # agreed/requested next steps
     latency_summary: dict = field(default_factory=dict)
     minutes_used: float = 0.0
     retention_days: int = DEFAULT_RETENTION_DAYS
@@ -162,6 +197,35 @@ class SessionNotes:
         if question and question not in self.follow_ups:
             self.follow_ups.append(question)
 
+    def add_next_step(self, text):
+        text = redact_sensitive(text.strip())
+        if text and text not in self.next_steps:
+            self.next_steps.append(text)
+
+    def extract_from_turn(self, text):
+        """Capture requirements/next steps/follow-ups from a normal turn.
+
+        Called for LLM (conversational) turns. Stores the client's own
+        words only; returns the kinds captured, for tests/logging.
+        """
+        stripped = (text or "").strip()
+        if not stripped:
+            return []
+        captured = []
+        if _REQUIREMENT_INTENT.search(stripped) and (
+                _FEATURE_NOUNS.search(stripped)
+                or re.search(r"\b(i|we) (need|want|require)\b",
+                             stripped, re.I)):
+            self.add_requirement(stripped)
+            captured.append("requirement")
+        if _NEXT_STEP_INTENT.search(stripped):
+            self.add_next_step(stripped)
+            captured.append("next_step")
+        if _FOLLOW_UP_INTENT.search(stripped):
+            self.add_follow_up(stripped)
+            captured.append("follow_up")
+        return captured
+
     def finish(self, latency_summary=None, minutes_used=0.0):
         self.ended_at = _now()
         if latency_summary:
@@ -178,6 +242,7 @@ class SessionNotes:
             "consent_scope": self.consent_scope,
             "qa": self.qa, "requirements": self.requirements,
             "action_items": self.action_items, "follow_ups": self.follow_ups,
+            "next_steps": self.next_steps,
             "latency_summary": self.latency_summary,
             "minutes_used": self.minutes_used,
             "retention_days": self.retention_days,
@@ -210,6 +275,8 @@ class SessionNotes:
         ] or ["- None captured"]
         lines += ["", "## Follow-ups owed (answer in writing)", ""]
         lines += [f"- {q}" for q in self.follow_ups] or ["- None"]
+        lines += ["", "## Next steps", ""]
+        lines += [f"- {s}" for s in self.next_steps] or ["- None captured"]
         if self.latency_summary:
             lines += ["", "## Latency", "", f"```json\n{json.dumps(self.latency_summary, indent=2)}\n```"]
         return "\n".join(lines) + "\n"

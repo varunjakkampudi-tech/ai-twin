@@ -68,8 +68,15 @@ cd agent
 cp .env.example .env
 chmod 600 .env
 # Fill provider keys in .env only. Never commit .env or real keys.
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt   # pinned; tests need cryptography
 python3 -m unittest discover -s tests
 ```
+
+Without the venv dependencies the encrypted-notes tests fail with
+`cryptography package required` — that is a setup gap, not a code failure.
+CI installs the pinned `cryptography` only, which is enough for the
+key-free test/smoke gates.
 
 See [agent/README.md](agent/README.md) and
 [docs/SMOKE-TEST.md](docs/SMOKE-TEST.md).
@@ -77,9 +84,12 @@ See [agent/README.md](agent/README.md) and
 ## Test
 
 ```bash
-python3 scripts/validate.py
+python3 scripts/validate.py            # expect 16/16
 node --check assets/app.js
-cd agent && python3 -m unittest discover -s tests
+cd agent && source .venv/bin/activate  # see Agent setup above
+python3 -m unittest discover -s tests  # expect 85/85
+python3 scripts/provider_smoke.py      # exit 2 while keys are missing
+python3 scripts/smoke_test.py          # dry-run, no keys/network
 ```
 
 ## Status

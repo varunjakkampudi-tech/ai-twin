@@ -59,7 +59,7 @@ AI marking (§2.8).
 | 4 | Custom avatar included | ✅ Done | Pricing page: Hobby = 1 custom avatar/month (Free = template only) |
 | 5 | Training opt-out done | ✅ Done | "Help improve Simli" turned OFF in account settings 2026-12-24, before any upload; toast confirmed opt-out |
 | 6 | Checkout/renewal/cancel terms | ✅ Done | Checkout seen: ₹965.75/mo INR, tax ₹0, usage overage line ₹0.08/unit beyond included minutes; Terms: auto-renews monthly, cancel anytime in account effective end of period, no refunds |
-| 7 | 200-min cap server-side | ✅ Done (code) | `agent/src/cost.py` hard monthly cap default 200 min + 60-min session cap, ledger persisted, checked before avatar starts; 23/23 unit tests pass |
+| 7 | 200-min cap server-side | ✅ Done (code) | `agent/src/cost.py` hard monthly cap default 200 min + 60-min session cap, ledger persisted, checked before avatar starts; 85/85 unit tests pass (2026-12-27) |
 | 8 | Disclosure + human takeover | ✅ Done (design) / ⏳ prove live | Banner burned into OBS tile, disclosed display name + greeting, owner present, kill-switch = stop virtual cam (`agent/README.md` rig + checklist); prove in smoke test |
 
 ## 4. Free smoke test plan (before any payment)

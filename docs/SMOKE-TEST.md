@@ -193,10 +193,23 @@ The live pipeline now times every user turn (`TurnTimer` in
 text chunk, `tts_first_audio` at the first synthesized frame. Session
 notes include the latency summary plus the honest gate verdict.
 
-`avatar_first_frame` has no confirmed SDK callback yet, so live turns
-record as incomplete and the latency gate stays `NOT_MEASURED` until
-that hook is verified with real keys — stage medians still show where
-time goes. Do not mark the gate PASS from partial stages.
+Update 2026-12-27 (SDK source verified locally on pinned
+livekit-agents 1.8.13, no keys): assistant `ChatMessage.metrics` carries
+`e2e_latency` (user stopped speaking → avatar started speaking, playback
+included) plus `playback_latency`, `llm_node_ttft` and `tts_node_ttfb`,
+delivered on the `conversation_item_added` session event.
+`attach_latency_metrics()` now feeds those totals into the latency gate:
+a diagnostic stage turn covered by an SDK e2e total counts as measured,
+an uncovered incomplete turn still keeps the gate `NOT_MEASURED`, and
+partial stages alone can never PASS. Session construction with dummy
+values was verified in the pinned venv (no network). Also fixed from
+the same SDK check: `avatar_participant_name` belongs on
+`AvatarSession` (not `SimliConfig` — wrong placement raises), Simli
+plugin defaults (600s session / 30s idle) are overridden to the 60-min
+session cap / 300s idle, Deepgram runs `language="multi"` with en/hi
+hints (plugin language list has no Telugu — Telugu STT is a gate risk
+to prove live, not a promised capability), and the smoke live probe
+opens the SDK HTTP context it needs outside the agent worker.
 
 Stage diagnostics (`stage_medians_ms` + `stage_counts` in the latency
 summary) are computed from every turn where that stage was observed,

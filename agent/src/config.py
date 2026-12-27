@@ -62,9 +62,14 @@ class Config:
     cartesia_api_key: str = ""
     cartesia_voice_id: str = ""
     cartesia_model: str = "sonic-3"
+    tts_provider: str = "cartesia"  # cartesia | deepgram (Aura fallback)
+    deepgram_tts_model: str = "aura-2-zeus-en"
     llm_api_key: str = ""
     llm_model: str = "gpt-4.1-mini"
     llm_base_url: str = ""  # empty = OpenAI; set for OpenRouter-compatible endpoints
+    llm_provider: str = "openrouter"  # openrouter | groq
+    groq_api_key: str = ""
+    groq_model: str = "openai/gpt-oss-20b"
     display_name: str = "Viswatra AI Representative"
     languages: tuple = ("en", "te", "hi")
     max_session_minutes: int = 60
@@ -96,9 +101,14 @@ class Config:
             cartesia_api_key=get("CARTESIA_API_KEY"),
             cartesia_voice_id=get("CARTESIA_VOICE_ID"),
             cartesia_model=get("CARTESIA_MODEL", "sonic-3"),
+            tts_provider=get("TTS_PROVIDER", "cartesia").lower(),
+            deepgram_tts_model=get("DEEPGRAM_TTS_MODEL", "aura-2-zeus-en"),
             llm_api_key=get("LLM_API_KEY") or get("OPENAI_API_KEY"),
             llm_model=get("LLM_MODEL", "gpt-4.1-mini"),
             llm_base_url=get("LLM_BASE_URL"),
+            llm_provider=get("LLM_PROVIDER", "openrouter").lower(),
+            groq_api_key=get("GROQ_API_KEY"),
+            groq_model=get("GROQ_MODEL", "openai/gpt-oss-20b"),
             display_name=get("TWIN_DISPLAY_NAME", "Viswatra AI Representative"),
             languages=langs or ("en",),
             max_session_minutes=_int(env, "MAX_SESSION_MINUTES", 60),
@@ -119,6 +129,8 @@ class Config:
         if unknown:
             raise ConfigError(f"Unsupported TWIN_LANGUAGES: {', '.join(unknown)} "
                               "(supported: en, te, hi)")
+        if cfg.llm_provider not in ("openrouter", "groq"):
+            raise ConfigError("LLM_PROVIDER must be openrouter or groq")
         if cfg.llm_base_url and not cfg.llm_base_url.startswith("https://"):
             raise ConfigError("LLM_BASE_URL must be https:// (keys in transit)")
         if cfg.livekit_url and not cfg.livekit_url.startswith(("wss://", "https://")):
@@ -136,7 +148,8 @@ class Config:
             "DEEPGRAM_API_KEY": self.deepgram_api_key,
             "CARTESIA_API_KEY": self.cartesia_api_key,
             "CARTESIA_VOICE_ID": self.cartesia_voice_id,
-            "LLM_API_KEY": self.llm_api_key,
+            ("GROQ_API_KEY" if self.llm_provider == "groq" else "LLM_API_KEY"):
+                self.groq_api_key if self.llm_provider == "groq" else self.llm_api_key,
             "NOTES_ENCRYPTION_KEY": self.notes_encryption_key,
         }
         return [name for name, value in required.items() if not value]

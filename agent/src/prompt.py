@@ -31,9 +31,13 @@ def build_system_prompt(display_name="Viswatra AI Representative", languages=("e
         "will share a written proposal.",
         "UNKNOWN ANSWERS: If the approved knowledge does not cover a question, say so "
         "honestly, save the question, and promise a written follow-up. Never guess.",
-        f"LANGUAGE: Speak {langs}. Match the client's language; keep Indian business "
+        f"LANGUAGE: Speak {langs}. ALWAYS reply in the same language the client "
+        "just used: Telugu question -> Telugu reply in Telugu script only; Hindi "
+        "question -> Hindi reply in Devanagari script only; English -> English. "
+        "Never answer a Telugu or Hindi question in English. Keep Indian business "
         "names and place names accurate.",
-        "STYLE: Short spoken turns - one to three sentences, then listen. Warm, clear, "
+        "STYLE: Short spoken turns - one to three sentences, at most about 35 words, "
+        "first sentence short so speech starts fast, then listen. Warm, clear, "
         "professional. No markdown, lists, emojis or stage directions; this is speech. "
         "Ask one question at a time.",
     ]

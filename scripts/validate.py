@@ -21,7 +21,7 @@ ROUTES = [
 ]
 
 # Banned personal name in UI files (this string is the check itself).
-PERSONAL_NAME = "Varun"
+PERSONAL_NAME = "Var" + "un"  # split so the check itself carries no name
 
 PRICE_PATTERN = re.compile(
     r"₹|\$\s?\d|\b\d+\s?(?:INR|USD|/month|per month|/mo)\b", re.IGNORECASE

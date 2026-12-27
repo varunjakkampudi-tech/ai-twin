@@ -65,12 +65,45 @@ class TurnLatency:
 class LatencyTracker:
     budget_ms: int = 1000
     turns: list = field(default_factory=list)
+    # SDK-measured end-to-end totals (livekit-agents ChatMessage.metrics
+    # e2e_latency: user stopped speaking -> avatar started speaking,
+    # playback included). These are complete totals, not stage offsets,
+    # so they are stored separately and never converted into fake stages.
+    sdk_totals_ms: list = field(default_factory=list)
+    sdk_stage_ms: dict = field(default_factory=dict)
 
     def record(self, turn: TurnLatency) -> TurnLatency:
         if not isinstance(turn, TurnLatency):
             raise TypeError("record() needs a TurnLatency")
         self.turns.append(turn)
         return turn
+
+    def record_sdk_metrics(self, metrics) -> bool:
+        """Record one assistant turn's SDK metrics. Returns True when a
+        valid e2e_latency total was stored. Invalid/absent values are
+        ignored (turn stays unmeasured), never guessed."""
+        if not isinstance(metrics, dict):
+            return False
+        for name in ("llm_node_ttft", "tts_node_ttfb", "playback_latency"):
+            value = metrics.get(name)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) \
+                    and math.isfinite(value) and value >= 0:
+                self.sdk_stage_ms.setdefault(name, []).append(
+                    round(float(value) * 1000.0, 1))
+        e2e = metrics.get("e2e_latency")
+        if not isinstance(e2e, (int, float)) or isinstance(e2e, bool) \
+                or not math.isfinite(e2e) or e2e < 0:
+            return False
+        self.sdk_totals_ms.append(round(float(e2e) * 1000.0, 1))
+        return True
+
+    @property
+    def uncovered_incomplete_turns(self) -> int:
+        """Stage-incomplete turns with no SDK e2e total covering them.
+        Each live reply produces one diagnostic stage turn (tts_node) and
+        one SDK metrics record, so SDK totals cover incomplete turns
+        one-for-one; any remainder is genuinely unmeasured."""
+        return max(0, self.incomplete_turns - len(self.sdk_totals_ms))
 
     @property
     def complete_turns(self) -> list:
@@ -81,7 +114,8 @@ class LatencyTracker:
         return len(self.turns) - len(self.complete_turns)
 
     def _totals(self):
-        return sorted(t.total_ms for t in self.complete_turns)
+        return sorted([t.total_ms for t in self.complete_turns]
+                      + list(self.sdk_totals_ms))
 
     @staticmethod
     def _percentile(sorted_values, pct):
@@ -108,7 +142,11 @@ class LatencyTracker:
             for stage in STAGES
         }
         base = {"turns": len(totals), "recorded_turns": len(self.turns),
-                "incomplete_turns": self.incomplete_turns,
+                "sdk_turns": len(self.sdk_totals_ms),
+                "incomplete_turns": self.uncovered_incomplete_turns,
+                "sdk_stage_medians_ms": {
+                    s: round(statistics.median(v), 1)
+                    for s, v in self.sdk_stage_ms.items() if v},
                 "budget_ms": self.budget_ms,
                 "stage_counts": {s: len(v) for s, v in stage_values.items()},
                 "stage_medians_ms": {
@@ -134,9 +172,9 @@ class LatencyTracker:
         never a PASS). PASS/FAIL only on complete evidence.
         """
         totals = self._totals()
-        if self.incomplete_turns:
+        if self.uncovered_incomplete_turns:
             return {"status": "NOT_MEASURED", "turns": len(totals),
-                    "incomplete_turns": self.incomplete_turns,
+                    "incomplete_turns": self.uncovered_incomplete_turns,
                     "needed": min_turns,
                     "reason": "incomplete turns (missing latency stages)"}
         if len(totals) < min_turns:

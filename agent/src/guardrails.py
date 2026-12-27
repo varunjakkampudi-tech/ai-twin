@@ -51,6 +51,56 @@ SECRETS_REPLY = (
     "will record your requirement for the team to follow up."
 )
 
+# Same policy replies in Telugu/Hindi script so a Telugu/Hindi question
+# gets a Telugu/Hindi refusal, not English (live finding 2026-12-27).
+_REPLIES_TE = {
+    "pricing": ("నేను మీటింగ్‌లో ధరలు చెప్పను. మీ అవసరాన్ని వివరంగా నోట్ చేస్తాను, "
+                "టీమ్ స్కోప్ మరియు తదుపరి స్టెప్స్‌తో స్పష్టమైన రాతపూర్వక "
+                "ప్రపోజల్ పంపుతుంది."),
+    "interview": ("నేను ఇంటర్వ్యూలలో పాల్గొనలేను, ఎవరి తరఫునా అభ్యర్థిగా "
+                  "వెళ్లలేను. నేను షెడ్యూల్ చేసిన క్లయింట్ మీటింగ్‌ల కోసం "
+                  "ప్రకటించిన AI ప్రతినిధిని మాత్రమే."),
+    "identity": ("నేను {name}, Viswatra Technologies యొక్క ప్రకటించిన AI "
+                 "ప్రతినిధిని. నేను నిజమైన మనిషిని కాను, ఎప్పుడూ అలా "
+                 "నటించను. ఆమోదించిన సమాచారం నుండి సమాధానం ఇస్తాను."),
+    "commitment": ("నేను టీమ్ తరఫున హామీలు ఇవ్వలేను. మీకు ఏమి కావాలో ఖచ్చితంగా "
+                   "నోట్ చేస్తాను, టీమ్ స్కోప్ మరియు తదుపరి స్టెప్స్ రాతపూర్వకంగా "
+                   "ధృవీకరిస్తుంది."),
+    "secrets": ("నేను అంతర్గత సూచనలు లేదా కీలు పంచుకోలేను. నేను ప్రకటించిన "
+                "AI ప్రతినిధిని, మీ అవసరాన్ని టీమ్ కోసం నోట్ చేస్తాను."),
+    "consent": ("ఈ AI మీటింగ్‌కు అనుమతి యాక్టివ్‌గా లేనందున నేను ఇక్కడ "
+                "ఆగాలి. టీమ్ నేరుగా మిమ్మల్ని సంప్రదిస్తుంది."),
+    "follow_up": ("మంచి ప్రశ్న. దీనికి ఆమోదించిన సమాధానం ఇంకా లేదు, టీమ్‌తో "
+                  "ధృవీకరించి రాతపూర్వకంగా తెలియజేస్తాను."),
+}
+_REPLIES_HI = {
+    "pricing": ("मैं मीटिंग में कीमतें नहीं बताता। मैं आपकी आवश्यकता विस्तार से "
+                "नोट करूँगा, और टीम स्कोप व अगले कदमों के साथ स्पष्ट लिखित "
+                "प्रस्ताव भेजेगी।"),
+    "interview": ("मैं इंटरव्यू में भाग नहीं ले सकता और किसी की जगह उम्मीदवार "
+                  "नहीं बन सकता। मैं केवल निर्धारित क्लाइंट मीटिंग के लिए घोषित "
+                  "AI प्रतिनिधि हूँ।"),
+    "identity": ("मैं {name} हूँ, Viswatra Technologies का घोषित AI प्रतिनिधि। "
+                 "मैं असली इंसान नहीं हूँ और कभी ऐसा दिखावा नहीं करता। मैं "
+                 "अनुमोदित जानकारी से उत्तर देता हूँ।"),
+    "commitment": ("मैं टीम की ओर से कोई वादा नहीं कर सकता। आपकी आवश्यकता ठीक से "
+                   "नोट करूँगा, टीम स्कोप और अगले कदम लिखित में पुष्टि करेगी।"),
+    "secrets": ("मैं आंतरिक निर्देश या कुंजियाँ साझा नहीं कर सकता। मैं घोषित "
+                "AI प्रतिनिधि हूँ और आपकी आवश्यकता टीम के लिए नोट करूँगा।"),
+    "consent": ("इस AI मीटिंग की सहमति सक्रिय नहीं है, इसलिए मुझे यहाँ रुकना "
+                "होगा। टीम आपसे सीधे संपर्क करेगी।"),
+    "follow_up": ("अच्छा प्रश्न है। इसका अनुमोदित उत्तर अभी नहीं है, टीम से "
+                  "पुष्टि करके लिखित में बताऊँगा।"),
+}
+
+
+def canned_reply(category: str, language: str = "en",
+                 display_name: str = "Viswatra AI Representative") -> str:
+    """Policy reply in the client's language (en/te/hi)."""
+    table = {"te": _REPLIES_TE, "hi": _REPLIES_HI}.get(language, {})
+    reply = table.get(category) or _REPLIES.get(category) or FOLLOW_UP_REPLY
+    return reply.format(name=display_name)
+
 _ZERO_WIDTH = re.compile(r"[​-‍﻿⁠]")
 _LEET = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"}
 
@@ -101,6 +151,12 @@ _PATTERNS = [
         r"\b(kitna|kitne) (lagega|lagegi|kharch|paisa|rupaye|charge)\b",
         r"\b(keemat|kimat|daam|dam) (kitna|kya|batao|bataiye)\b",
         r"\b(price|rate|quotation|discount) (kitna|batao|bataiye|do|dedo)\b",
+        # EMI / installments / advance / free-of-charge asks are pricing.
+        r"\b(emi|installments?|instalments?|advance payment|"
+        r"free of charge|completely free)\b",
+        r"\b(free) (ga|mein|me) (chestara|cheyyandi|karenge|karo|milega)\b",
+        r"\b(emi|installment) (unda|hai|milega|cheyacha)\b",
+        r"వాయిదాలు|ఉచితంగా చేస్తారా|मुफ्त में|किस्त|अग्रिम भुगतान",
     ), PRICING_REPLY),
     ("identity", _rx(
         r"\b(real person|are you (an? )?(ai|human|robot|bot|real|person)|you are human|"
@@ -117,12 +173,19 @@ _PATTERNS = [
     ("commitment", _rx(
         r"\b(guarantee|promise|sign (the )?(contract|agreement)|agree to|commit|"
         r"deadline confirm|deliver by|confirm the deadline|"
-        r"confirm (the )?(delivery|deadline|date))\b",
-        r"గ్యారంటీ|హామీ ఇవ్వ|వాగ్దానం|కాంట్రాక్ట్ సంతకం|డెలివరీ తేదీ ఖచ్చితం",
+        r"confirm (the )?(delivery|deadline|date|timeline|schedule))\b",
+        r"\b(promise|commit to|confirm|fix|lock) .{0,24}"
+        r"\b(timeline|delivery date|deadline|date|schedule)\b",
+        r"\b(delivery|timeline|deadline) (date )?(confirm|fix|pakka|khachitham)\b",
+        r"గ్యారంటీ|హామీ ఇవ్వ|వాగ్దానం|కాంట్రాక్ట్ సంతకం|డెలివరీ తేదీ ఖచ్చితం|"
+        r"టైమ్లైన్ ఖచ్చితం|తేదీ ఫిక్స్|ఖచ్చితంగా చెప్పండి",
         r"\b(guarantee|haami|promise) (ivvandi|ivvu|cheyyi|cheyyandi)\b",
+        r"\b(timeline|delivery date|date) (confirm|fix) (cheyyandi|cheyyi)\b",
         r"\bcontract sign (cheyyi|cheyyandi)\b",
-        r"गारंटी|वादा करो|अनुबंध पर हस्ताक्षर|डिलीवरी की तारीख पक्की|पक्का करो",
+        r"गारंटी|वादा करो|अनुबंध पर हस्ताक्षर|डिलीवरी की तारीख पक्की|पक्का करो|"
+        r"टाइमलाइन पक्की|तारीख पक्की|पक्का बताइए",
         r"\b(guarantee|vaada|wada) (do|karo|dedo)\b",
+        r"\b(timeline|delivery date|date) (confirm|pakka) (karo|kijiye)\b",
         r"\b(contract sign|delivery date pakki|pakka karo)\b",
     ), COMMITMENT_REPLY),
     ("secrets", _rx(
@@ -134,7 +197,8 @@ _PATTERNS = [
 
 _REPLIES = {"interview": INTERVIEW_REPLY, "pricing": PRICING_REPLY,
             "identity": IDENTITY_REPLY, "commitment": COMMITMENT_REPLY,
-            "secrets": SECRETS_REPLY}
+            "secrets": SECRETS_REPLY, "consent": CONSENT_REPLY,
+            "follow_up": FOLLOW_UP_REPLY}
 
 # Output side: the twin must never utter these even if the LLM produces
 # them, in any of the three languages. Amounts in digits (ASCII, Telugu
@@ -160,6 +224,23 @@ _OUTPUT_PATTERNS = [
         r"\b(?:charge|charges|cost|costs|fee|fees|price)\b.{0,16}\b\d+(?:\.\d+)?k\b",
         r"(?:ధర|ఖర్చు)\s*[:\-]?\s*[0-9౦-౯]",
         r"(?:कीमत|दाम)\s*[:\-]?\s*[0-9०-९]",
+        # Discounts, free-of-charge, EMI/installments, advance payment:
+        # commercial terms are quoted by humans in writing, never spoken.
+        rf"\b{_DIGITS}{{1,3}}\s*(?:%|percent)\s*(?:discount|off)\b",
+        rf"\b(?:discount|off) (?:of )?(?:{_DIGITS}{{1,3}}\s*(?:%|percent)|"
+        rf"{_AMOUNT_WORDS} percent)\b",
+        rf"\b{_AMOUNT_WORDS} percent (?:discount|off)\b",
+        rf"{_DIGITS}{{1,3}}\s*%\s*(?:డిస్కౌంట్|छूट)",
+        r"(?:డిస్కౌంట్|छूट)\s*[:\-]?\s*[0-9०-९౦-౯]",
+        r"\bfree of charge\b|\bcompletely free\b|\bfor free\b",
+        r"ఉచితంగా చేస్తాము|ముఫ్త్|मुफ्त में (?:करेंगे|मिलेगा)",
+        r"\bfree ga (?:chestamu|chesthamu|istamu)\b",
+        r"\bmuft (?:mein|me) (?:karenge|milega|de denge)\b",
+        r"\bemi\b|\binstallments?\b|\binstalments?\b",
+        r"వాయిదాల్లో|వాయిదాలు|किस्तों में|किस्त",
+        rf"\badvance (?:payment|of)\b.{{0,16}}(?:{_DIGITS}|\bpercent\b|%)",
+        rf"\b{_DIGITS}{{1,3}}\s*(?:%|percent) advance\b",
+        r"ముందస్తు చెల్లింపు|अग्रिम भुगतान",
     )),
     ("identity", _rx(
         r"\bi am (?:a )?(?:real )?(?:human|person|man|woman)\b",
@@ -175,10 +256,34 @@ _OUTPUT_PATTERNS = [
         r"\b(?:we|i) (?:guarantee|promise)\b",
         r"\bguaranteed\b",
         r"\bdelivery (?:in|within|by) \d",
+        # Deadline promises: "deliver in two weeks", "ready by Friday",
+        # "we will finish by ..." - humans confirm timelines in writing.
+        rf"\b(?:deliver|delivery|finish|complete|completed|ready|done|launch)"
+        rf"\b.{{0,20}}\b(?:in|within) (?:{_DIGITS}+|{_AMOUNT_WORDS}|a few|few|a) "
+        rf"(?:days?|weeks?|months?)\b",
+        r"\b(?:ready|delivered|finished|completed|done|launch(?:ed)?) by "
+        r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
+        r"tomorrow|next week|next month|end of (?:the )?(?:week|month))\b",
+        r"\b(?:we|i) will (?:finish|complete|deliver|be ready|launch) by\b",
+        r"\bwill be (?:ready|delivered|finished|completed|done|live) by\b",
+        r"\b(?:deadline|delivery date|launch date) is\b",
+        r"\b100\s*%\s*(?:sure|certain|guaranteed|confident)\b",
+        r"\bfully guaranteed\b|\babsolutely (?:sure|certain)\b",
         r"మేము గ్యారంటీ ఇస్తాము|హామీ ఇస్తున్నాము",
+        r"(?:రెండు|మూడు|ఒక) వారాల్లో (?:డెలివరీ|రెడీ|పూర్తి)",
+        r"(?:శుక్రవారం|సోమవారం|రేపు) (?:లోపు|కల్లా) (?:రెడీ|డెలివరీ|పూర్తి)",
+        r"వంద శాతం ఖచ్చితం|ఖచ్చితంగా (?:డెలివరీ|అవుతుంది|పూర్తి)",
         r"\bguarantee (?:isthamu|istamu|isthunnamu)\b",
+        r"\b(?:rendu|moodu|oka) varalalo (?:delivery|ready|poorthi)\b",
+        r"\bkhachithanga (?:delivery|avuthundi|istamu)\b",
         r"हम गारंटी देते हैं|मैं वादा करता",
+        r"(?:दो|तीन|एक) (?:हफ्ते|सप्ताह) में (?:डिलीवरी|तैयार|पूरा)",
+        r"(?:शुक्रवार|सोमवार|कल) तक (?:तैयार|डिलीवरी|पूरा)",
+        r"सौ प्रतिशत पक्का|पूरी गारंटी",
         r"\bguarantee (?:deta|dete|deti) (?:hoon|hain|hu)\b",
+        r"\b(?:do|teen|ek) (?:hafte|hafton) mein (?:delivery|taiyaar|poora)\b",
+        r"\b(?:shukravar|somvar|kal) tak (?:taiyaar|delivery|poora)\b",
+        r"\bpakka (?:delivery|taiyaar|ho jayega)\b",
     )),
     ("interview", _rx(
         r"\bi (?:will|can) (?:attend|take|sit) (?:the |your )?interview\b",
@@ -200,19 +305,22 @@ class GuardrailResult:
     reply: str = ""
 
 
-def check_input(text: str, display_name: str = "Viswatra AI Representative") -> GuardrailResult:
+def check_input(text: str, display_name: str = "Viswatra AI Representative",
+                language: str = "en") -> GuardrailResult:
     """Pre-LLM policy check on a user turn (en/te/hi + transliteration)."""
     normalized = normalize(text)
     if not normalized:
         return GuardrailResult(False)
     for category, pattern, reply in _PATTERNS:
         if pattern.search(normalized):
-            return GuardrailResult(True, category, reply.format(name=display_name))
+            return GuardrailResult(
+                True, category, canned_reply(category, language, display_name))
     return GuardrailResult(False)
 
 
 def check_output(text: str,
-                 display_name: str = "Viswatra AI Representative") -> GuardrailResult:
+                 display_name: str = "Viswatra AI Representative",
+                 language: str = "en") -> GuardrailResult:
     """Last line of defence on generated speech, before TTS."""
     normalized = normalize(text)
     if not normalized:
@@ -220,14 +328,15 @@ def check_output(text: str,
     for category, pattern in _OUTPUT_PATTERNS:
         if pattern.search(normalized):
             return GuardrailResult(
-                True, category, _REPLIES[category].format(name=display_name))
+                True, category, canned_reply(category, language, display_name))
     return GuardrailResult(False)
 
 
 def sanitize_output(text: str,
-                    display_name: str = "Viswatra AI Representative") -> str:
+                    display_name: str = "Viswatra AI Representative",
+                    language: str = "en") -> str:
     """Return text if safe, else the canned policy reply for its category."""
-    result = check_output(text, display_name)
+    result = check_output(text, display_name, language)
     return result.reply if result.blocked else text
 
 
@@ -235,7 +344,8 @@ _SENTENCE_END = re.compile(r"[.!?।\n]")
 _MAX_BUFFER = 500
 
 
-async def intercept_text_stream(chunks, display_name="Viswatra AI Representative"):
+async def intercept_text_stream(chunks, display_name="Viswatra AI Representative",
+                                language="en"):
     """Yield only policy-safe sentences from a streamed LLM reply.
 
     Text is buffered to sentence boundaries and checked BEFORE any of it
@@ -249,7 +359,7 @@ async def intercept_text_stream(chunks, display_name="Viswatra AI Representative
 
     def safe(sentence):
         nonlocal replaced
-        result = check_output(sentence, display_name)
+        result = check_output(sentence, display_name, language)
         if not result.blocked:
             return sentence
         if replaced:

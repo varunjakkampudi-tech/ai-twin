@@ -137,6 +137,10 @@ input:focus,textarea:focus,select:focus{border-color:var(--gold);outline:2px sol
 .notice{border:1px solid var(--gold);background:#fdf6e0;border-radius:14px;padding:18px 22px;display:flex;gap:16px;
   justify-content:space-between;align-items:center;flex-wrap:wrap;margin-bottom:24px}
 .notice p{margin:0}
+.preview-banner{border:1px solid var(--gold);background:#fdf6e0;color:var(--navy);border-radius:12px;
+  padding:13px 18px;font-weight:600;margin-bottom:24px}
+.privacy-warning{border:1px solid #f0c6c3;background:#fdf0ef;border-radius:12px;padding:16px 18px;margin:18px 0}
+.privacy-warning p{margin:6px 0 0;color:var(--mut);line-height:1.6}
 
 /* Live meeting */
 .meeting{background:var(--navy);color:#fff;border-radius:20px;padding:clamp(18px,3vw,30px);box-shadow:var(--shadow)}

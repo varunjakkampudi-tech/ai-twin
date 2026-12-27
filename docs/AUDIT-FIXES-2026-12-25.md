@@ -1,5 +1,9 @@
 # Audit P0/P1 fixes — 2026-12-25
 
+> Historical record. Test count has since grown (53 → 85) and live gates are
+> still `NOT_MEASURED`; current sequence and estimates live in
+> `docs/LIVE-TEST-RUNBOOK.md`.
+
 Evidence standard: 100 = implemented + adversarial test passing locally;
 0 = not done / not measured. No live provider, payment or secret was used.
 

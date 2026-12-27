@@ -81,6 +81,17 @@ def live_probe(provider, env):
     return {"status": "NOT_MEASURED", "detail": f"auth probe result {code}"}
 
 
+def exit_code_for(results) -> int:
+    """FAIL (1) dominates NOT_MEASURED (2): an auth failure must never be
+    masked as a mere skip by a later unmeasured provider."""
+    statuses = {r["status"] for r in results.values()}
+    if "FAIL" in statuses:
+        return 1
+    if "NOT_MEASURED" in statuses:
+        return 2
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--provider", default="all",
@@ -93,22 +104,18 @@ def main() -> int:
     env = merge_env(load_env_file(Path(args.env_file)), os.environ)
     status = provider_status(env)
     selected = list(PROVIDERS) if args.provider == "all" else [args.provider]
-    results, exit_code = {}, 0
+    results = {}
     for name in selected:
         st = status[name]
         if not st["ready"]:
             results[name] = {"status": "NOT_MEASURED", "missing": st["missing"],
                              "message": missing_key_message(name, st["missing"])}
-            exit_code = max(exit_code, 2)
         elif args.live:
             results[name] = live_probe(name, env)
-            if results[name]["status"] == "FAIL":
-                exit_code = 1
-            elif results[name]["status"] == "NOT_MEASURED":
-                exit_code = max(exit_code, 2)
         else:
             results[name] = {"status": "READY",
                              "detail": "keys present (booleans only); run --live to probe"}
+    exit_code = exit_code_for(results)
     if args.json:
         print(json.dumps(results, indent=2))
     else:

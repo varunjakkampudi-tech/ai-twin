@@ -7,6 +7,18 @@ queued once — do not ask repeatedly). Muse GitHub App has no workflows permiss
 `.github/workflows/*` file (CI already exists locally; a Pages workflow would be new) must be
 added via the browser, same as other projects.
 
+**Update 2026-12-27:** the GitHub repo now exists (`varunjakkampudi-tech/ai-twin`):
+remote-tracking refs show `origin/main` at `c222560` (PR #2 merge) and
+`origin/develop` at `d67ab32`. Local `develop` is ahead of `origin/develop`
+and fast-forwards it, but this VM has **no remote URL configured**
+(`git remote -v` is empty), so a shell push cannot work from here. Correct
+push route: Muse GitHub connection or browser, one batched Allow tap. The
+local commits also change `.github/workflows/ci.yml`, which the GitHub
+connection cannot push (no workflows permission) — that file goes via the
+browser, or the push is split so non-workflow files land first. Exact-head
+Actions status can only be confirmed after that push; do not claim CI green
+for local commits. Nothing is deployed/live yet.
+
 **Brand rule (Varun, 2026-12-24): AI Twin is standalone until complete — do not list/show it
 under Viswatra, and do not put it on a viswatra.com subdomain, until Varun adds it back.**
 That rules out a public launch URL today; preview must be private/unlisted.
