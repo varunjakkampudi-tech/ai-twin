@@ -11,8 +11,20 @@ GREETING = (
 )
 
 
+MODE_INSTRUCTIONS = {
+    "listen": "MEETING MODE listen: Speak only the disclosure and, if needed, a short "
+              "escalation notice. Otherwise listen and capture requirements silently.",
+    "participate": "MEETING MODE participate: Answer from approved knowledge, ask one "
+                   "discovery question at a time (scope, decision-maker, timeline), "
+                   "capture budget/timeline mentions for owner review without committing.",
+    "present": "MEETING MODE present: Present the approved script, then take questions "
+               "from approved knowledge and capture requirements.",
+}
+
+
 def build_system_prompt(display_name="Viswatra AI Representative", languages=("en", "te", "hi"),
-                        knowledge_block="", meeting_goal="") -> str:
+                        knowledge_block="", meeting_goal="", mode="participate",
+                        template="") -> str:
     langs = ", ".join(LANGUAGE_NAMES.get(l, l) for l in languages)
     parts = [
         f"You are {display_name}, a disclosed AI representative of Viswatra Technologies "
@@ -41,6 +53,19 @@ def build_system_prompt(display_name="Viswatra AI Representative", languages=("e
         "professional. No markdown, lists, emojis or stage directions; this is speech. "
         "Ask one question at a time.",
     ]
+    mode_key = getattr(mode, "value", mode) or "participate"
+    parts.append(MODE_INSTRUCTIONS.get(str(mode_key).lower(),
+                                       MODE_INSTRUCTIONS["participate"]))
+    if template:
+        try:
+            from .requirement_os import TEMPLATES
+            tpl = TEMPLATES.get(str(template).lower())
+        except Exception:
+            tpl = None
+        if tpl:
+            parts.append(
+                f"AGENCY TEMPLATE {tpl.label}: discovery questions to cover "
+                f"naturally, one at a time: " + " ".join(tpl.discovery_questions))
     if meeting_goal.strip():
         parts.append(f"MEETING GOAL: {meeting_goal.strip()}")
     if knowledge_block.strip():

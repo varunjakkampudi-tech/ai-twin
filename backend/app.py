@@ -704,6 +704,13 @@ class BackendApp:
             snapshot["requests_total"] += 1
             return 200, snapshot
 
+        if resource == "memory" and parts[2:] == ["search"] and method == "POST":
+            return self._memory_search(owner, payload)
+        if resource == "brief" and len(parts) == 2 and method == "POST":
+            return self._client_brief(owner, payload)
+        if resource == "prebrief" and len(parts) == 2 and method == "POST":
+            return self._prebrief(owner, payload)
+
         if resource in ("notes", "knowledge"):
             if len(parts) == 2 and method == "POST":
                 return self._create_text(owner, resource, payload)
@@ -1033,6 +1040,69 @@ class BackendApp:
         saved = self.store.put(owner, kind, record)
         return 201, {"id": saved["id"], "title": saved["title"],
                      "created_at": saved["created_at"]}
+
+    @staticmethod
+    def _requirement_os():
+        try:
+            agent_dir = str(Path(__file__).resolve().parent.parent / "agent")
+            if agent_dir not in sys.path:
+                sys.path.insert(0, agent_dir)
+            from src import requirement_os
+            return requirement_os
+        except Exception:
+            return None
+
+    def _memory_search(self, owner, payload):
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        query = payload.get("query")
+        if not isinstance(query, str) or not query.strip() or len(query) > 500:
+            return 400, {"error": "query is required (max 500 chars)"}
+        ros = self._requirement_os()
+        if ros is None:
+            return 503, {"error": "requirement OS unavailable"}
+        notes = self.store.list(owner, "notes")
+        return 200, {"results": ros.search_memory(notes, query)}
+
+    def _client_brief(self, owner, payload):
+        ros = self._requirement_os()
+        if ros is None:
+            return 503, {"error": "requirement OS unavailable"}
+        text = payload.get("transcript") or payload.get("text") or ""
+        if not isinstance(text, str) or len(text) > MAX_TEXT_CHARS:
+            return 400, {"error": f"transcript max {MAX_TEXT_CHARS} chars"}
+        if not text.strip() and payload.get("from_notes"):
+            blocked = self._require_store()
+            if blocked:
+                return blocked
+            text = "\n".join(f"{n.get('title','')}. {n.get('body','')}"
+                              for n in self.store.list(owner, "notes"))
+        brief = ros.extract_brief(text, client=str(payload.get("client", ""))[:200],
+                                  template_id=payload.get("template"))
+        return 200, {"brief": brief.to_dict(),
+                     "proposal_outline": ros.proposal_outline(brief),
+                     "follow_up_draft": ros.brief_follow_up(brief),
+                     "tasks": ros.brief_tasks(brief),
+                     "crm_export": ros.crm_export(brief)}
+
+    def _prebrief(self, owner, payload):
+        ros = self._requirement_os()
+        if ros is None:
+            return 503, {"error": "requirement OS unavailable"}
+        invite = payload.get("invite_text") or ""
+        if not isinstance(invite, str) or not invite.strip() or len(invite) > MAX_TEXT_CHARS:
+            return 400, {"error": "invite_text is required"}
+        mode_raw = str(payload.get("mode", "participate")).lower()
+        from src.meeting_modes import MeetingMode
+        try:
+            mode = MeetingMode(mode_raw)
+        except ValueError:
+            return 400, {"error": "mode must be listen, participate or present"}
+        out = ros.calendar_prebrief(invite, mode=mode)
+        return 200, {"rendered": out["rendered"], "platform": out["platform"],
+                     "when": out["when"], "template": out["template"],
+                     "attendees": out["attendees"], "mode": mode.value}
 
     def _list(self, owner: str, kind: str):
         blocked = self._require_store()

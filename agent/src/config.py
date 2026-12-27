@@ -87,6 +87,8 @@ class Config:
     backend_url: str = ""
     backend_api_token: str = ""
     backend_session_id: str = ""
+    meeting_mode: str = "participate"  # listen | participate | present
+    agency_template: str = ""          # web | ads | branding | support
 
     @classmethod
     def from_env(cls, env=None) -> "Config":
@@ -128,6 +130,8 @@ class Config:
             backend_url=get("BACKEND_URL").rstrip("/"),
             backend_api_token=get("BACKEND_API_TOKEN"),
             backend_session_id=get("BACKEND_SESSION_ID"),
+            meeting_mode=get("MEETING_MODE", "participate").lower(),
+            agency_template=get("AGENCY_TEMPLATE").lower(),
         )
         if cfg.max_session_minutes > cfg.max_monthly_minutes:
             raise ConfigError("MAX_SESSION_MINUTES cannot exceed MAX_MONTHLY_MINUTES")
@@ -141,6 +145,10 @@ class Config:
             raise ConfigError("LLM_PROVIDER must be openrouter or groq")
         if cfg.tts_provider not in ("cartesia", "deepgram"):
             raise ConfigError("TTS_PROVIDER must be cartesia or deepgram")
+        if cfg.meeting_mode not in ("listen", "participate", "present"):
+            raise ConfigError("MEETING_MODE must be listen, participate or present")
+        if cfg.agency_template and cfg.agency_template not in ("web", "ads", "branding", "support"):
+            raise ConfigError("AGENCY_TEMPLATE must be web, ads, branding or support")
         if cfg.llm_base_url and not cfg.llm_base_url.startswith("https://"):
             raise ConfigError("LLM_BASE_URL must be https:// (keys in transit)")
         if cfg.livekit_url and not cfg.livekit_url.startswith(("wss://", "https://")):

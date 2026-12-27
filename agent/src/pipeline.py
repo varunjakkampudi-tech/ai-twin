@@ -240,6 +240,8 @@ class TwinRuntime:
         return build_system_prompt(
             self.config.display_name, self.config.languages,
             self.kb.as_prompt_block(), self.notes.goal,
+            mode=getattr(self.config, "meeting_mode", "participate"),
+            template=getattr(self.config, "agency_template", ""),
         )
 
     # -- live latency instrumentation ------------------------------------

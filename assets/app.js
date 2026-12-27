@@ -261,6 +261,62 @@ const avatarSVG = `
 const shieldSVG = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 12l2 2 4-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
 const PLATFORMS = ['Zoom', 'Microsoft Teams', 'Google Meet'];
+const MEETING_MODES = [
+  { id: 'listen', label: 'Listen — capture only' },
+  { id: 'participate', label: 'Participate — answer + capture' },
+  { id: 'present', label: 'Present — script + Q&A' }
+];
+const AGENCY_TEMPLATES = [
+  { id: 'web', label: 'Website / web app' },
+  { id: 'ads', label: 'Ads / lead generation' },
+  { id: 'branding', label: 'Branding / identity' },
+  { id: 'support', label: 'Support / maintenance' }
+];
+const modeLabel = (id) => (MEETING_MODES.find((m) => m.id === id) || MEETING_MODES[1]).label;
+const templateLabel = (id) => (AGENCY_TEMPLATES.find((t) => t.id === id) || AGENCY_TEMPLATES[0]).label;
+
+/* Client Requirement OS (studio mirror of agent/src/requirement_os.py):
+   deterministic brief from captured notes — no invented pricing/dates. */
+function requirementBrief(list) {
+  const text = list.map((n) => `${n.title}. ${n.body || ''}`).join('\n');
+  const lines = text.split(/[\n.;]+/).map((x) => x.trim()).filter(Boolean);
+  const pick = (re) => [...new Set(lines.filter((l) => re.test(l)))].slice(0, 8);
+  const brief = {
+    scope: list.filter((n) => n.type === 'requirement').map((n) => n.title),
+    budget: pick(/\brs\.?\b|budget|lakh|rupees/i),
+    timeline: pick(/within|by next|urgent|asap|\d+\s*(days|weeks|months)/i),
+    decisionMaker: pick(/owner|founder|director|decide|approve/i)[0] || '',
+    objections: pick(/expensive|costly|concern|worried|not sure|doubt/i),
+    approvals: pick(/approved|go ahead|proceed|confirmed|agreed/i),
+    nextActions: list.filter((n) => n.type === 'action').map((n) => n.title),
+    openQuestions: list.filter((n) => n.type === 'question').map((n) => n.title)
+  };
+  if (!brief.scope.length) brief.scope = pick(/need|want|require|looking for/i);
+  if (!brief.nextActions.length) brief.nextActions = pick(/send|share|schedule|call|follow up/i);
+  brief.confidence = (brief.scope.length ? 25 : 0) + (brief.budget.length ? 15 : 0)
+    + (brief.timeline.length ? 15 : 0) + (brief.decisionMaker ? 15 : 0)
+    + (brief.nextActions.length ? 15 : 0)
+    + ((brief.approvals.length || brief.objections.length) ? 15 : 0);
+  brief.flags = [];
+  if (brief.budget.length) brief.flags.push('Budget mentioned — owner confirms pricing in writing');
+  if (brief.timeline.length) brief.flags.push('Timeline mentioned — owner confirms dates');
+  if (brief.objections.length) brief.flags.push('Objection raised — owner follow-up');
+  if (!brief.decisionMaker) brief.flags.push('Decision-maker not identified');
+  if (!brief.scope.length) brief.flags.push('Scope unclear — discovery still open');
+  if (brief.confidence < 60) brief.flags.push(`Low confidence (${brief.confidence}/100) — human review before proposal`);
+  return brief;
+}
+function briefMarkdown(b) {
+  const block = (t, items) => `## ${t}\n${items.length ? items.map((i) => `- ${i}`).join('\n') : '- None captured'}`;
+  return ['# Client requirement brief', '', `Confidence: ${b.confidence}/100`, '',
+    block('Scope', b.scope), '', block('Budget mentions (owner review)', b.budget), '',
+    block('Timeline mentions (owner review)', b.timeline), '',
+    `## Decision-maker\n- ${b.decisionMaker || 'Not identified'}`, '',
+    block('Objections', b.objections), '', block('Approvals', b.approvals), '',
+    block('Next actions', b.nextActions), '', block('Open questions', b.openQuestions), '',
+    block('Human-review flags', b.flags), '',
+    'Captured by disclosed AI representative; owner review required before proposal.'].join('\n');
+}
 const NOTE_TYPES = [
   { id: 'note', label: 'Note' },
   { id: 'requirement', label: 'Requirement' },
@@ -582,6 +638,24 @@ function viewMeeting() {
       <input id="m-client" name="client" required placeholder="e.g. Sunrise Dental, Hyderabad" autocomplete="off">
       <label for="m-goal">Meeting goal</label>
       <input id="m-goal" name="goal" required placeholder="e.g. understand their website requirement and agree next steps" autocomplete="off">
+      <div class="field-row">
+        <div>
+          <label for="m-mode">Meeting mode</label>
+          <select id="m-mode" name="mode">
+            ${MEETING_MODES.map((m) => `<option value="${m.id}" ${m.id === 'participate' ? 'selected' : ''}>${m.label}</option>`).join('')}
+          </select>
+        </div>
+        <div>
+          <label for="m-template">Agency template</label>
+          <select id="m-template" name="template">
+            ${AGENCY_TEMPLATES.map((t) => `<option value="${t.id}">${t.label}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <label for="m-invite">Paste calendar invite (optional — generates pre-brief)</label>
+      <textarea id="m-invite" name="invite" placeholder="Title: Website discussion&#10;Attendees: client@example.com&#10;Agenda: understand requirement on Google Meet"></textarea>
+      <div class="form-actions"><button class="btn ghost" type="button" id="gen-prebrief">Generate pre-brief</button></div>
+      <div class="readonly-box" id="prebrief-preview" aria-live="polite">Pre-brief will appear here.</div>
       <label for="m-agenda">Agenda</label>
       <textarea id="m-agenda" name="agenda" placeholder="1. Introduction and disclosure&#10;2. Their business and customers&#10;3. Requirement and timeline&#10;4. Next steps"></textarea>
       ${storageNotice()}
@@ -610,6 +684,7 @@ function viewMeeting() {
           <span class="pill gold">${esc(m.platform || '')}</span>
         </div>
         <p><strong>Goal:</strong> ${esc(m.goal || '—')}</p>
+        <p class="small-text">${esc(modeLabel(m.mode))} · ${esc(templateLabel(m.template))}</p>
         ${m.agenda ? `<p>${nl2br(m.agenda)}</p>` : ''}
         <p class="small-text">${m.when ? esc(fmtDate(m.when)) : 'Time not set'} · Disclosure message ready</p>
         <div class="item-actions">
@@ -632,7 +707,10 @@ function bindMeeting() {
     when: form.querySelector('#m-when').value,
     client: form.querySelector('#m-client').value.trim(),
     goal: form.querySelector('#m-goal').value.trim(),
-    agenda: form.querySelector('#m-agenda').value.trim()
+    agenda: form.querySelector('#m-agenda').value.trim(),
+    mode: form.querySelector('#m-mode').value,
+    template: form.querySelector('#m-template').value,
+    invite: form.querySelector('#m-invite').value.trim()
   });
   const refresh = () => { preview.textContent = disclosureMessage(read()); };
   form.addEventListener('input', refresh);
@@ -640,6 +718,15 @@ function bindMeeting() {
   refresh();
   document.querySelector('#copy-disclosure').addEventListener('click', () =>
     copyText(disclosureMessage(read()), 'Disclosure message copied'));
+  document.querySelector('#gen-prebrief')?.addEventListener('click', () => {
+    const d = read();
+    const emails = [...new Set((d.invite.match(/[\w.+-]+@[\w-]+\.[\w.]+/g) || []))];
+    const platform = /zoom/i.test(d.invite) ? 'Zoom' : /teams/i.test(d.invite) ? 'Microsoft Teams' : /meet/i.test(d.invite) ? 'Google Meet' : d.platform;
+    const agenda = (d.invite.match(/(?:agenda|goal|purpose)\s*[:\-]\s*([^\n]+)/i) || [])[1] || d.goal;
+    document.querySelector('#prebrief-preview').textContent =
+      `Meeting: ${d.client || 'Client meeting'} (${platform})\nMode: ${modeLabel(d.mode)} | Template: ${templateLabel(d.template)}\nAttendees: ${emails.join(', ') || 'not listed'}\nGoal: ${agenda || 'discovery and requirement capture'}\nNever commit on: pricing, deadlines, contracts — escalate to owner.\nDisclosure: AI representative, not a live person — state at start, keep label visible.`;
+    say('Pre-brief generated');
+  });
   form.addEventListener('submit', (event) => {
     event.preventDefault();
     const data = read();
@@ -1014,6 +1101,18 @@ function viewNotes() {
         </div>
         <button class="btn ghost" type="button" id="export-notes">Export .md</button>
       </div>
+      <div class="panel" id="requirement-os">
+        <h3>Client Requirement OS</h3>
+        <p class="mut">Structured brief from captured notes: scope, budget, timeline,
+        decision-maker, objections, approvals, next actions, confidence and
+        human-review flags. Owner reviews before any proposal.</p>
+        <div class="form-actions">
+          <button class="btn" type="button" id="gen-brief">Generate brief</button>
+          <button class="btn ghost" type="button" id="export-brief">Brief .md</button>
+          <button class="btn ghost" type="button" id="export-crm">CRM JSON</button>
+        </div>
+        <div class="readonly-box" id="brief-preview" aria-live="polite">Generate a brief from your notes.</div>
+      </div>
       <div id="note-list"></div>
     </div>
     <form class="panel" id="note-form">
@@ -1093,6 +1192,24 @@ function bindNotes() {
   document.querySelector('#export-notes')?.addEventListener('click', () => {
     download('viswatra-ai-twin-notes.md', notesMarkdown(notes()), 'text/markdown;charset=utf-8');
     say('Notes exported');
+  });
+  document.querySelector('#gen-brief')?.addEventListener('click', () => {
+    document.querySelector('#brief-preview').textContent = briefMarkdown(requirementBrief(notes()));
+    say('Requirement brief generated');
+  });
+  document.querySelector('#export-brief')?.addEventListener('click', () => {
+    download('client-requirement-brief.md', briefMarkdown(requirementBrief(notes())), 'text/markdown;charset=utf-8');
+    say('Brief exported');
+  });
+  document.querySelector('#export-crm')?.addEventListener('click', () => {
+    const b = requirementBrief(notes());
+    download('client-crm-export.json', JSON.stringify({
+      schema: 'ai-twin.crm-export/v1', brief: b,
+      tasks: [...b.nextActions.map((t) => ({ task: t, owner: 'team' })),
+              ...b.flags.map((f) => ({ task: `Review: ${f}`, owner: 'owner' }))],
+      disclosure: 'Captured by disclosed AI representative; owner review required.'
+    }, null, 2), 'application/json;charset=utf-8');
+    say('CRM export downloaded');
   });
   document.querySelector('#cancel-edit')?.addEventListener('click', () => { editingNoteId = ''; render(); });
   document.querySelector('#note-form')?.addEventListener('submit', (event) => {
