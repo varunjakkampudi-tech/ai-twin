@@ -90,6 +90,10 @@ class TwinRuntime:
         self._turn_timer = None
         self._last_question = ""
         self.reply_language = "en"
+        # English fallback notice spoken at most once per session
+        # (Varun live test 2026-12-27: repeated notice every turn).
+        self._tts_notice_sent = False
+        self._tts_language_warned = False
         # Per-participant consent (audit #2 item 2): identity -> subject
         # for every authenticated human; re-checked on every turn/poll.
         self._participant_subjects = {}
@@ -307,6 +311,13 @@ class TwinRuntime:
         return self.reply_language if self.tts_can_speak(
             self.reply_language) else "en"
 
+    def consume_tts_notice(self) -> bool:
+        """True once per session: speak the fallback notice a single time."""
+        if self._tts_notice_sent:
+            return False
+        self._tts_notice_sent = True
+        return True
+
     def _canned(self, category: str) -> str:
         """Canned reply in a language the TTS voice can actually speak."""
         if self.tts_can_speak(self.reply_language):
@@ -315,8 +326,9 @@ class TwinRuntime:
         log.warning("TTS provider %s cannot speak %s; using English "
                     "notice + English reply instead of garbled script",
                     self.config.tts_provider, self.reply_language)
-        return (TTS_LANGUAGE_NOTICE + " " + canned_reply(
-            category, "en", self.config.display_name))
+        notice = TTS_LANGUAGE_NOTICE + " " if self.consume_tts_notice() else ""
+        return notice + canned_reply(category, "en",
+                                     self.config.display_name)
 
     def handle_user_text(self, text: str):
         """Return a canned reply when policy/knowledge decides, else None (LLM).
@@ -363,7 +375,8 @@ class TwinRuntime:
             # voice cannot speak it (Aura English-only), say so in
             # English instead of garbling the acknowledgement.
             ack = (SWITCH_ACK[requested] if self.tts_can_speak(requested)
-                   else TTS_LANGUAGE_NOTICE)
+                   else (TTS_LANGUAGE_NOTICE if self.consume_tts_notice()
+                         else "Understood. Please go ahead."))
             self.notes.add_qa(text, ack, source="language-switch")
             return ack
         # Grounding (audit fix): match in every language (native-script
@@ -413,6 +426,8 @@ class TwinRuntime:
                         "English notice (never garble Telugu/Hindi)",
                         self.config.tts_provider,
                         script_language(text) or self.reply_language)
+            if not self.consume_tts_notice():
+                return "Understood. Please go ahead."
         return spoken
 
     def handle_agent_text(self, text: str) -> str:
@@ -474,9 +489,22 @@ def datetime_id() -> str:
 # ~768ms: the gap is VAD silence + avatar buffer (Simli plugin exposes
 # no buffer knob). VAD 0.4->0.3, endpointing min 0.3->0.2, max 2.0->1.2.
 # Interruption min_duration 0.5->0.3 so barge-in stops speech faster.
-VAD_MIN_SILENCE_S = 0.25
-ENDPOINTING_MIN_DELAY_S = 0.15
-ENDPOINTING_MAX_DELAY_S = 1.2
+VAD_MIN_SILENCE_S = 0.35
+ENDPOINTING_MIN_DELAY_S = 0.25
+ENDPOINTING_MAX_DELAY_S = 1.5
+# Deepgram finalises an utterance after this much silence; the SDK
+# default 25ms cut Varun's words mid-sentence in his live test
+# 2026-12-27 ("Telugu" heard as "Tenehu"). 300ms keeps words whole.
+STT_ENDPOINTING_MS = 300
+STT_UTTERANCE_END_MS = 1000
+# Keyterm boosting (nova-3 keyterm param, verified SDK 1.8.13):
+# language names + brand/service vocabulary clients actually say.
+STT_KEYTERMS = [
+    "Telugu", "Hindi", "English", "Viswatra", "తెలుగు", "हिंदी",
+    "website", "software", "development", "application", "mobile app",
+    "requirement", "requirements", "meeting", "services", "price",
+    "quotation", "timeline", "Hyderabad", "Bhimavaram",
+]
 INTERRUPTION_MIN_DURATION_S = 0.3
 LLM_MAX_COMPLETION_TOKENS = 120
 LLM_TEMPERATURE = 0.4
@@ -589,7 +617,13 @@ def build_agent_session(config: Config, vad=None):
         stt=deepgram.STT(model=config.deepgram_model,
                          api_key=config.deepgram_api_key,
                          language="multi",
-                         language_hint=["en", "hi", "te"]),
+                         language_hint=["en", "hi", "te"],
+                         keyterm=STT_KEYTERMS,
+                         endpointing_ms=STT_ENDPOINTING_MS,
+                         utterance_end_ms=STT_UTTERANCE_END_MS,
+                         smart_format=True,
+                         filler_words=False,
+                         mip_opt_out=True),
         llm=llm,
         tts=_build_tts(config, cartesia, deepgram),
     )
@@ -648,7 +682,6 @@ async def guard_tts_text_stream(chunks, runtime: TwinRuntime):
     suppressed. While disclosure playback is unconfirmed, non-
     disclosure speech is suppressed entirely (audit #2 items 5+9).
     """
-    notice_sent = False
     async for chunk in chunks:
         if runtime.conversation_blocked() \
                 and not runtime._disclosure_in_progress:
@@ -662,12 +695,39 @@ async def guard_tts_text_stream(chunks, runtime: TwinRuntime):
                         "English notice (never garble Telugu/Hindi)",
                         runtime.config.tts_provider,
                         script_language(chunk) or runtime.reply_language)
-            if notice_sent:
+            if not runtime.consume_tts_notice():
                 continue
-            notice_sent = True
             yield spoken + " "
         else:
             yield chunk
+
+
+def set_tts_language(tts, runtime: TwinRuntime) -> bool:
+    """Switch TTS synthesis language only where the provider supports it.
+
+    Cartesia update_options(language=...) exists; Deepgram Aura
+    update_options has no language parameter, so it is never called.
+    Returns True when the switch was applied. Never raises.
+    """
+    if runtime.config.tts_provider != "cartesia":
+        return False
+    update = getattr(tts, "update_options", None)
+    if update is None:
+        return False
+    try:
+        import inspect
+        if "language" not in inspect.signature(update).parameters:
+            return False
+    except (TypeError, ValueError):
+        return False
+    try:
+        update(language=runtime.spoken_language())
+        return True
+    except Exception:
+        if not runtime._tts_language_warned:
+            runtime._tts_language_warned = True
+            log.warning("TTS language switch failed", exc_info=True)
+        return False
 
 
 def make_agent_class(runtime: TwinRuntime):
@@ -723,16 +783,11 @@ def make_agent_class(runtime: TwinRuntime):
         def _set_tts_language(self):
             # Cartesia TTS defaults to language="en"; Telugu/Hindi script
             # must be synthesised with the matching language or it reads
-            # as garbled English. update_options verified on 1.8.13.
-            tts = getattr(self.session, "tts", None)
-            update = getattr(tts, "update_options", None)
-            if update is not None:
-                try:
-                    # Only a language the voice can speak (item 5):
-                    # Aura has no update_options and stays English.
-                    update(language=runtime.spoken_language())
-                except Exception:
-                    log.warning("TTS language switch failed", exc_info=True)
+            # as garbled English. Deepgram Aura ALSO has update_options
+            # but WITHOUT a language parameter (verified SDK 1.8.13) -
+            # calling it raised TypeError every turn in Varun's live
+            # test 2026-12-27. Guard by provider + signature.
+            set_tts_language(getattr(self.session, "tts", None), runtime)
 
         async def on_user_turn_completed(self, turn_ctx, new_message):
             # Signature + StopResponse verified on livekit-agents 1.8.13.

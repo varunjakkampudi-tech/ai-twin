@@ -184,8 +184,11 @@ class TestTtsLanguageSafety(unittest.TestCase):
         self.assertTrue(all(ord(c) < 0x0900 for c in reply))
         self.assertEqual(rt.spoken_language(), "en")
         # Switch request to Telugu also answered safely in English.
+        # Notice speaks once per session (Varun live test 2026-12-27);
+        # later turns get a short English acknowledgement instead.
         ack = rt.handle_user_text("Please speak in Telugu.")
-        self.assertIn("current voice", ack)
+        self.assertNotIn("current voice", ack)
+        self.assertTrue(all(ord(c) < 0x0900 for c in ack))
 
     def test_tts_stream_guard_substitutes_once(self):
         rt = TwinRuntime(Config(consent_required=False,
