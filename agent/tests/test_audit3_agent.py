@@ -23,7 +23,15 @@ from src.pipeline import (HumanTakeoverError, TwinRuntime,
 
 
 def make_runtime(**kwargs):
+    kwargs.setdefault("operator_identities", ("operator-1",))
     return TwinRuntime(Config(consent_required=False, **kwargs))
+
+
+def op_packet(kind):
+    """Control packet from the authorised operator participant."""
+    return SimpleNamespace(
+        data=json.dumps({"type": kind}).encode(),
+        participant=SimpleNamespace(identity="operator-1", metadata=""))
 
 
 async def collect(chunks, runtime):
@@ -448,7 +456,7 @@ class TestHumanTakeover(unittest.IsolatedAsyncioTestCase):
     async def test_handler_takeover_resume_ack_interrupt(self):
         rt, session, room = make_runtime(), FakeSession(), FakeRoom()
         handled = await handle_takeover_packet(
-            SimpleNamespace(data=b'{"type": "takeover"}'),
+            op_packet("takeover"),
             rt, session, room)
         self.assertTrue(handled)
         self.assertTrue(rt.takeover_active)
@@ -461,7 +469,7 @@ class TestHumanTakeover(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(topic, "takeover")
 
         handled = await handle_takeover_packet(
-            SimpleNamespace(data=b'{"type": "resume"}'),
+            op_packet("resume"),
             rt, session, room)
         self.assertTrue(handled)
         self.assertFalse(rt.takeover_active)
@@ -483,13 +491,13 @@ class TestHumanTakeover(unittest.IsolatedAsyncioTestCase):
         # Interrupt failure: state still set, ack still published.
         with self.assertLogs("ai-twin-agent", level="WARNING"):
             self.assertTrue(await handle_takeover_packet(
-                SimpleNamespace(data=b'{"type": "takeover"}'),
+                op_packet("takeover"),
                 rt, BrokenSession(), room))
         self.assertTrue(rt.takeover_active)
         self.assertEqual(len(room.published), 1)
         # No publish capability: still handled, never raises.
         self.assertTrue(await handle_takeover_packet(
-            SimpleNamespace(data=b'{"type": "resume"}'),
+            op_packet("resume"),
             rt, object(), SimpleNamespace()))
         self.assertFalse(rt.takeover_active)
 
@@ -497,7 +505,7 @@ class TestHumanTakeover(unittest.IsolatedAsyncioTestCase):
         rt, session, room = make_runtime(), FakeSession(), FakeRoom()
         self.assertTrue(register_takeover_handler(room, rt, session))
         handler = room.handlers["data_received"][0]
-        handler(SimpleNamespace(data=b'{"type": "takeover"}'))
+        handler(op_packet("takeover"))
         await asyncio.sleep(0.05)
         self.assertTrue(rt.takeover_active)
         rt.set_takeover(False)
@@ -510,7 +518,7 @@ class TestHumanTakeover(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.05)
         self.assertIn("data_received", room2.handlers)
         room2.handlers["data_received"][0](
-            SimpleNamespace(data=b'{"type": "takeover"}'))
+            op_packet("takeover"))
         await asyncio.sleep(0.05)
         self.assertTrue(rt.takeover_active)
         self.assertEqual(session2.interrupt_calls, [True])

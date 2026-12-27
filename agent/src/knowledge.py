@@ -130,12 +130,29 @@ class KnowledgeBase:
         for e in self.entries:
             if not e.question.strip() or not e.answer.strip():
                 raise ValueError("Knowledge entries need a question and an answer")
+        # Precompute per-entry token sets + prompt block once: assess()
+        # runs on every user turn and previously re-tokenised every
+        # entry each time (offline benchmark ~570us/call, 10 entries).
+        self._hay = [tokens(e.question) | tokens(e.tags)
+                     for e in self.entries]
+        lines = ["Approved knowledge (answer only from this; otherwise follow up):"]
+        for e in self.entries:
+            lines.append(f"- Q: {e.question}\n  A: {e.answer}")
+        self._prompt_block = "\n".join(lines)
 
     @classmethod
     def load(cls, path) -> "KnowledgeBase":
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         raw = data["entries"] if isinstance(data, dict) else data
-        return cls(Entry(q.get("q", ""), q.get("a", ""), q.get("tags", "")) for q in raw)
+        if not isinstance(raw, list) or not raw or len(raw) > 500:
+            raise ValueError("Knowledge file needs 1..500 entries")
+        entries = []
+        for q in raw:
+            if not isinstance(q, dict):
+                raise ValueError("Knowledge entries must be objects")
+            entries.append(Entry(str(q.get("q", "")), str(q.get("a", "")),
+                                 str(q.get("tags", ""))))
+        return cls(entries)
 
     def assess(self, question: str) -> Assessment:
         """Classify a question: confident match, ambiguous, or unknown.
@@ -150,8 +167,7 @@ class KnowledgeBase:
         query_weight = sum(_weight(t) for t in q_tokens
                            if not (t + "s" in q_tokens)) or 1.0
         scored = []
-        for entry in self.entries:
-            hay = tokens(entry.question) | tokens(entry.tags)
+        for entry, hay in zip(self.entries, self._hay):
             hits = q_tokens & hay
             if not hits:
                 continue
@@ -187,10 +203,7 @@ class KnowledgeBase:
         return self.assess(question).match
 
     def as_prompt_block(self) -> str:
-        lines = ["Approved knowledge (answer only from this; otherwise follow up):"]
-        for e in self.entries:
-            lines.append(f"- Q: {e.question}\n  A: {e.answer}")
-        return "\n".join(lines)
+        return self._prompt_block
 
 
 # -- Turn classification for grounding ------------------------------------

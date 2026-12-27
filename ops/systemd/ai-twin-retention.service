@@ -1,0 +1,17 @@
+[Unit]
+Description=AI Twin retention cleanup (expired notes + backend records)
+After=network.target
+Documentation=file:/opt/ai-twin/docs/OPS-AUTOMATION.md
+
+[Service]
+Type=oneshot
+User=ai-twin
+Group=ai-twin
+WorkingDirectory=/opt/ai-twin
+EnvironmentFile=/etc/ai-twin/ops.env
+ExecStart=/opt/ai-twin/agent/.venv/bin/python /opt/ai-twin/ops/retention_cleanup.py --json
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/ai-twin/agent/sessions /opt/ai-twin/backend-data /var/lib/ai-twin/ops

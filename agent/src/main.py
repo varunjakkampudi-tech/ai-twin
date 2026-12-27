@@ -100,10 +100,13 @@ def _check_runtime_consent(runtime, participants=None) -> None:
 #   {"type": "takeover"}  agent speech/turns suppressed immediately
 #   {"type": "resume"}    agent resumes
 # The agent acknowledges with {"type": "takeover_ack", ...} on topic
-# "takeover" when the room allows publishing. NOTE: any participant
-# who can publish data could send these, so operator tokens must be
-# the only ones granted data-publish permission for control; client
-# tokens should not be able to publish data at all.
+# "takeover" when the room allows publishing. SECURITY (overnight
+# audit): a control packet is honoured ONLY from an authorised
+# operator - identity in OPERATOR_IDENTITIES, or server-minted token
+# metadata role="operator". Client participants (backend tokens no
+# longer grant data-publish either) cannot take over or resume the
+# meeting. With no operator configured, control packets are ignored
+# (fail closed); studio/local takeover still works.
 TAKEOVER_TOPIC = "takeover"
 _MAX_CONTROL_PAYLOAD_BYTES = 4096
 
@@ -162,16 +165,45 @@ async def _publish_takeover_ack(room, active: bool) -> bool:
         return False
 
 
+def is_authorised_operator(packet, operator_identities=()) -> bool:
+    """True only for an allowlisted identity or role=operator metadata.
+
+    The sender is the LiveKit DataPacket participant (server-verified
+    identity/metadata from the participant token); a packet with no
+    participant, or a client participant, is never authorised.
+    """
+    participant = getattr(packet, "participant", None)
+    if participant is None:
+        return False
+    identity = str(getattr(participant, "identity", "") or "")
+    if identity and identity in set(operator_identities or ()):
+        return True
+    metadata = getattr(participant, "metadata", "") or ""
+    try:
+        data = json.loads(metadata) if isinstance(metadata, str) else metadata
+    except ValueError:
+        return False
+    return isinstance(data, dict) and data.get("role") == "operator"
+
+
 async def handle_takeover_packet(packet, runtime, session,
-                                 room=None) -> bool:
+                                 room=None, operator_identities=None) -> bool:
     """Apply one room data packet; True when it was a control message.
 
     State is set BEFORE interrupting, so the TTS guard suppresses
     speech immediately even if interrupt() is unavailable or fails.
     Never raises: a bad control packet must not kill the session.
+    Unauthorised senders are ignored exactly like garbage packets.
     """
     kind = parse_takeover_message(packet)
     if kind is None:
+        return False
+    if operator_identities is None:
+        config = getattr(runtime, "config", None)
+        operator_identities = getattr(config, "operator_identities", ()) or ()
+    if not is_authorised_operator(packet, operator_identities):
+        log.warning("Ignoring takeover control packet from "
+                    "unauthorised participant")
         return False
     active = kind == "takeover"
     setter = getattr(runtime, "set_takeover", None)

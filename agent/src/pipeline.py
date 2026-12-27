@@ -35,9 +35,10 @@ from .cost import CostCapExceeded, CostGuard
 from .credits import CreditMeter
 from .guardrails import (canned_reply, check_input, intercept_text_stream,
                          sanitize_output)
-from .language import (REPLY_INSTRUCTIONS, SWITCH_ACK, TTS_LANGUAGE_NOTICE,
+from .language import (REPLY_INSTRUCTIONS, SWITCH_ACK, SWITCH_ACK_INSTRUCTION,
+                       SWITCH_ACK_SHORT, TTS_LANGUAGE_NOTICE,
                        detect_language, detect_language_request,
-                       safe_tts_text, script_language,
+                       safe_tts_text, script_language, switch_request_only,
                        tts_supports_language)
 from .knowledge import KnowledgeBase, classify_turn
 from .latency import LatencyTracker, TurnTimer
@@ -102,8 +103,11 @@ class TwinRuntime:
         self._turn_timer = None
         self._last_question = ""
         self.reply_language = "en"
+        # Set when a switch request arrives with a real question: the
+        # LLM reply must acknowledge briefly, then answer in full.
+        self._switch_ack_pending = False
         # English fallback notice spoken at most once per session
-        # (Varun live test 2026-12-27: repeated notice every turn).
+        # (live test 2026-12-27: repeated notice every turn).
         self._tts_notice_sent = False
         self._tts_language_warned = False
         # Per-participant consent (audit #2 item 2): identity -> subject
@@ -370,6 +374,14 @@ class TwinRuntime:
         return self.reply_language if self.tts_can_speak(
             self.reply_language) else "en"
 
+    def reply_instruction(self) -> str:
+        """Per-turn LLM language instruction; consumes switch-ack flag."""
+        instruction = REPLY_INSTRUCTIONS[self.spoken_language()]
+        if self._switch_ack_pending:
+            self._switch_ack_pending = False
+            instruction += SWITCH_ACK_INSTRUCTION
+        return instruction
+
     def consume_tts_notice(self) -> bool:
         """True once per session: speak the fallback notice a single time."""
         if self._tts_notice_sent:
@@ -407,7 +419,7 @@ class TwinRuntime:
         # Telugu/Hindi questions got English answers). Explicit switch
         # requests ("speak in Telugu") set a persistent preference;
         # a Telugu/Hindi question also switches; English questions keep
-        # the current preference until changed (Varun 2026-12-27).
+        # the current preference until changed (live finding 2026-12-27).
         requested = detect_language_request(text)
         detected = detect_language(text)
         if requested:
@@ -431,7 +443,8 @@ class TwinRuntime:
             if result.category in ("pricing", "commitment"):
                 self.notes.add_follow_up(f"Written proposal/next steps for: {text.strip()}")
             return self._safe_spoken(result.reply)
-        if requested:
+        ack_prefix = ""
+        if requested and switch_request_only(text):
             # Acknowledge in the newly chosen language; preference
             # persists for following turns until changed. If the TTS
             # voice cannot speak it (Aura English-only), say so in
@@ -441,6 +454,14 @@ class TwinRuntime:
                          else "Understood. Please go ahead."))
             self.notes.add_qa(text, ack, source="language-switch")
             return ack
+        if requested:
+            # Switch + real question in one turn: never answer with
+            # the acknowledgement alone (Hindi full-answer fix). The
+            # LLM path gets an ack-then-answer instruction; canned
+            # paths below get the one-line acknowledgement prefixed.
+            self._switch_ack_pending = True
+            if self.tts_can_speak(requested):
+                ack_prefix = SWITCH_ACK_SHORT[requested] + " "
         # Grounding (audit fix): match in every language (native-script
         # tags included) so we know whether an approved answer exists.
         # Knowledge answer text is English-only; for Telugu/Hindi the LLM
@@ -458,7 +479,8 @@ class TwinRuntime:
         if assessment.status == "ambiguous":
             # Top-2 approved entries are too close (audit #2 item 8):
             # clarify/defer, never guess between approved answers.
-            reply = self._canned("clarify")
+            self._switch_ack_pending = False
+            reply = ack_prefix + self._canned("clarify")
             self.notes.add_qa(text, reply, source="knowledge-ambiguous")
             self.notes.add_follow_up(text.strip())
             return reply
@@ -467,13 +489,15 @@ class TwinRuntime:
                 # LLM phrases the approved answer in-language.
                 self.notes.extract_from_turn(text)
                 return None
-            safe = self.handle_agent_text(match.entry.answer)
+            self._switch_ack_pending = False
+            safe = ack_prefix + self.handle_agent_text(match.entry.answer)
             self.notes.add_qa(text, safe, source="knowledge")
             return safe
         # Unknown factual/company question: never let the LLM invent an
         # answer. Deterministic follow-up in the reply language, saved
         # as an owed follow-up in the notes.
-        reply = self._canned("follow_up")
+        self._switch_ack_pending = False
+        reply = ack_prefix + self._canned("follow_up")
         self.notes.add_qa(text, reply, source="follow-up")
         self.notes.add_follow_up(text.strip())
         return reply
@@ -591,7 +615,7 @@ VAD_MIN_SILENCE_S = 0.35
 ENDPOINTING_MIN_DELAY_S = 0.25
 ENDPOINTING_MAX_DELAY_S = 1.5
 # Deepgram finalises an utterance after this much silence; the SDK
-# default 25ms cut Varun's words mid-sentence in his live test
+# default 25ms cut words mid-sentence in his live test
 # 2026-12-27 ("Telugu" heard as "Tenehu"). 300ms keeps words whole.
 STT_ENDPOINTING_MS = 300
 STT_UTTERANCE_END_MS = 1000
@@ -604,7 +628,11 @@ STT_KEYTERMS = [
     "quotation", "timeline", "Hyderabad", "Bhimavaram",
 ]
 INTERRUPTION_MIN_DURATION_S = 0.3
-LLM_MAX_COMPLETION_TOKENS = 120
+# 160, not 120: a complete two-to-three sentence Telugu/Hindi answer
+# in native script tokenises far denser than English and was being
+# truncated mid-thought at 120. This is a ceiling only - the prompt's
+# sentence limit governs actual length, so credits do not grow.
+LLM_MAX_COMPLETION_TOKENS = 160
 LLM_TEMPERATURE = 0.4
 
 
@@ -632,7 +660,7 @@ def _build_tts(config, cartesia, deepgram):
     return cartesia.TTS(
         model=config.cartesia_model,
         voice=config.cartesia_voice_id,
-        # Slightly slower than default reads more human (Varun live
+        # Slightly slower than default reads more human (live
         # feedback 2026-12-27: default voice felt robotic).
         speed=0.95,
         api_key=config.cartesia_api_key,
@@ -910,7 +938,7 @@ def make_agent_class(runtime: TwinRuntime):
             # must be synthesised with the matching language or it reads
             # as garbled English. Deepgram Aura ALSO has update_options
             # but WITHOUT a language parameter (verified SDK 1.8.13) -
-            # calling it raised TypeError every turn in Varun's live
+            # calling it raised TypeError every turn in the live
             # test 2026-12-27. Guard by provider + signature.
             set_tts_language(getattr(self.session, "tts", None), runtime)
 
@@ -952,7 +980,7 @@ def make_agent_class(runtime: TwinRuntime):
                 try:
                     turn_ctx.add_message(
                         role="system",
-                        content=REPLY_INSTRUCTIONS[runtime.spoken_language()])
+                        content=runtime.reply_instruction())
                 except Exception:
                     log.warning("turn language instruction failed",
                                 exc_info=True)
@@ -968,15 +996,8 @@ def consent_subject_from_participants(participants) -> str:
     (audit #2 item 2), never this first-match helper alone. Identity/
     name are never treated as consent.
     """
-    import json
     for participant in participants or []:
-        metadata = getattr(participant, "metadata", "") or ""
-        try:
-            data = json.loads(metadata) if isinstance(metadata, str) else metadata
-        except ValueError:
-            continue
-        if isinstance(data, dict):
-            subject = str(data.get("consent_subject") or "").strip()
-            if subject:
-                return subject
+        subject = participant_consent_subject(participant)
+        if subject:
+            return subject
     return ""

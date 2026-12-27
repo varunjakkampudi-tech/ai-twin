@@ -470,6 +470,13 @@ function viewOnboarding() {
   <h2>Consent first. Always.</h2>
   <p class="lead">Your twin is created only from media you own, only for uses you approve,
   and every output stays labelled. All three checks are required.</p>
+  <ol class="hint" aria-label="Onboarding steps">
+    <li>Consent (this step) — revocable anytime</li>
+    <li>Twin setup — name, role, languages, approved knowledge</li>
+    <li>Test meeting — disclosure, takeover drill, notes check</li>
+    <li>Plan &amp; minutes — choose in Settings; billing is not enabled yet, no payment is taken</li>
+    <li>Client meetings — invite always carries the AI pre-disclosure</li>
+  </ol>
   <div style="height:26px"></div>
   ${previewBanner()}
   <form class="panel" id="consent-form" novalidate>
@@ -652,6 +659,9 @@ function viewMeeting() {
           </select>
         </div>
       </div>
+      <label for="m-link">Meeting link (Meet / Zoom / Teams — generates join plan)</label>
+      <input id="m-link" name="link" placeholder="https://meet.google.com/xxx-xxxx-xxx" autocomplete="off">
+      <div class="readonly-box" id="joinplan-preview" aria-live="polite">Join plan will appear here.</div>
       <label for="m-invite">Paste calendar invite (optional — generates pre-brief)</label>
       <textarea id="m-invite" name="invite" placeholder="Title: Website discussion&#10;Attendees: client@example.com&#10;Agenda: understand requirement on Google Meet"></textarea>
       <div class="form-actions"><button class="btn ghost" type="button" id="gen-prebrief">Generate pre-brief</button></div>
@@ -710,7 +720,8 @@ function bindMeeting() {
     agenda: form.querySelector('#m-agenda').value.trim(),
     mode: form.querySelector('#m-mode').value,
     template: form.querySelector('#m-template').value,
-    invite: form.querySelector('#m-invite').value.trim()
+    invite: form.querySelector('#m-invite').value.trim(),
+    link: form.querySelector('#m-link')?.value.trim() || ''
   });
   const refresh = () => { preview.textContent = disclosureMessage(read()); };
   form.addEventListener('input', refresh);
@@ -718,6 +729,17 @@ function bindMeeting() {
   refresh();
   document.querySelector('#copy-disclosure').addEventListener('click', () =>
     copyText(disclosureMessage(read()), 'Disclosure message copied'));
+  form.querySelector('#m-link')?.addEventListener('input', (e) => {
+    const v = e.target.value.trim();
+    const box = document.querySelector('#joinplan-preview');
+    const meet = v.match(/meet\.google\.com\/([a-z]{3}-[a-z]{4}-[a-z]{3})/i);
+    const zoom = v.match(/zoom\.us\/(?:j|wc\/join)\/(\d{9,11})/i);
+    const teams = /teams\.(microsoft|live)\.com\//i.test(v);
+    box.textContent = meet ? `Google Meet ${meet[1]} — join as "AI Representative - disclosed AI", OBS Virtual Camera + VB-CABLE mic, host admits, spoken disclosure first.`
+      : zoom ? `Zoom ${zoom[1]} — join as "AI Representative - disclosed AI", OBS rig, passcode from invite if asked, spoken disclosure first.`
+      : teams ? 'Microsoft Teams — organiser admits from lobby, OBS rig, spoken disclosure first.'
+      : v ? 'Link not recognised as Meet / Zoom / Teams — check before joining.' : 'Join plan will appear here.';
+  });
   document.querySelector('#gen-prebrief')?.addEventListener('click', () => {
     const d = read();
     const emails = [...new Set((d.invite.match(/[\w.+-]+@[\w-]+\.[\w.]+/g) || []))];
@@ -1779,10 +1801,43 @@ function viewSettings() {
     <p class="small-text" id="backend-status" aria-live="polite">${esc(backendState.message || (backendState.connected
       ? 'Connected — health and metrics verified in this page load.'
       : 'Not connected. Test the connection to verify health and metrics; until then everything stays a local preview.'))}</p>
+  </section>
+
+  <section class="panel section" style="margin-top:36px" aria-labelledby="plans-title">
+    <h3 id="plans-title">Plan &amp; minutes</h3>
+    <p class="mut">Plans are priced by meeting minutes. Billing is not enabled yet —
+    choosing a plan here only records your preference in this browser; no payment
+    is taken and no card is asked for. Bot-join minutes (twin joins your client's
+    meeting link) are a paid add-on, never bundled free.</p>
+    <div class="grid" role="group" aria-label="Plans">
+      ${[['starter', 'Starter', '250 minutes · 1 concurrent meeting'],
+         ['pro', 'Pro', '750 minutes · 3 concurrent meetings'],
+         ['team', 'Team', '2,000 minutes · 10 concurrent meetings']]
+        .map(([id, name, detail]) => `
+      <article class="card">
+        <h3>${name}</h3>
+        <p>${detail}</p>
+        <p>Price confirmed in writing before billing starts.</p>
+        <button class="btn small ${store.get('planPreference', '') === id ? '' : 'ghost'}"
+          type="button" data-plan="${id}" aria-pressed="${store.get('planPreference', '') === id}">
+          ${store.get('planPreference', '') === id ? 'Preferred plan' : 'Prefer ' + name}</button>
+      </article>`).join('')}
+    </div>
+    <p class="hint" id="plan-status" aria-live="polite">${store.get('planPreference', '')
+      ? 'Preference saved in this browser only. We will confirm in writing before any billing starts.'
+      : 'No plan preference saved yet.'}</p>
   </section>`;
 }
 
 function bindSettings() {
+  /* ---- Plan preference (billing hook only; no payment) ---- */
+  document.querySelectorAll('[data-plan]').forEach((button) => {
+    button.addEventListener('click', () => {
+      store.set('planPreference', button.getAttribute('data-plan'));
+      say('Plan preference saved — billing is not enabled, no payment taken');
+      render();
+    });
+  });
   /* ---- Backend connection ---- */
   const backendStatus = document.querySelector('#backend-status');
   const backendPill = document.querySelector('#backend-pill');

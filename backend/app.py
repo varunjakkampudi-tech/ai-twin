@@ -211,8 +211,11 @@ def route_template(raw_path: str) -> str:
                 return f"/v1/{resource}"
             if len(parts) == 3:
                 return f"/v1/{resource}/{{id}}"
-        elif resource in ("export", "metrics") and len(parts) == 2:
+        elif resource in ("export", "metrics", "brief", "prebrief",
+                          "meeting-link") and len(parts) == 2:
             return f"/v1/{resource}"
+        elif resource == "memory" and parts[2:] == ["search"]:
+            return "/v1/memory/search"
         elif resource == "retention" and parts[2:] == ["cleanup"]:
             return "/v1/retention/cleanup"
     return "unmatched"
@@ -264,12 +267,14 @@ def load_encryption_key(raw: str) -> bytes:
 @dataclass
 class BackendConfig:
     # token -> owner_id. Empty means auth unconfigured (fail closed).
-    tokens: dict = field(default_factory=dict)
-    encryption_key: bytes | None = None
+    # repr=False on every secret so a logged/printed config can never
+    # leak tokens or keys (overnight audit).
+    tokens: dict = field(default_factory=dict, repr=False)
+    encryption_key: bytes | None = field(default=None, repr=False)
     data_dir: Path = Path("backend-data")
     livekit_url: str = ""
-    livekit_api_key: str = ""
-    livekit_api_secret: str = ""
+    livekit_api_key: str = field(default="", repr=False)
+    livekit_api_secret: str = field(default="", repr=False)
     token_ttl_seconds: int = DEFAULT_TOKEN_TTL_SECONDS
     retention_days: int = DEFAULT_RETENTION_DAYS
     rate_limit_per_minute: int = 120
@@ -279,6 +284,11 @@ class BackendConfig:
 
     def __post_init__(self):
         self.cors_origins = parse_cors_origins(self.cors_origins)
+        # Clamp even for direct construction (env path already does).
+        self.token_ttl_seconds = max(
+            60, min(int(self.token_ttl_seconds), MAX_TOKEN_TTL_SECONDS))
+        self.retention_days = max(1, min(int(self.retention_days), 365))
+        self.rate_limit_per_minute = max(0, int(self.rate_limit_per_minute))
 
     @classmethod
     def from_env(cls, env=None) -> "BackendConfig":
@@ -309,8 +319,16 @@ class BackendConfig:
 
         raw_key = (env.get("BACKEND_ENCRYPTION_KEY")
                    or env.get("NOTES_ENCRYPTION_KEY") or "").strip()
-        ttl = int(env.get("BACKEND_TOKEN_TTL_SECONDS") or DEFAULT_TOKEN_TTL_SECONDS)
-        retention = int(env.get("BACKEND_RETENTION_DAYS") or DEFAULT_RETENTION_DAYS)
+        def _env_int(name, default):
+            raw = (env.get(name) or "").strip()
+            if not raw:
+                return default
+            try:
+                return int(raw)
+            except ValueError:
+                raise ConfigError(f"{name} must be an integer")
+        ttl = _env_int("BACKEND_TOKEN_TTL_SECONDS", DEFAULT_TOKEN_TTL_SECONDS)
+        retention = _env_int("BACKEND_RETENTION_DAYS", DEFAULT_RETENTION_DAYS)
         if retention <= 0 or retention > 365:
             raise ConfigError("BACKEND_RETENTION_DAYS must be 1..365")
         return cls(
@@ -322,7 +340,7 @@ class BackendConfig:
             livekit_api_secret=(env.get("LIVEKIT_API_SECRET") or "").strip(),
             token_ttl_seconds=max(60, min(ttl, MAX_TOKEN_TTL_SECONDS)),
             retention_days=retention,
-            rate_limit_per_minute=int(env.get("BACKEND_RATE_LIMIT_PER_MINUTE") or 120),
+            rate_limit_per_minute=_env_int("BACKEND_RATE_LIMIT_PER_MINUTE", 120),
             # Unset -> localhost studio defaults; set-but-empty disables.
             cors_origins=parse_cors_origins(
                 env["BACKEND_CORS_ORIGINS"]
@@ -351,7 +369,7 @@ def livekit_token_minter(config: BackendConfig):
                 room=room,
                 can_publish=True,
                 can_subscribe=True,
-                can_publish_data=True,
+                can_publish_data=False,  # clients never send control/data packets
                 can_update_own_metadata=False,
             ))
         )
@@ -402,13 +420,24 @@ class EncryptedStore:
                     os.chmod(directory, 0o700)
                 except OSError:
                     pass
-            tmp = path.with_suffix(".tmp")
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            tmp = path.with_name(f".{record_id}.{uuid.uuid4().hex}.tmp")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(tmp, flags, 0o600)
             try:
                 os.write(fd, json.dumps(envelope, indent=2).encode("utf-8"))
+                os.fsync(fd)
             finally:
                 os.close(fd)
-            os.replace(tmp, path)
+            try:
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                raise
         return record
 
     def get(self, owner: str, kind: str, record_id: str) -> dict | None:
@@ -431,6 +460,29 @@ class EncryptedStore:
             # Tampered / wrong key / transplanted record: treat as absent
             # rather than leaking an oracle or crashing the request.
             return None
+
+    def iter_newest_first(self, owner: str, kind: str):
+        """Yield decrypted records newest-first, decrypting lazily.
+
+        Envelope created_at is plaintext, so ordering needs no
+        decryption; callers that stop at the first match (active
+        consent lookup) avoid decrypting the whole collection.
+        """
+        directory = self._owner_dir(owner) / kind
+        if not directory.is_dir():
+            return
+        dated = []
+        for path in directory.glob("*.json.enc"):
+            try:
+                envelope = json.loads(path.read_text(encoding="utf-8"))
+                dated.append((str(envelope.get("created_at", "")),
+                              path.name.split(".")[0]))
+            except Exception:
+                continue
+        for _created, record_id in sorted(dated, reverse=True):
+            record = self.get(owner, kind, record_id)
+            if record is not None:
+                yield record
 
     def list(self, owner: str, kind: str) -> list:
         directory = self._owner_dir(owner) / kind
@@ -710,6 +762,8 @@ class BackendApp:
             return self._client_brief(owner, payload)
         if resource == "prebrief" and len(parts) == 2 and method == "POST":
             return self._prebrief(owner, payload)
+        if resource == "meeting-link" and len(parts) == 2 and method == "POST":
+            return self._meeting_link(owner, payload)
 
         if resource in ("notes", "knowledge"):
             if len(parts) == 2 and method == "POST":
@@ -727,7 +781,8 @@ class BackendApp:
             if blocked:
                 return blocked
             days = payload.get("retention_days", self.config.retention_days)
-            if not isinstance(days, int) or not 1 <= days <= 365:
+            if isinstance(days, bool) or not isinstance(days, int) \
+                    or not 1 <= days <= 365:
                 return 400, {"error": "retention_days must be an integer 1..365"}
             return 200, self.store.cleanup_expired(owner, days)
 
@@ -826,7 +881,7 @@ class BackendApp:
         every required scope in a single grant, else None."""
         if not isinstance(subject, str) or not subject.strip():
             return None
-        for record in self.store.list(owner, "consents"):
+        for record in self.store.iter_newest_first(owner, "consents"):
             if record.get("subject") == subject.strip() \
                     and self._consent_is_active(record, required):
                 return record
@@ -874,8 +929,14 @@ class BackendApp:
                                   "the meeting and notes scopes is required "
                                   "for consent_subject"}
         consent_subject = consent["subject"]
-        display_name = str(payload.get("display_name") or "Guest")[:80]
-        purpose = str(payload.get("purpose") or "")[:500]
+        display_name = payload.get("display_name") or "Guest"
+        purpose = payload.get("purpose") or ""
+        if not isinstance(display_name, str) or len(display_name) > 80 \
+                or any(ord(c) < 32 for c in display_name):
+            return 400, {"error": "display_name must be a string, max 80 "
+                                  "chars, no control characters"}
+        if not isinstance(purpose, str) or len(purpose) > 500:
+            return 400, {"error": "purpose must be a string, max 500 chars"}
         session_id = uuid.uuid4().hex
         room = f"ai-twin-{session_id[:16]}"
         identity = f"participant-{session_id[:16]}"
@@ -1104,6 +1165,30 @@ class BackendApp:
                      "when": out["when"], "template": out["template"],
                      "attendees": out["attendees"], "mode": mode.value}
 
+    def _meeting_link(self, owner, payload):
+        link = payload.get("link") or payload.get("invite_text") or ""
+        if not isinstance(link, str) or not link.strip() or len(link) > MAX_TEXT_CHARS:
+            return 400, {"error": "link is required"}
+        try:
+            agent_dir = str(Path(__file__).resolve().parent.parent / "agent")
+            if agent_dir not in sys.path:
+                sys.path.insert(0, agent_dir)
+            from src.meeting_link import parse_meeting_link
+        except Exception:
+            return 503, {"error": "meeting link intake unavailable"}
+        plan = parse_meeting_link(link)
+        result = {"join_plan": plan.to_dict()}
+        # Also derive a pre-brief when invite text carries agenda/attendees.
+        ros = self._requirement_os()
+        if ros is not None and len(link.strip()) > 80:
+            try:
+                from src.meeting_modes import MeetingMode
+                mode = MeetingMode(str(payload.get("mode", "participate")).lower())
+                result["prebrief"] = ros.calendar_prebrief(link, mode=mode)["rendered"]
+            except Exception:
+                pass
+        return (200 if plan.valid else 422), result
+
     def _list(self, owner: str, kind: str):
         blocked = self._require_store()
         if blocked:
@@ -1162,6 +1247,9 @@ def validate_framing(headers) -> tuple:
 def make_handler(app: BackendApp):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        # Do not advertise Python/http.server versions in Server header.
+        server_version = "ai-twin-backend"
+        sys_version = ""
         # StreamRequestHandler applies this to the connection socket, so
         # a stalled/slow-loris client is dropped instead of holding a
         # thread forever.
@@ -1183,6 +1271,11 @@ def make_handler(app: BackendApp):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'none'")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Permissions-Policy",
+                             "camera=(), microphone=(), geolocation=()")
             # CORS on every response (incl. errors) so an allowlisted
             # studio origin can read them; extra_headers (preflight
             # result) wins over the computed set.
@@ -1292,7 +1385,12 @@ def main() -> None:
             "refusing to start: set BACKEND_ENCRYPTION_KEY "
             "(base64 32-byte key); plaintext storage is not supported")
     host = os.environ.get("BACKEND_HOST") or "127.0.0.1"
-    port = int(os.environ.get("BACKEND_PORT") or 8787)
+    try:
+        port = int(os.environ.get("BACKEND_PORT") or 8787)
+    except ValueError:
+        raise SystemExit("BACKEND_PORT must be an integer")
+    if not 1 <= port <= 65535:
+        raise SystemExit("BACKEND_PORT must be 1..65535")
     server = ThreadingHTTPServer((host, port), make_handler(BackendApp(config)))
     print(f"ai-twin backend listening on http://{host}:{port} "
           f"(put TLS in front before any non-local use)")

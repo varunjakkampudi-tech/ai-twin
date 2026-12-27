@@ -44,13 +44,25 @@ def _now():
 _SENSITIVE = [
     re.compile(r"\b\d{4}[ -]\d{4}[ -]\d{4}\b"),
     re.compile(r"\b(?:\d[ -]?){13,19}\b"),
+    # PAN-shaped identity numbers (ABCDE1234F).
+    re.compile(r"\b[A-Za-z]{5}\d{4}[A-Za-z]\b"),
+    # Provider API-key / bearer credential shapes.
+    re.compile(r"\b(?:sk|gsk|xai)[\-_][A-Za-z0-9_\-]{8,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{10,}\b"),
+    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9_\-\.]{12,}\b"),
+    # Labelled secrets: "otp is 123456", "password: hunter2", "cvv 123".
+    re.compile(r"(?i)\b(otp|one[- ]time (?:code|password)|password|passwd|"
+               r"cvv|pin)\b(\s*(?:is|:|=)?\s*)\S+"),
 ]
 
 
 def redact_sensitive(text: str) -> str:
     out = text or ""
     for pattern in _SENSITIVE:
-        out = pattern.sub("[redacted]", out)
+        if pattern.groups >= 2:  # labelled secret: keep the label
+            out = pattern.sub(r"\1\2[redacted]", out)
+        else:
+            out = pattern.sub("[redacted]", out)
     return out
 
 
@@ -329,7 +341,10 @@ class SessionNotes:
                 payload = text
             if path.resolve().parent != directory.resolve():
                 raise NotesError("Notes path escapes the notes directory")
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            if hasattr(os, "O_NOFOLLOW"):  # never write through a symlink
+                flags |= os.O_NOFOLLOW
+            fd = os.open(path, flags, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(payload)
             os.chmod(path, 0o600)
