@@ -1851,6 +1851,7 @@ function clearAllLocalData() {
   sessionSet(BACKEND_URL_KEY, '');
   sessionSet(BACKEND_TOKEN_KEY, '');
   sessionSet(BACKEND_SESSION_KEY, '');
+  try { sessionStorage.removeItem('saas_token'); } catch { /* blocked storage */ }
   backendState.connected = false;
   backendState.health = null;
   backendState.metrics = null;
@@ -2202,6 +2203,7 @@ function bindSettings() {
     sessionSet(BACKEND_URL_KEY, '');
     sessionSet(BACKEND_TOKEN_KEY, '');
     sessionSet(BACKEND_SESSION_KEY, '');
+  try { sessionStorage.removeItem('saas_token'); } catch { /* blocked storage */ }
     backendState.connected = false;
     backendState.health = null;
     backendState.metrics = null;
@@ -2298,16 +2300,16 @@ function bindAccount() {
   const api = async (path, body) => backendFetch('/v1/saas' + path,
     {method: 'POST', body: body || {}, allowAnonymous: true,
      tokenOverride: sessionStorage.getItem('saas_token') || ''});
-  const status = (t) => { document.querySelector('#saas-status').textContent = t; };
+  const status = (t) => { const el = document.querySelector('#saas-status'); if (el) el.textContent = t; };
   document.querySelector('#saas-otp')?.addEventListener('click', async () => {
-    const out = await api('/auth/otp', {email: document.querySelector('#saas-email').value});
-    status(out.ok ? 'Code sent if email delivery is configured.' : (out.error || 'Failed'));
+    let out; try { out = await api('/auth/otp', {email: document.querySelector('#saas-email').value});
+    status(out.ok ? 'Code sent if email delivery is configured.' : (out.error || 'Failed')); } catch (err) { status(err.message); }
   });
   document.querySelector('#saas-verify')?.addEventListener('click', async () => {
-    const out = await api('/auth/verify', {email: document.querySelector('#saas-email').value,
+    let out; try { out = await api('/auth/verify', {email: document.querySelector('#saas-email').value,
       code: document.querySelector('#saas-code').value});
     if (out.token) { sessionStorage.setItem('saas_token', out.token); status('Signed in.'); }
-    else status(out.error || 'Failed');
+    else status(out.error || 'Failed'); } catch (err) { status(err.message); }
   });
 }
 
@@ -2362,7 +2364,7 @@ function render() {
   /* '#main' is the skip-link target, never a route: ignore it so it can
      never render the 404 view (the click handler focuses #main). */
   if (location.hash === '#main' && currentRoute !== null) return;
-  const route = location.hash === '#main' ? '/' : (location.hash.replace(/^#/, '') || '/');
+  const route = location.hash === '#main' ? '/' : ((location.hash.replace(/^#/, '').split('?')[0].replace(/\/$/, '')) || '/');
   /* Live preview navigate-away guard: leaving a running/paused preview
      with a conversation log asks first. Cancelling restores '#/live'
      and keeps the session, its timers and its log untouched. */
@@ -2384,7 +2386,7 @@ function render() {
   }
   currentRoute = route;
   const entry = ROUTES[route];
-  main.innerHTML = entry ? entry.view() : viewNotFound();
+  try { main.innerHTML = entry ? entry.view() : viewNotFound(); } catch { main.innerHTML = '<section class="card"><h1>Something went wrong</h1><p>Your data could not be read. Export or clear local data in Settings.</p><a class="btn" href="#/settings">Open Settings</a></section>'; }
   document.title = entry ? entry.title : 'Page not found — Viswatra AI Twin';
   document.querySelectorAll('nav a').forEach((a) => {
     const active = a.getAttribute('href') === '#' + route;
