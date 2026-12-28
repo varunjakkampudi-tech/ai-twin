@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS orders(
   id TEXT PRIMARY KEY, workspace_id TEXT, user_id TEXT DEFAULT '',
   plan TEXT, amount_inr INTEGER, status TEXT DEFAULT 'paid',
   provider TEXT DEFAULT '', provider_ref TEXT DEFAULT '',
-  invoice_no TEXT UNIQUE, created_at REAL);
+  invoice_no TEXT UNIQUE, created_at REAL,
+  idempotency_key TEXT UNIQUE);
 CREATE TABLE IF NOT EXISTS analytics_events(
   id TEXT PRIMARY KEY, ts REAL, name TEXT, user_id TEXT DEFAULT '',
   workspace_id TEXT DEFAULT '', page TEXT DEFAULT '',
@@ -104,6 +105,10 @@ class AdminConsole:
         self.started_at = started_at or time.time()
         with self.lock:
             self.db.executescript(DDL)
+            cols=[r[1] for r in self.db.execute("PRAGMA table_info(orders)")]
+            if "idempotency_key" not in cols:
+                self.db.execute("ALTER TABLE orders ADD COLUMN idempotency_key TEXT")
+            self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_idem ON orders(idempotency_key) WHERE idempotency_key IS NOT NULL")
             self.db.commit()
 
     # -- helpers ------------------------------------------------------
@@ -348,15 +353,19 @@ class AdminConsole:
 
     # -- orders / invoices ----------------------------------------------
     def create_order(self, workspace_id, plan, amount_inr, provider="",
-                     provider_ref="", user_id="", status="paid"):
+                     provider_ref="", user_id="", status="paid",
+                     idempotency_key=None):
+        if idempotency_key:
+            existing=self._one("SELECT * FROM orders WHERE idempotency_key=?",(idempotency_key,))
+            if existing: return existing
         oid = uuid.uuid4().hex
         invoice_no = "INV-" + datetime.now(timezone.utc).strftime(
             "%Y%m") + "-" + oid[:8].upper()
         with self.lock:
             self.db.execute(
-                "INSERT INTO orders VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO orders VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (oid, workspace_id, user_id, plan, int(amount_inr), status,
-                 provider, str(provider_ref)[:120], invoice_no, time.time()))
+                 provider, str(provider_ref)[:120], invoice_no, time.time(), idempotency_key))
             self.db.commit()
         return self._one("SELECT * FROM orders WHERE id=?", (oid,))
 
@@ -567,6 +576,32 @@ class AdminConsole:
         return 200, {"filename": "ai-twin-logs.json",
                      "content_type": "application/json",
                      "content": json.dumps(rows, indent=2)}
+
+    def billing_reconciliation(self, user):
+        """Durable reconciliation: billing_events vs orders vs subs."""
+        self._audit(user, "billing.reconciliation")
+        events=self._all("SELECT * FROM billing_events ORDER BY created_at")
+        orders=self._all("SELECT * FROM orders ORDER BY created_at")
+        by_key={o.get("idempotency_key"):o for o in orders if o.get("idempotency_key")}
+        missing=[e["idempotency_key"] for e in events if e["idempotency_key"] not in by_key]
+        orphan=[o["id"] for o in orders if o.get("idempotency_key") and o["idempotency_key"] not in {e["idempotency_key"] for e in events}]
+        paid_events=sum(e["amount_inr"] or 0 for e in events if "captured" in e["event"] or "paid" in e["event"] or "completed" in e["event"])
+        paid_orders=sum(o["amount_inr"] or 0 for o in orders if o["status"]=="paid")
+        return 200, {"events":len(events),"orders":len(orders),
+          "missing_orders":missing,"orphan_orders":orphan,
+          "paid_events_inr":paid_events,"paid_orders_inr":paid_orders,
+          "balanced": not missing and not orphan and paid_events==paid_orders}
+
+    def retention_purge(self, user, days=90):
+        """Purge telemetry past retention; audit/billing retained."""
+        self._audit(user, "retention.purge", str(days))
+        days=max(1,min(int(days or 90),3650)); cutoff=time.time()-days*86400
+        counts={}
+        with self.lock:
+            for table,col in (("api_events","ts"),("error_events","ts"),("analytics_events","ts"),("cookie_consents","ts"),("otp_codes","expires_at")):
+                counts[table]=self.db.execute(f"DELETE FROM {table} WHERE {col}<?",(cutoff,)).rowcount
+            self.db.commit()
+        return 200, {"ok":True,"retention_days":days,"purged":counts}
 
     # -- master checklist extras ---------------------------------------
     def alerts(self, user):

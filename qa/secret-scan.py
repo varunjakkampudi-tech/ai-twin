@@ -143,7 +143,30 @@ def self_test():
     return failures
 
 
+def history_scan():
+    """Scan added lines across git history (audit loop enforcement)."""
+    import subprocess
+    out = subprocess.run(["git", "log", "-p", "--no-color", "-U0"],
+                         capture_output=True, text=True, cwd=ROOT)
+    findings = []
+    current = ""
+    for line in out.stdout.splitlines():
+        if line.startswith("+++ b/"):
+            current = line[6:]
+        if line.startswith("+") and not line.startswith("+++"):
+            for name, rule in RULES:
+                if name == "generic-secret-assignment" and "/tests/" in current:
+                    continue  # fixtures; credential-format rules still apply
+                if rule.search(line) and ALLOW_MARKER not in line:
+                    findings.append(f"history: {name}")
+                    break
+    print(f"secret-scan history: {len(findings)} finding(s)")
+    return 1 if findings else 0
+
+
 def main(argv):
+    if "--history" in argv:
+        return history_scan()
     if "--self-test" in argv:
         return 1 if self_test() else 0
     paths = [pathlib.Path(arg) for arg in argv] or tracked_files()

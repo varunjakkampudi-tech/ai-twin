@@ -277,6 +277,8 @@ _SPEC = {
         "/v1/saas/admin/users": {"get": _op("Admin users", "admin")},
         "/v1/saas/admin/system": {"get": _op("Admin system info", "admin")},
         "/v1/saas/admin/alerts": {"get": _op("Admin alerts", "admin")},
+        "/v1/saas/admin/reconciliation": {"get": _op("Billing reconciliation", "admin")},
+        "/v1/saas/admin/retention-purge": {"post": _op("Purge telemetry past retention", "admin", request=_OBJ)},
         "/v1/saas/admin/audit": {"get": _op("Admin audit log", "admin")},
         "/v1/saas/announcements": {"get": _op("Announcements", "none")},
         "/v1/saas/flags": {"get": _op("Feature flags", "none")},
