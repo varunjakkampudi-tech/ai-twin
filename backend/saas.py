@@ -192,6 +192,18 @@ def _idem_key(prefix: str, raw, limit: int = 200) -> str:
     return f"{prefix}:sha256:{_hash(raw)}" if prefix else f"sha256:{_hash(raw)}"
 
 
+def _legacy_idem_key(prefix, raw, length, canonical):
+    """Recognise historic truncated keys without creating new truncations.
+
+    The original suffix cannot be recovered, so an ambiguous match must
+    never produce another charge or side effect. Callers compare payloads.
+    """
+    if not raw:
+        return canonical
+    clipped = str(raw)[:length]
+    return f"{prefix}:{clipped}" if prefix else clipped
+
+
 RESEND_API_URL = "https://api.resend.com/emails"
 
 
@@ -854,11 +866,18 @@ class SaaSService:
         # Keep existing short-key format; hash overlong keys instead of
         # truncating distinct requests to the same idempotency key.
         key = _idem_key(workspace_id, idempotency_key, limit=len(workspace_id)+201)
+        legacy = _legacy_idem_key(workspace_id, idempotency_key, 200, key)
+        kind = str(kind)[:40]
         with self.lock:
             existing = self._one(
-                "SELECT id FROM usage_events WHERE idempotency_key=?", (key,))
+                "SELECT workspace_id,kind,minutes,idempotency_key FROM usage_events WHERE idempotency_key IN (?,?) "
+                "ORDER BY CASE WHEN idempotency_key=? THEN 0 ELSE 1 END LIMIT 1", (key,legacy,key))
             if existing:
+                if (existing["workspace_id"] != workspace_id or existing["kind"] != kind
+                        or float(existing["minutes"]) != minutes):
+                    return 409, {"error": "idempotency key conflict"}
                 return 200, {"ok": True, "deduplicated": True,
+                             "legacy_key_match": existing["idempotency_key"] != key,
                              "usage": self.usage_summary(workspace_id)}
             if self.usage_summary(workspace_id)["remaining_minutes"] < minutes:
                 return 402, {"error": "plan minutes exhausted",
@@ -1059,6 +1078,7 @@ class SaaSService:
         raw_key = str(payload.get("idempotency_key") or payload.get("id")
                or _hash(body.decode("utf-8", "ignore")))
         key = _idem_key(f"{provider}:{workspace_id}", raw_key, limit=300)
+        legacy = _legacy_idem_key(f"{provider}:{workspace_id}", raw_key, 200, key)
         payload_hash = hashlib.sha256(body).hexdigest()
         order = None
         refund_amount = None
@@ -1066,7 +1086,7 @@ class SaaSService:
         activated = False
         requires_review = False
         with self.lock:
-            existing = self._one("SELECT * FROM billing_events WHERE idempotency_key=?", (key,))
+            existing = self._one("SELECT * FROM billing_events WHERE idempotency_key IN (?,?) ORDER BY CASE WHEN idempotency_key=? THEN 0 ELSE 1 END LIMIT 1", (key,legacy,key))
             if existing:
                 if existing["payload_hash"] and existing["payload_hash"] != payload_hash:
                     return 409, {"error": "webhook replay with different payload"}
@@ -1261,8 +1281,9 @@ class SaaSService:
         try: amount_paise=int(amount_paise)
         except (TypeError,ValueError): return 400, {"error":"amount_paise must be a positive integer"}
         key=_idem_key(str(workspace_id), idempotency_key, limit=200)
+        legacy=_legacy_idem_key(workspace_id,idempotency_key,160,key)
         with self.lock:
-            existing=self._one("SELECT * FROM refund_requests WHERE idempotency_key=?",(key,))
+            existing=self._one("SELECT * FROM refund_requests WHERE idempotency_key IN (?,?) ORDER BY CASE WHEN idempotency_key=? THEN 0 ELSE 1 END LIMIT 1",(key,legacy,key))
             if existing:
                 if existing["order_id"]!=order_id or int(existing["amount_paise"])!=amount_paise:
                     return 409, {"error":"idempotency key conflict"}
@@ -1382,9 +1403,10 @@ class SaaSService:
             return 400,{"error":"invalid slot window"}
         ttl=_bounded_int(ttl_seconds,900,60,86400)
         key=_idem_key(workspace_id, idempotency_key, limit=200)
+        legacy=_legacy_idem_key(workspace_id,idempotency_key,160,key)
         self._release_expired_bookings(now)
         with self.lock:
-            existing=self._one("SELECT * FROM bookings WHERE idempotency_key=?",(key,))
+            existing=self._one("SELECT * FROM bookings WHERE idempotency_key IN (?,?) ORDER BY CASE WHEN idempotency_key=? THEN 0 ELSE 1 END LIMIT 1",(key,legacy,key))
             if existing:
                 if (existing["user_id"]!=user["id"] or float(existing["slot_start"])!=start
                         or float(existing["slot_end"])!=end):
@@ -1480,8 +1502,9 @@ class SaaSService:
         if len(json.dumps(payload))>16384:
             return 413,{"error":"payload too large"}
         key=_idem_key("", idempotency_key, limit=200); now=time.time()
+        legacy=_legacy_idem_key("",idempotency_key,200,key)
         with self.lock:
-            ex=self._one("SELECT id,status,kind,payload_json FROM outbox_events WHERE idempotency_key=?",(key,))
+            ex=self._one("SELECT id,status,kind,payload_json FROM outbox_events WHERE idempotency_key IN (?,?) ORDER BY CASE WHEN idempotency_key=? THEN 0 ELSE 1 END LIMIT 1",(key,legacy,key))
             if ex:
                 if ex["kind"]!=kind or json.loads(ex["payload_json"] or "{}")!=payload:
                     return 409,{"error":"idempotency key conflict"}
