@@ -334,7 +334,7 @@ class Outbox16(unittest.TestCase):
         with self.svc.lock:
             self.svc.db.execute(
                 "UPDATE outbox_events SET status='processing',claimed_at=?,"
-                "attempts=1 WHERE id=?", (time.time() - 9999, r["outbox_id"]))
+                "attempts=1,claim_idempotent=1 WHERE id=?", (time.time() - 9999, r["outbox_id"]))
             self.svc.db.commit()
         out = self.svc.process_outbox(lambda k, p: None, max_attempts=5,
                                       idempotent_handler=True)
