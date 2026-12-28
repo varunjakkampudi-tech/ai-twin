@@ -47,3 +47,49 @@ class PostgresIntegrationTests(unittest.TestCase):
             db.rollback()
         finally:
             db.close()
+
+    def test_scoped_application_role_and_cleanup(self):
+        import secrets
+        from urllib.parse import quote, urlsplit, urlunsplit
+        from unittest.mock import patch
+
+        import psycopg
+        from psycopg import sql
+
+        admin_dsn = os.environ["AI_TWIN_TEST_POSTGRES_DSN"]
+        password = secrets.token_urlsafe(24)
+        # This database and these roles are created only in the isolated CI
+        # service. Test real login roles, not SET ROLE from a superuser.
+        with psycopg.connect(admin_dsn, autocommit=True) as bootstrap:
+            bootstrap.execute(sql.SQL("CREATE ROLE ai_twin_ci_service LOGIN NOSUPERUSER BYPASSRLS PASSWORD {}").format(sql.Literal(password)))
+            bootstrap.execute("CREATE ROLE ai_twin_ci_tenant NOLOGIN NOSUPERUSER NOBYPASSRLS")
+            bootstrap.execute("GRANT ai_twin_ci_tenant TO ai_twin_ci_service")
+            bootstrap.execute("CREATE DATABASE ai_twin_scoped_ci OWNER ai_twin_ci_service")
+        parsed = urlsplit(admin_dsn)
+        host = parsed.hostname
+        if parsed.port:
+            host = f"{host}:{parsed.port}"
+        admin_db = urlunsplit((parsed.scheme, parsed.netloc, "/ai_twin_scoped_ci", parsed.query, ""))
+        service_dsn = urlunsplit((parsed.scheme, f"ai_twin_ci_service:{quote(password, safe='')}@{host}", "/ai_twin_scoped_ci", parsed.query, ""))
+        with psycopg.connect(admin_db, autocommit=True) as bootstrap:
+            bootstrap.execute("GRANT USAGE ON SCHEMA public TO ai_twin_ci_tenant")
+            bootstrap.execute("ALTER DEFAULT PRIVILEGES FOR ROLE ai_twin_ci_service IN SCHEMA public GRANT SELECT,INSERT,UPDATE,DELETE ON TABLES TO ai_twin_ci_tenant")
+        with patch.dict(os.environ, {"AI_TWIN_REQUIRE_POSTGRES": "1", "AI_TWIN_PG_TENANT_ROLE": "ai_twin_ci_tenant"}):
+            svc = SaaSService(db_path=service_dsn, expose_otp_for_tests=True)
+            self.addCleanup(svc.db.close)
+            def login(email):
+                _, otp = svc.request_otp(email)
+                _, auth = svc.verify_otp(email, otp["_test_code"])
+                token = auth["token"]
+                return token, svc.list_workspaces(token)[1]["workspaces"][0]["id"]
+            token, wid = login("tenant-a@example.test")
+            _, other = login("tenant-b@example.test")
+            self.assertEqual(svc.handle("GET", ["workspaces", wid, "usage"], {}, token)[0], 200)
+            self.assertEqual(svc.handle("GET", ["workspaces", other, "usage"], {}, token)[0], 403)
+            with svc.lock:
+                with svc.db.tenant_scope("ai_twin_ci_tenant", wid):
+                    self.assertEqual([r[0] for r in svc.db.execute("SELECT id FROM workspaces")], [wid])
+                    svc.db.commit()
+                    self.assertEqual([r[0] for r in svc.db.execute("SELECT id FROM workspaces")], [wid])
+                self.assertEqual(svc.db.execute("SELECT current_user").fetchone()[0], "ai_twin_ci_service")
+                self.assertEqual(svc.db.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0], 2)
