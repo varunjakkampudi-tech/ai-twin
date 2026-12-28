@@ -1424,9 +1424,9 @@ class SaaSService:
             oid=uuid.uuid4().hex
             self.db.execute("INSERT INTO outbox_events(id,kind,payload_json,status,attempts,next_attempt_at,last_error,idempotency_key,created_at,updated_at) VALUES(?,?,?,'pending',0,?,'',?,?,?)",(oid,kind,json.dumps(payload),now,key,now,now)); self.db.commit()
         return 201,{"ok":True,"outbox_id":oid}
-    def process_outbox(self, handler, max_attempts=5, limit=50):
-        """Deliver due events; atomic claim (no duplicate processing),
-        exponential backoff, DLQ after max_attempts, sanitised errors."""
+    def process_outbox(self, handler, max_attempts=5, limit=50, *, idempotent_handler=False):
+        """Deliver due events. Only explicitly idempotent handlers may
+        automatically retry an ambiguous stale claim after a worker crash."""
         now=time.time(); done=failed=dead=0
         max_attempts=_bounded_int(max_attempts,5,1,20)
         claim=uuid.uuid4().hex
@@ -1437,8 +1437,14 @@ class SaaSService:
             # A stale claim means the worker died mid-delivery: that
             # attempt counts, else a crash-looping handler redelivers
             # forever and never reaches the DLQ.
-            dead+=self._one("SELECT COUNT(*) c FROM outbox_events WHERE status='processing' AND claimed_at<? AND attempts+1>=?",(now-stale,max_attempts))["c"]
-            self.db.execute("UPDATE outbox_events SET attempts=attempts+1,status=CASE WHEN attempts+1>=? THEN 'dead' ELSE 'pending' END,claim_token='',claimed_at=NULL,last_error=CASE WHEN attempts+1>=? THEN 'worker died mid-delivery' ELSE last_error END WHERE status='processing' AND claimed_at<?",(max_attempts,max_attempts,now-stale))
+            if idempotent_handler:
+                dead+=self._one("SELECT COUNT(*) c FROM outbox_events WHERE status='processing' AND claimed_at<? AND attempts+1>=?",(now-stale,max_attempts))["c"]
+                self.db.execute("UPDATE outbox_events SET attempts=attempts+1,status=CASE WHEN attempts+1>=? THEN 'dead' ELSE 'pending' END,claim_token='',claimed_at=NULL,last_error=CASE WHEN attempts+1>=? THEN 'worker died mid-delivery' ELSE last_error END WHERE status='processing' AND claimed_at<?",(max_attempts,max_attempts,now-stale))
+            else:
+                # Delivery may already have happened. Do not blindly retry
+                # a non-idempotent side effect. Reconcile before manual retry.
+                cur=self.db.execute("UPDATE outbox_events SET attempts=attempts+1,status='dead',claim_token='',claimed_at=NULL,last_error='delivery outcome unknown; reconcile before retry' WHERE status='processing' AND claimed_at<?",(now-stale,))
+                dead+=cur.rowcount
             ids=[r[0] for r in self.db.execute("SELECT id FROM outbox_events WHERE status IN ('pending','failed') AND next_attempt_at<=? ORDER BY created_at LIMIT ?",(now,_bounded_int(limit,50,1,500)))]
             for oid in ids:
                 # Guarded claim: concurrent worker that already claimed wins;
@@ -1447,6 +1453,13 @@ class SaaSService:
             self.db.commit()
         rows=self._all("SELECT * FROM outbox_events WHERE claim_token=? AND status='processing'",(claim,))
         for row in rows:
+            # Refresh only the currently owned claim before starting a
+            # side effect; a stale/invalidated batch row is never delivered.
+            with self.lock:
+                cur=self.db.execute("UPDATE outbox_events SET claimed_at=? WHERE id=? AND claim_token=? AND status='processing'",(time.time(),row["id"],claim))
+                self.db.commit()
+                if cur.rowcount != 1:
+                    continue
             try:
                 handler(row["kind"], json.loads(row["payload_json"] or "{}"))
             except Exception as exc:
