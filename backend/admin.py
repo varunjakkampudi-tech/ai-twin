@@ -93,6 +93,23 @@ def _int(v,default,lo,hi):
 
 def scrub(text, limit=500):
     return _SECRET_RE.sub("[redacted]", str(text or ""))[:limit]
+def scrub_obj(obj, depth=0):
+    if depth>8: return "[redacted]"
+    if isinstance(obj,dict):
+        return {str(k)[:80]: ("[redacted]" if re.search(r"(?i)(secret|password|api[_-]?key|token|credential)",str(k)) else scrub_obj(v,depth+1)) for k,v in list(obj.items())[:50]}
+    if isinstance(obj,(list,tuple)): return [scrub_obj(v,depth+1) for v in obj[:50]]
+    if isinstance(obj,str): return scrub(obj,500)
+    return obj if isinstance(obj,(int,float,bool)) or obj is None else scrub(obj,200)
+def _valid_date(date):
+    if not date: return True
+    try:
+        from datetime import datetime as _dt
+        return _dt.strptime(str(date),"%Y-%m-%d").strftime("%Y-%m-%d")==str(date)
+    except Exception: return False
+def _day_bounds(date):
+    from datetime import datetime as _dt, timezone as _tz
+    start=_dt.strptime(str(date),"%Y-%m-%d").replace(tzinfo=_tz.utc).timestamp()
+    return start,start+86400
 
 
 def _iso(ts):
@@ -291,6 +308,7 @@ class AdminConsole:
 
     # -- errors ---------------------------------------------------------
     def list_errors(self, user, q="", date="", state=""):
+        if not _valid_date(date): return 400, {"error":"date must be YYYY-MM-DD"}
         self._audit(user, "errors.list", q or date)
         sql = "SELECT * FROM error_events WHERE 1=1"
         args = []
@@ -301,10 +319,9 @@ class AdminConsole:
                     "OR workspace_id=? OR id=?)")
             args += [f"%{_like(q)}%", q, q, q, q]
             sql=sql.replace("message LIKE ?","message LIKE ? ESCAPE '\\'")
-        rows = self._all(sql + " ORDER BY last_seen DESC LIMIT 2000", args)
         if date:
-            rows = [r for r in rows if _day(r["last_seen"]) == date]
-        rows=rows[:200]
+            lo,hi=_day_bounds(date); sql+=" AND last_seen>=? AND last_seen<?"; args += [lo,hi]
+        rows = self._all(sql + " ORDER BY last_seen DESC LIMIT 200", args)
         for r in rows:
             r["date"] = _day(r["last_seen"])
             r["last_seen_iso"] = _iso(r["last_seen"])
@@ -372,7 +389,7 @@ class AdminConsole:
     # -- orders / invoices ----------------------------------------------
     def create_order(self, workspace_id, plan, amount_inr, provider="",
                      provider_ref="", user_id="", status="paid",
-                     idempotency_key=None):
+                     idempotency_key=None, commit=True):
         oid = uuid.uuid4().hex
         invoice_no = "INV-" + datetime.now(timezone.utc).strftime(
             "%Y%m") + "-" + oid[:8].upper()
@@ -385,21 +402,23 @@ class AdminConsole:
                     "INSERT INTO orders VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     (oid, workspace_id, user_id, plan, int(amount_inr), status,
                      provider, str(provider_ref)[:120], invoice_no, time.time(), idempotency_key))
-                self.db.commit()
+                if commit: self.db.commit()
             except Exception:
-                self.db.rollback()
+                if commit: self.db.rollback()
                 if idempotency_key:
                     existing=self._one("SELECT * FROM orders WHERE idempotency_key=?",(idempotency_key,))
                     if existing: return existing
                 raise
         return self._one("SELECT * FROM orders WHERE id=?", (oid,))
 
-    def list_orders(self, user, q=""):
+    def list_orders(self, user, q="", date=""):
         self._audit(user, "orders.list", q)
-        rows = self._all(
-            "SELECT * FROM orders WHERE workspace_id LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\' "
-            "OR invoice_no LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 200",
-            (f"%{_like(q)}%", f"%{_like(q)}%", f"%{_like(q)}%"))
+        if not _valid_date(date): return 400, {"error":"date must be YYYY-MM-DD"}
+        sql="SELECT * FROM orders WHERE (workspace_id LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\' OR invoice_no LIKE ? ESCAPE '\\')"
+        args=[f"%{_like(q)}%",f"%{_like(q)}%",f"%{_like(q)}%"]
+        if date:
+            lo,hi=_day_bounds(date); sql+=" AND created_at>=? AND created_at<?"; args += [lo,hi]
+        rows = self._all(sql+" ORDER BY created_at DESC LIMIT 200", args)
         for r in rows:
             r["date"] = _day(r["created_at"])
         return 200, {"orders": rows,
@@ -505,8 +524,7 @@ class AdminConsole:
             return 400, {"error": "event name required"}
         props = payload.get("props") if isinstance(
             payload.get("props"), dict) else {}
-        props = {str(k)[:40]: scrub(v, 120) for k, v in
-                 list(props.items())[:20]}
+        props = scrub_obj(props)
         with self.lock:
             self.db.execute(
                 "INSERT INTO analytics_events VALUES(?,?,?,?,?,?,?)",
@@ -583,14 +601,13 @@ class AdminConsole:
 
     # -- logs download ------------------------------------------------------
     def logs_download(self, user, fmt="json", date=""):
+        if not _valid_date(date): return 400, {"error":"date must be YYYY-MM-DD"}
         self._audit(user, "logs.download", fmt)
-        rows = self._all(
-            "SELECT ts,method,route,status,latency_ms,user_id,"
-            "workspace_id,client_id,error FROM api_events "
-            "ORDER BY ts DESC LIMIT 20000")
         if date:
-            rows = [r for r in rows if _day(r["ts"]) == date]
-        rows=rows[:5000]
+            lo,hi=_day_bounds(date)
+            rows = self._all("SELECT ts,method,route,status,latency_ms,user_id,workspace_id,client_id,error FROM api_events WHERE ts>=? AND ts<? ORDER BY ts DESC LIMIT 5000",(lo,hi))
+        else:
+            rows = self._all("SELECT ts,method,route,status,latency_ms,user_id,workspace_id,client_id,error FROM api_events ORDER BY ts DESC LIMIT 5000")
         for r in rows:
             r["date"] = _day(r["ts"]); r["time_iso"] = _iso(r["ts"])
             r["error"] = scrub(r["error"], 200)
@@ -719,7 +736,7 @@ class AdminConsole:
 
     def update_order(self, user, order_id, payload):
         status = payload.get("status")
-        if status not in ("paid", "refunded", "failed", "pending"):
+        if status not in ("paid", "refunded", "partially_refunded", "failed", "pending"):
             return 400, {"error": "invalid order status"}
         self._audit(user, "orders.update", order_id)
         with self.lock:

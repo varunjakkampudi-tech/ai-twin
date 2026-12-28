@@ -345,7 +345,7 @@ def route_template(raw_path: str) -> str:
                     "invoice", "tickets", "logs", "support", "events",
                     "consent", "cookies", "announcements",
                     "flags", "users", "system", "alerts", "audit",
-                    "suspend", "restore", "revoke-sessions", "reconciliation", "retention-purge") else "{id}" for x in parts[2:]]
+                    "suspend", "restore", "revoke-sessions", "reconciliation", "retention-purge", "refunds") else "{id}" for x in parts[2:]]
             return "/v1/saas" + ("/" + "/".join(rest) if rest else "")
     return "unmatched"
 
@@ -993,7 +993,13 @@ class BackendApp:
             ) from exc
 
     def _health_snapshot(self) -> dict:
-        return {"status": "ok", "service": "ai-twin-backend",
+        try:
+            with self.saas.lock:
+                self.saas.db.execute("SELECT 1 FROM schema_migrations LIMIT 1").fetchone()
+            db_ok=True
+        except Exception:
+            db_ok=False
+        return {"status": "ok" if db_ok else "degraded", "database_ok": db_ok, "service": "ai-twin-backend",
                 "auth_configured": self.config.auth_configured,
                 "storage_configured": self.store is not None,
                 "livekit_configured": self._mint is not None,
@@ -1271,8 +1277,8 @@ class BackendApp:
             except Exception:
                 db_ok=False
             return (200 if db_ok else 503), {
-                "database_configured": db_ok,
-                "status": "ok",
+                "database_configured": db_ok, "database_ok": db_ok,
+                "status": "ok" if db_ok else "degraded",
                 "service": "ai-twin-backend",
                 "auth_configured": self.config.auth_configured,
                 "agent_credential_configured": bool(
@@ -1314,7 +1320,11 @@ class BackendApp:
                     client = str(headers.get("x-remote-addr") or "anon")
                 identity = "saas:client:" + hashlib.sha256(
                     client.split(",")[0].strip().encode()).hexdigest()[:24]
-            if self._rate_limited(identity):
+            # Dual bucket: rotating tokens from one IP and one token
+            # from rotating IPs are both bounded (evasion resistant).
+            client_ip = str(headers.get("x-remote-addr") or "anon")
+            ip_identity = "saas:ip:" + hashlib.sha256(client_ip.encode()).hexdigest()[:24]
+            if self._rate_limited(identity) or self._rate_limited(ip_identity):
                 return 429, {"error": "rate limit exceeded", "retry_after_seconds": 60}
             parts = [x for x in path.split("/") if x][2:]
             try:
@@ -2735,6 +2745,9 @@ class BackendApp:
         label = payload.get("label") or ""
         if not isinstance(label, str) or len(label) > 100:
             return 400, {"error": "label must be a string (max 100)"}
+        active=[r for r in self.store.list(owner,"issued_tokens") if r.get("role")==role and not r.get("revoked_at") and not self._expired(r.get("expires_at"))]
+        if len(active)>=20:
+            return 429, {"error": "active token quota reached; revoke unused tokens"}
         token_id = uuid.uuid4().hex
         secret = _secrets.token_urlsafe(32)
         prefix = "opt" if role == "operator" else "agt"

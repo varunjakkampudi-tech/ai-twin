@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Rollback backend+agent to previous main SHA. Dry-run by default;
-# --execute requires owner approval (audit loop runbook).
+# Rollback to the last known-good SHA recorded by a healthy deploy.
+# Dry-run by default; --execute requires owner approval.
 set -euo pipefail
 MODE="${1:---dry-run}"
-echo "rollback mode: $MODE (target: previous known-good main SHA)"
-if [ "$MODE" != "--execute" ]; then
-  echo "dry-run only: would redeploy previous SHA via ops/deploy-oracle.sh, restart services, health-check"
-  exit 0
-fi
-echo "execute: redeploying previous SHA"
-bash "$(dirname "$0")/deploy-oracle.sh"
-curl -fsS http://127.0.0.1:18787/health
+APP="${AI_TWIN_APP:-$HOME/ai-twin}"
+KNOWN="$APP/.known-good-sha"
+if [ ! -s "$KNOWN" ]; then echo "rollback refused: no known-good SHA recorded" >&2; exit 1; fi
+SHA="$(tr -cd '0-9a-f' < "$KNOWN")"
+if [ "${#SHA}" -lt 7 ]; then echo "rollback refused: invalid known-good SHA" >&2; exit 1; fi
+echo "rollback mode: $MODE target known-good: $SHA"
+if [ "$MODE" != "--execute" ]; then echo "dry-run only: would redeploy $SHA, restart, health-check"; exit 0; fi
+AI_TWIN_REF="$SHA" bash "$(dirname "$0")/deploy-oracle.sh"
+curl -fsS -m 10 http://127.0.0.1:18787/health

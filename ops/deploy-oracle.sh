@@ -7,6 +7,7 @@ set -euo pipefail
 
 REPO_URL="${AI_TWIN_REPO_URL:-https://github.com/varunjakkampudi-tech/ai-twin.git}"
 BRANCH="${AI_TWIN_BRANCH:-main}"
+REF="${AI_TWIN_REF:-}"
 SRC="${AI_TWIN_SRC:-$HOME/ai-twin-src}"
 APP="${AI_TWIN_APP:-$HOME/ai-twin}"
 HEALTH_URL="${AI_TWIN_HEALTH_URL:-http://127.0.0.1:18787/health}"
@@ -21,8 +22,13 @@ if [ ! -d "$SRC/.git" ]; then
 else
   log "fetching $BRANCH in $SRC"
   if [ "$DRY_RUN" = 0 ]; then
-    git -C "$SRC" fetch --depth 1 origin "$BRANCH"
-    git -C "$SRC" checkout -B "$BRANCH" "origin/$BRANCH"
+    if [ -n "$REF" ]; then
+      git -C "$SRC" fetch --depth 1 origin "$REF"
+      git -C "$SRC" checkout --detach FETCH_HEAD
+    else
+      git -C "$SRC" fetch --depth 1 origin "$BRANCH"
+      git -C "$SRC" checkout -B "$BRANCH" "origin/$BRANCH"
+    fi
   fi
 fi
 [ "$DRY_RUN" = 0 ] && log "deploying commit $(git -C "$SRC" rev-parse --short HEAD)"
@@ -51,4 +57,6 @@ systemctl --user is-active ai-twin-backend ai-twin-agent
 log "health check $HEALTH_URL"
 curl -fsS -m 10 "$HEALTH_URL"
 echo
-log "deploy complete"
+# Only a healthy deploy becomes the rollback target.
+git -C "$SRC" rev-parse HEAD > "$APP/.known-good-sha"
+log "deploy complete; known-good $(cat "$APP/.known-good-sha")"
