@@ -34,6 +34,8 @@ class SaaSTests(unittest.TestCase):
     def test_invite_rbac_and_tenant_isolation(self):
         owner = login(self.svc, "owner@example.com")
         wid = self.svc.list_workspaces(owner)[1]["workspaces"][0]["id"]
+        with self.svc.lock:
+            self.svc.db.execute("UPDATE workspaces SET plan='starter' WHERE id=?",(wid,)); self.svc.db.commit()
         _, invite = self.svc.invite(owner, wid, "mem@example.com", "member")
         member = login(self.svc, "mem@example.com")
         self.assertEqual(
@@ -73,6 +75,11 @@ class SaaSTests(unittest.TestCase):
         sig = hmac.new(b"whsec", body, hashlib.sha256).hexdigest()
         self.assertEqual(self.svc.billing_webhook(
             "razorpay", body, "bad", payload)[0], 401)
+        import time as _t
+        with self.svc.lock:
+            self.svc.db.execute("INSERT OR REPLACE INTO checkout_orders VALUES(?,?,?,?,?,'pending',?,?,NULL)",
+                ("pay_1",wid,"starter","razorpay",gst_breakdown("starter")["amount_paise"],_t.time(),_t.time()+3600))
+            self.svc.db.commit()
         self.assertEqual(self.svc.billing_webhook(
             "razorpay", body, sig, payload)[0], 200)
         self.assertEqual(self.svc.usage_summary(wid)["included_minutes"],

@@ -13,6 +13,16 @@ from backend.saas import RazorpayProvider, SaaSService, StripeProvider
 
 
 def signed(svc, payload, secret=b"whsec"):
+    # Seed the checkout order a real checkout would have created.
+    ref = payload.get("order_id") or payload.get("provider_ref")
+    if ref and payload.get("workspace_id") and payload.get("plan") in ("starter","pro","team"):
+        from backend.saas import gst_breakdown
+        import time as _t
+        with svc.lock:
+            _st='paid' if 'refund' in str(payload.get('event','')) else 'pending'
+            svc.db.execute("INSERT OR REPLACE INTO checkout_orders VALUES(?,?,?,?,?,?,?,?,?)",
+                (ref,payload["workspace_id"],payload["plan"],"razorpay",gst_breakdown(payload["plan"])["amount_paise"],_st,_t.time(),_t.time()+3600,_t.time()))
+            svc.db.commit()
     body = json.dumps(payload).encode()
     sig = hmac.new(secret, body, hashlib.sha256).hexdigest()
     return svc.billing_webhook("razorpay", body, sig, payload)

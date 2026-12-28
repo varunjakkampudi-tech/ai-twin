@@ -113,7 +113,16 @@ const IMPORT_ITEM_VALIDATORS = {
     : null
 };
 
+function hasDangerousNested(value, depth) {
+  if (depth > 8) return true;
+  if (Array.isArray(value)) return value.some((v) => hasDangerousNested(v, depth + 1));
+  if (isPlainObject(value)) return Object.entries(value).some(([k, v]) =>
+    ['__proto__','constructor','prototype'].includes(k) ||
+    /pass|secret|token|credential|api[-_]?key/i.test(k) || hasDangerousNested(v, depth + 1));
+  return typeof value === 'string' && /(bearer\s+\S+|re_[A-Za-z0-9_\-]{8,}|sk-[A-Za-z0-9_\-]{8,})/.test(value);
+}
 function validateImportData(parsed) {
+  if (hasDangerousNested(parsed, 0)) return { ok: false, reason: 'the file contains fields that must never be stored here' };
   const fail = (reason) => ({ ok: false, reason });
   if (!isPlainObject(parsed) || !hasExactKeys(parsed, ['app', 'version', 'exportedAt', 'data'])) {
     return fail('this is not an AI Twin export file');

@@ -1663,6 +1663,76 @@
         }
       }
     },
+    "/v1/saas/workspaces/{id}/refunds": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "get": {
+        "summary": "List refund requests",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      },
+      "post": {
+        "summary": "Request refund (idempotent, capped)",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/saas/admin/refunds": {
+      "get": {
+        "summary": "Admin refund queue",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
     "/v1/saas/billing/webhook/{id}": {
       "parameters": [
         {
