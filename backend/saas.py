@@ -1042,6 +1042,13 @@ class SaaSService:
         is_refund = event_l in self._REFUND_EVENTS or "refund" in event_l
         if is_failure or is_refund:
             is_success = False
+        if is_refund and event_l == "charge.refunded" and not amount_cumulative:
+            return 400, {"error": "charge refund requires cumulative amount_refunded"}
+        if is_refund and provider == "stripe" and not amount_cumulative:
+            # Stripe charge.refunded totals are authoritative. Individual
+            # notifications can overlap an aggregate and must not be added
+            # to it as a second independent refund.
+            return 200, {"ok": True, "ignored": True, "event": event}
         if not event or not (is_success or is_failure or is_refund):
             return 200, {"ok": True, "ignored": True, "event": event}
         if plan not in PLANS or plan == "trial" or not workspace_id:
@@ -1082,6 +1089,7 @@ class SaaSService:
         payload_hash = hashlib.sha256(body).hexdigest()
         order = None
         refund_amount = None
+        refund_ledger_key = None
         period_end = time.time() + 30 * 86400
         activated = False
         requires_review = False
@@ -1117,11 +1125,16 @@ class SaaSService:
                 else:
                     if checkout["status"] not in ("paid", "partially_refunded", "refunded"):
                         return 409, {"error": "refund for unpaid order"}
-                    # Same provider refund already recorded via the manual
-                    # workflow: this webhook is its confirmation, not a
-                    # second refund.
-                    if self._one("SELECT id FROM refund_requests WHERE provider_ref=? AND status='processed'", (provider_ref,)):
-                        return 200, {"ok": True, "deduplicated": True}
+                    # Individual refund IDs and cumulative charge totals are
+                    # different identities. A charge can emit multiple
+                    # increasing amount_refunded events with the same ID.
+                    if not amount_cumulative:
+                        refund_ledger_key = _idem_key(f"refund:{provider}", provider_ref, limit=300)
+                        prior = self._one("SELECT checkout_ref,amount_paise FROM checkout_refund_ledger WHERE idempotency_key=?", (refund_ledger_key,))
+                        if prior:
+                            if prior["checkout_ref"] != match_ref or int(prior["amount_paise"]) != amount_paise:
+                                return 409, {"error": "refund reference conflict"}
+                            return 200, {"ok": True, "deduplicated": True}
                     ledger = self._one(
                         "SELECT COALESCE(SUM(amount_paise),0) s FROM checkout_refund_ledger WHERE checkout_ref=?",
                         (match_ref,))
@@ -1130,10 +1143,15 @@ class SaaSService:
                         # Pre-ledger refund: amount unknown, fail closed
                         # rather than risk refunding more than was paid.
                         return 409, {"error": "refund already recorded; reconcile manually"}
-                    if amount_paise is None:
-                        refund_amount = expected["amount_paise"] - already
-                    elif amount_cumulative:
+                    if amount_cumulative:
+                        if amount_paise <= already:
+                            # A delayed or repeated cumulative notification is
+                            # already reflected in our monotonically increasing
+                            # checkout ledger.
+                            return 200, {"ok": True, "deduplicated": True}
                         refund_amount = amount_paise - already
+                        refund_ledger_key = _idem_key(
+                            f"refund-cumulative:{provider}:{match_ref}", str(amount_paise), limit=300)
                     else:
                         refund_amount = amount_paise
                     if refund_amount <= 0 or already + refund_amount > expected["amount_paise"]:
@@ -1157,14 +1175,17 @@ class SaaSService:
                     "SELECT o.* FROM orders o JOIN billing_events b "
                     "ON b.idempotency_key=o.idempotency_key "
                     "WHERE b.provider_ref=? AND o.workspace_id=? "
-                    "AND o.status IN ('paid','partially_refunded')",
+                    "AND o.status IN ('paid','partially_refunded') AND LOWER(b.event) NOT LIKE '%refund%'",
                     (match_ref, workspace_id))
                 if admin_order is None:
                     cands = self._all(
-                        "SELECT * FROM orders WHERE workspace_id=? AND plan=? "
-                        "AND provider=? AND status IN ('paid','partially_refunded')",
+                        "SELECT o.* FROM orders o WHERE o.workspace_id=? AND o.plan=? "
+                        "AND o.provider=? AND o.status IN ('paid','partially_refunded') "
+                        "AND NOT EXISTS (SELECT 1 FROM billing_events b WHERE b.idempotency_key=o.idempotency_key AND LOWER(b.event) LIKE '%refund%')",
                         (workspace_id, plan, provider))
                     admin_order = cands[0] if len(cands) == 1 else None
+                if admin_order is None:
+                    return 409, {"error": "refund purchase cannot be uniquely reconciled"}
             try:
                 self.db.execute("BEGIN IMMEDIATE")
                 event_amount = (expected["amount_ex_gst_inr"] if is_success else
@@ -1206,7 +1227,7 @@ class SaaSService:
                     self.db.execute(
                         "INSERT OR IGNORE INTO checkout_refund_ledger VALUES(?,?,?,?)",
                         (match_ref, refund_amount,
-                         _idem_key(f"refund:{provider}", provider_ref, limit=300),
+                         refund_ledger_key,
                          time.time()))
                     if admin_order is not None:
                         now = time.time()
@@ -1214,7 +1235,7 @@ class SaaSService:
                             "INSERT OR IGNORE INTO refund_requests(id,workspace_id,order_id,amount_paise,reason,status,idempotency_key,created_at,updated_at,failure_reason,provider_ref) "
                             "VALUES(?,?,?,?,?,'processed',?,?,?,'',?)",
                             (uuid.uuid4().hex, workspace_id, admin_order["id"],
-                             refund_amount, "provider webhook",
+                             refund_amount, "provider cumulative webhook" if amount_cumulative else "provider webhook",
                              _idem_key("webhook", key, limit=300), now, now,
                              provider_ref))
                         self.db.execute("UPDATE orders SET status=? WHERE id=?",
@@ -1289,8 +1310,9 @@ class SaaSService:
                     return 409, {"error":"idempotency key conflict"}
                 return 200, {"ok":True,"deduplicated":True,"refund":existing}
             order=self._one("SELECT * FROM orders WHERE id=? AND workspace_id=?",(order_id,workspace_id))
-            if not order or order["status"] not in ("paid","partially_refunded"):
-                return 409, {"error":"only a paid order can be refunded"}
+            if (not order or order["status"] not in ("paid","partially_refunded")
+                    or self._one("SELECT id FROM billing_events WHERE idempotency_key=? AND LOWER(event) LIKE '%refund%'", (order["idempotency_key"],))):
+                return 409, {"error":"only an original paid purchase can be refunded"}
             paid_paise=int(round((order["amount_inr"]*1.18)*100))
             used=self._one("SELECT COALESCE(SUM(amount_paise),0) s FROM refund_requests WHERE order_id=? AND status IN ('requested','approved','processed')",(order_id,))
             if amount_paise<=0 or amount_paise>paid_paise-int(used["s"] if used else 0):
@@ -1320,13 +1342,20 @@ class SaaSService:
                 if clash: return 409, {"error":"provider_ref already used for another processed refund"}
             if action in ("retry","process"):
                 order0=self._one("SELECT * FROM orders WHERE id=?",(row["order_id"],))
-                if not order0 or order0["status"] not in ("paid","partially_refunded"):
+                if (not order0 or order0["status"] not in ("paid","partially_refunded")
+                        or self._one("SELECT id FROM billing_events WHERE idempotency_key=? AND LOWER(event) LIKE '%refund%'", (order0["idempotency_key"],))):
                     return 409, {"error":"order no longer refundable"}
                 paid0=int(round((order0["amount_inr"]*1.18)*100))
                 others=self._one("SELECT COALESCE(SUM(amount_paise),0) s FROM refund_requests WHERE order_id=? AND id!=? AND status IN ('requested','approved','processed')",(row["order_id"],refund_id))
                 if int(row["amount_paise"])>paid0-int(others["s"] if others else 0):
                     return 409, {"error":"refund exceeds remaining paid amount"}
                 if action=="process":
+                    # A cumulative notification does not identify each refund.
+                    # Avoid counting a verified individual Stripe refund on top
+                    # of an already-recorded aggregate without reconciliation.
+                    if order0["provider"] == "stripe" and self._one(
+                        "SELECT id FROM refund_requests WHERE order_id=? AND status='processed' AND (reason='provider cumulative webhook' OR (reason='provider webhook' AND SUBSTR(provider_ref,1,3)='ch_')) LIMIT 1", (row["order_id"],)):
+                        return 409, {"error":"cumulative Stripe refunds must be reconciled by signed charge totals"}
                     provider = self.billing.get(order0["provider"])
                     try:
                         confirmed = bool(provider and provider.verify_refund(
