@@ -436,6 +436,9 @@ class SaaSService:
         pg_url = db_path if str(db_path).startswith(("postgres://","postgresql://")) else os.environ.get("DATABASE_URL","")
         if os.environ.get("AI_TWIN_REQUIRE_POSTGRES") == "1" and not pg_url.startswith(("postgres://","postgresql://")):
             raise RuntimeError("Postgres required (AI_TWIN_REQUIRE_POSTGRES=1) but no Postgres DATABASE_URL configured")
+        self._pg_tenant_role = os.environ.get("AI_TWIN_PG_TENANT_ROLE", "").strip()
+        if os.environ.get("AI_TWIN_REQUIRE_POSTGRES") == "1" and not self._pg_tenant_role:
+            raise RuntimeError("AI_TWIN_PG_TENANT_ROLE required for production PostgreSQL")
         if pg_url.startswith(("postgres://","postgresql://")):
             try:
                 from .postgres import PostgresConnection
@@ -443,6 +446,8 @@ class SaaSService:
                 from postgres import PostgresConnection
             self.database_engine = "postgres"
             self.db = PostgresConnection(pg_url)
+            if self._pg_tenant_role:
+                self.db.validate_tenant_role(self._pg_tenant_role)
         else:
             self.database_engine = "sqlite"
             self.db = sqlite3.connect(db_path, check_same_thread=False)
@@ -488,6 +493,11 @@ class SaaSService:
             except Exception:
                 self.db.rollback()
                 raise
+
+        if self.database_engine == "postgres" and self._pg_tenant_role:
+            with self.lock:
+                self.db.executescript(POSTGRES_RLS_DDL)
+                self.db.commit()
 
     # -- helpers ------------------------------------------------------
     def _one(self, sql, args=()):
@@ -1838,6 +1848,19 @@ class SaaSService:
     def handle(self, method, parts, payload, token="", headers=None,
                raw_body=b""):
         """parts after /v1/saas"""
+        if self.database_engine == "postgres" and self._pg_tenant_role:
+            with self.lock:
+                # Global authentication, admin, webhook and the global
+                # reservation conflict check require the service identity.
+                # Workspace-specific reads/writes use the tenant role.
+                if (len(parts) >= 3 and parts[0] == "workspaces"
+                        and not (parts[2:] == ["bookings"] and method == "POST")):
+                    with self.db.tenant_scope(self._pg_tenant_role, parts[1]):
+                        return self._handle_request(method, parts, payload, token, headers, raw_body)
+                return self._handle_request(method, parts, payload, token, headers, raw_body)
+        return self._handle_request(method, parts, payload, token, headers, raw_body)
+
+    def _handle_request(self, method, parts, payload, token="", headers=None, raw_body=b""):
         p = payload or {}
         if parts == ["auth", "otp"] and method == "POST":
             return self.request_otp(p.get("email"), (headers or {}).get("x-remote-addr",""))
