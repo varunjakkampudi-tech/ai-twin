@@ -73,7 +73,7 @@ MIGRATIONS = [
       current_period_end REAL);
     CREATE TABLE IF NOT EXISTS billing_events(
       id TEXT PRIMARY KEY, workspace_id TEXT, provider TEXT, event TEXT,
-      amount_inr INTEGER, idempotency_key TEXT UNIQUE, created_at REAL);
+      amount_inr REAL, idempotency_key TEXT UNIQUE, created_at REAL);
     CREATE TABLE IF NOT EXISTS privacy_settings(
       user_id TEXT PRIMARY KEY, settings_json TEXT DEFAULT '{}');
     CREATE TABLE IF NOT EXISTS schema_migrations(
@@ -468,6 +468,12 @@ class SaaSService:
                     "INSERT OR IGNORE INTO schema_migrations VALUES(?,?)",
                     (version, time.time()))
             self.db.commit()
+        if self.database_engine == "postgres":
+            with self.lock:
+                col = self._one("SELECT data_type FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='billing_events' AND column_name='amount_inr'")
+                if col and col["data_type"] == "integer":
+                    self.db.execute("ALTER TABLE billing_events ALTER COLUMN amount_inr TYPE DOUBLE PRECISION")
+                self.db.commit()
         self.admin = AdminConsole(self.db, self.lock,
                                   admin_emails=admin_emails,
                                   health_provider=health_provider)
@@ -1020,6 +1026,8 @@ class SaaSService:
         expected = gst_breakdown(plan)
         if is_success and amount_paise is None and amount_inr is None:
             return 400, {"error": "amount required for paid event"}
+        if is_refund and amount_paise is None:
+            return 400, {"error": "refund amount in paise required"}
         if (is_success or is_refund) and not provider_ref:
             return 400, {"error": "provider reference required"}
         if amount_paise is not None:
