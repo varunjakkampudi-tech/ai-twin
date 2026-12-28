@@ -256,6 +256,8 @@ _SPEC = {
             "post": _op("Record usage minutes (finite, period-scoped)", "operator", request=_OBJ)},
         "/v1/saas/workspaces/{id}/checkout": {"parameters": [_ID], "post": _op("Create real Razorpay/Stripe checkout (ex-GST + GST)", "owner", request=_OBJ)},
         "/v1/saas/workspaces/{id}/analytics": {"parameters": [_ID], "get": _op("Workspace analytics", "admin")},
+        "/v1/saas/workspaces/{id}/refunds": {"parameters": [_ID], "get": _op("List refund requests", "admin"), "post": _op("Request refund (idempotent, capped)", "admin", request=_OBJ)},
+        "/v1/saas/admin/refunds": {"get": _op("Admin refund queue", "admin")},
         "/v1/saas/billing/webhook/{id}": {"parameters": [_ID], "post": _op("Payment webhook; failed/refunded never activates", "none", request=_OBJ)},
         "/v1/saas/privacy": {"get": _op("Privacy settings", "member"), "post": _op("Update privacy", "member", request=_OBJ)},
         "/v1/saas/export": {"get": _op("Export all account data", "member")},

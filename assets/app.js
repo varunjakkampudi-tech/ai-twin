@@ -95,8 +95,11 @@ function normalizeBackendUrl(raw) {
   if (!value) return '';
   let parsed;
   try { parsed = new URL(value); } catch { return null; }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
-  return value;
+  const local = ['localhost','127.0.0.1','[::1]'].includes(parsed.hostname);
+  if (parsed.username || parsed.password || parsed.hash) return null;
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && local)) return null;
+  if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|0\.)/.test(parsed.hostname)) return null;
+  return parsed.origin + parsed.pathname.replace(/\/+$/, '');
 }
 async function backendFetch(path, options) {
   const { url, token } = backendConfig();
@@ -2227,6 +2230,9 @@ function bindSettings() {
     const file = importInput.files && importInput.files[0];
     if (!file) return;
     try {
+      if (!/\.json$/i.test(file.name) || (file.type && !/json/i.test(file.type))) {
+        say('Import failed — choose a JSON export file. Nothing was changed.'); return;
+      }
       if (file.size > IMPORT_LIMITS.fileBytes) {
         say('Import failed — the file is too large. Nothing was changed.');
         return;
@@ -2739,6 +2745,7 @@ menuButton.addEventListener('click', () => {
   const open = nav.classList.toggle('open');
   menuButton.setAttribute('aria-expanded', String(open));
   menuButton.setAttribute('aria-label', open ? 'Close menu' : 'Open menu');
+  if (open) nav.querySelector('a')?.focus();
 });
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') closeMenu(true);

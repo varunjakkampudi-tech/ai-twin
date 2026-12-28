@@ -22,7 +22,7 @@ class BillingTests(unittest.TestCase):
         o1 = svc.admin.create_order(wid, "pro", 9999, idempotency_key="k1")
         o2 = svc.admin.create_order(wid, "pro", 9999, idempotency_key="k1")
         self.assertEqual(o1["id"], o2["id"])
-        svc.db.execute("INSERT INTO billing_events VALUES('e1',?,'razorpay','payment.captured',9999,'k1',0)", (wid,))
+        svc.db.execute("INSERT INTO billing_events(id,workspace_id,provider,event,amount_inr,idempotency_key,created_at) VALUES('e1',?,'razorpay','payment.captured',9999,'k1',0)", (wid,))
         svc.db.commit()
         admin = {"email": "varun.jakkampudi14@gmail.com"}
         status, out = svc.admin.billing_reconciliation(admin)
