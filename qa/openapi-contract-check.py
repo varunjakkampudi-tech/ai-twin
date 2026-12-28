@@ -9,7 +9,7 @@ Fails when:
   the dispatch source (documented but not implemented), or
 - a documented operation lacks summary / responses / x-required-role.
 
-Routes are derived from the dispatch literals in backend/app.py
+Routes are derived from the dispatch literals in backend/app.py and backend/saas.py
 (``resource == "x"``, ``resource in (...)``, ``parts[3] == "y"``) rather
 than a hand-maintained list, so adding a route without documenting it
 fails here in the same change.
@@ -63,6 +63,10 @@ def main():
     failures = []
     warnings = []
     app_source = (ROOT / "backend" / "app.py").read_text(encoding="utf-8")
+    saas_source = (ROOT / "backend" / "saas.py").read_text(encoding="utf-8")
+    transport_source = (ROOT / "backend" / "http_transport.py").read_text(encoding="utf-8")
+    # SaaS routes are dispatched in SaaSService, not the bridge. Keep the
+    # moved HTTP route-template resource/sub-route checks as well.
     checked_in = json.loads(
         (ROOT / "backend" / "openapi.json").read_text(encoding="utf-8"))
     built = load_spec_builder()()
@@ -90,13 +94,16 @@ def main():
         # appear as a dispatch literal in backend/app.py.
         segments = [seg for seg in path.split("/")
                     if seg and not seg.startswith("{")]
-        if segments and f'"{segments[-1]}"' not in app_source \
-                and f"'{segments[-1]}'" not in app_source:
+        dispatch_source = (saas_source if path.startswith("/v1/saas/") else app_source)
+        # Health uses a full literal path rather than split segments.
+        if segments and not any(literal in dispatch_source for literal in (
+                f'"{segments[-1]}"', f"'{segments[-1]}'",
+                f'"{path}"', f"'{path}'")):
             failures.append(
                 f"{path}: documented but segment {segments[-1]!r} never "
-                "appears in backend/app.py dispatch")
+                "appears in backend dispatch")
 
-    resources, subroutes = dispatched_routes(app_source)
+    resources, subroutes = dispatched_routes(app_source + "\n" + transport_source)
     for resource in sorted(resources):
         prefix = f"/v1/{resource}"
         if not any(path == prefix or path.startswith(prefix + "/")

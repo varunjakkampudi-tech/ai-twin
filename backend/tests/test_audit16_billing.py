@@ -66,6 +66,53 @@ class Billing16(unittest.TestCase):
             "SELECT status FROM checkout_orders WHERE provider_ref=?",
             (ref,))["status"]
 
+    def test_legacy_truncated_usage_replay_never_charges_twice(self):
+        raw = "u" * 250
+        self.assertEqual(self.svc.record_usage(self.tok, self.wid, 2,
+                                              idempotency_key=raw)[0], 201)
+        self.svc.db.execute("UPDATE usage_events SET idempotency_key=?",
+                            (self.wid + ":" + raw[:200],))
+        self.svc.db.commit()
+        status, result = self.svc.record_usage(self.tok, self.wid, 2,
+                                               idempotency_key=raw)
+        self.assertEqual(status, 200)
+        self.assertTrue(result["legacy_key_match"])
+        self.assertEqual(self.svc.record_usage(self.tok, self.wid, 3,
+                                              idempotency_key=raw)[0], 409)
+        self.assertEqual(self.svc._one("SELECT SUM(minutes) n FROM usage_events")["n"], 2)
+
+    def test_mixed_webhook_manual_full_refund_revokes_entitlement(self):
+        from unittest.mock import patch
+        order = self.pay()
+        self.assertEqual(self.refund_hook(AMT // 2, "r1")[0], 200)
+        admin_tok, _ = login(self.svc, "admin@example.com")
+        admin = self.svc._user(admin_tok)
+        status, result = self.svc.request_refund(
+            self.tok, self.wid, order["id"], AMT - AMT // 2, idempotency_key="mixed")
+        self.assertEqual(status, 201, result)
+        rid = result["refund"]["id"]
+        self.assertEqual(self.svc.decide_refund(admin, rid, "approve")[0], 200)
+        with patch.object(self.svc.billing["razorpay"], "verify_refund", return_value=True):
+            self.assertEqual(self.svc.decide_refund(
+                admin, rid, "process", provider_ref="rf_mixed")[0], 200)
+        self.assertEqual(self.checkout_status(), "refunded")
+        self.assertEqual(self.svc.usage_summary(self.wid)["plan"], "trial")
+        self.assertEqual(self.sub()["status"], "refunded")
+
+    def test_same_charge_cumulative_updates_and_stale_replays(self):
+        self.pay()
+        for eid, total in (("r1", AMT // 2), ("r2", AMT),
+                           ("r3", AMT // 2), ("r4", AMT)):
+            status, result = self.hook({
+                "event": "charge.refunded", "workspace_id": self.wid,
+                "plan": "starter", "order_id": "order1", "provider_ref": "ch_same",
+                "amount": AMT, "amount_refunded": total, "currency": "INR", "id": eid})
+            self.assertEqual(status, 200, result)
+        self.assertEqual(self.checkout_status(), "refunded")
+        self.assertEqual(self.svc._one(
+            "SELECT SUM(amount_paise) n FROM checkout_refund_ledger")["n"], AMT)
+        self.assertEqual(len(self.svc._all("SELECT * FROM checkout_refund_ledger")), 2)
+
     # -- late / out-of-order failure ------------------------------------
     def test_failed_upgrade_does_not_past_due_paid_plan(self):
         self.pay()
@@ -291,6 +338,32 @@ class Outbox16(unittest.TestCase):
     def setUp(self):
         self.svc = SaaSService(expose_otp_for_tests=True)
 
+    def test_legacy_outbox_key_replay_and_payload_conflict(self):
+        raw = "k" * 250
+        self.assertEqual(self.svc.enqueue_outbox("mail", {"x": 1}, raw)[0], 201)
+        self.svc.db.execute("UPDATE outbox_events SET idempotency_key=?", (raw[:200],))
+        self.svc.db.commit()
+        self.assertEqual(self.svc.enqueue_outbox("mail", {"x": 1}, raw)[0], 200)
+        self.assertEqual(self.svc.enqueue_outbox("mail", {"x": 2}, raw)[0], 409)
+        self.assertEqual(len(self.svc._all("SELECT * FROM outbox_events")), 1)
+
+    def test_stale_nonidempotent_claim_cannot_report_delivery(self):
+        _, result = self.svc.enqueue_outbox("mail", {}, "lost-claim")
+        oid = result["outbox_id"]
+        def handler(kind, payload):
+            with self.svc.lock:
+                self.svc.db.execute("UPDATE outbox_events SET claimed_at=? WHERE id=?",
+                                    (time.time() - 9999, oid))
+                self.svc.db.commit()
+            reaped = self.svc.process_outbox(
+                lambda k, p: self.fail("ambiguous delivery replayed"), idempotent_handler=True)
+            self.assertEqual(reaped["dead"], 1)
+        result = self.svc.process_outbox(handler)
+        self.assertEqual(result["delivered"], 0)
+        self.assertEqual(result["lost_claim"], 1)
+        self.assertEqual(self.svc._one(
+            "SELECT status FROM outbox_events WHERE id=?", (oid,))["status"], "dead")
+
     def test_invalid_payloads_fail_cleanly(self):
         self.assertEqual(self.svc.enqueue_outbox("mail", {"x": {1, 2}})[0],
                          400)
@@ -334,7 +407,7 @@ class Outbox16(unittest.TestCase):
         with self.svc.lock:
             self.svc.db.execute(
                 "UPDATE outbox_events SET status='processing',claimed_at=?,"
-                "attempts=1 WHERE id=?", (time.time() - 9999, r["outbox_id"]))
+                "attempts=1,claim_idempotent=1 WHERE id=?", (time.time() - 9999, r["outbox_id"]))
             self.svc.db.commit()
         out = self.svc.process_outbox(lambda k, p: None, max_attempts=5,
                                       idempotent_handler=True)

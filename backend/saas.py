@@ -27,10 +27,10 @@ import urllib.parse
 import urllib.request
 import uuid
 try:
-    from .admin import AdminConsole
+    from .admin import AdminConsole, DDL as ADMIN_DDL
     from .email_templates import render as render_email
 except ImportError:
-    from admin import AdminConsole
+    from admin import AdminConsole, DDL as ADMIN_DDL
     from email_templates import render as render_email
 
 try:
@@ -160,6 +160,38 @@ DROP POLICY IF EXISTS tenant_isolation ON bookings;
 CREATE POLICY tenant_isolation ON bookings USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
 DROP POLICY IF EXISTS tenant_isolation ON feedback;
 CREATE POLICY tenant_isolation ON feedback USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE orders FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON orders;
+CREATE POLICY tenant_isolation ON orders USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+ALTER TABLE invites ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invites FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON invites;
+CREATE POLICY tenant_isolation ON invites USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+ALTER TABLE api_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE api_events FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON api_events;
+CREATE POLICY tenant_isolation ON api_events USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+ALTER TABLE error_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE error_events FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON error_events;
+CREATE POLICY tenant_isolation ON error_events USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+ALTER TABLE support_tickets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE support_tickets FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON support_tickets;
+CREATE POLICY tenant_isolation ON support_tickets USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+ALTER TABLE analytics_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE analytics_events FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON analytics_events;
+CREATE POLICY tenant_isolation ON analytics_events USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+ALTER TABLE ticket_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ticket_messages FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON ticket_messages;
+CREATE POLICY tenant_isolation ON ticket_messages USING (EXISTS (SELECT 1 FROM support_tickets t WHERE t.id = ticket_messages.ticket_id AND t.workspace_id = nullif(current_setting('app.workspace_id', true), ''))) WITH CHECK (EXISTS (SELECT 1 FROM support_tickets t WHERE t.id = ticket_messages.ticket_id AND t.workspace_id = nullif(current_setting('app.workspace_id', true), '')));
+ALTER TABLE checkout_refund_ledger ENABLE ROW LEVEL SECURITY;
+ALTER TABLE checkout_refund_ledger FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON checkout_refund_ledger;
+CREATE POLICY tenant_isolation ON checkout_refund_ledger USING (EXISTS (SELECT 1 FROM checkout_orders c WHERE c.provider_ref = checkout_refund_ledger.checkout_ref AND c.workspace_id = nullif(current_setting('app.workspace_id', true), ''))) WITH CHECK (EXISTS (SELECT 1 FROM checkout_orders c WHERE c.provider_ref = checkout_refund_ledger.checkout_ref AND c.workspace_id = nullif(current_setting('app.workspace_id', true), '')));
 """
 MIGRATIONS.append((4, """
     ALTER TABLE outbox_events ADD COLUMN claimed_at REAL;
@@ -174,7 +206,10 @@ MIGRATIONS.append((5, """
     CREATE INDEX IF NOT EXISTS idx_refund_ledger_checkout
       ON checkout_refund_ledger(checkout_ref);
     """))
-POSTGRES_DDL = "\n".join(d.replace("REAL", "DOUBLE PRECISION") for _, d in MIGRATIONS) + POSTGRES_RLS_DDL
+MIGRATIONS.append((6, """
+    ALTER TABLE outbox_events ADD COLUMN claim_idempotent INTEGER DEFAULT 0;
+    """))
+POSTGRES_DDL = "\n".join(d.replace("REAL", "DOUBLE PRECISION") for _, d in MIGRATIONS) + ADMIN_DDL.replace("REAL", "DOUBLE PRECISION") + POSTGRES_RLS_DDL
 
 
 def _hash(value: str) -> str:
@@ -190,6 +225,18 @@ def _idem_key(prefix: str, raw, limit: int = 200) -> str:
     if len(key) <= limit:
         return key
     return f"{prefix}:sha256:{_hash(raw)}" if prefix else f"sha256:{_hash(raw)}"
+
+
+def _legacy_idem_key(prefix, raw, length, canonical):
+    """Recognise historic truncated keys without creating new truncations.
+
+    The original suffix cannot be recovered, so an ambiguous match must
+    never produce another charge or side effect. Callers compare payloads.
+    """
+    if not raw:
+        return canonical
+    clipped = str(raw)[:length]
+    return f"{prefix}:{clipped}" if prefix else clipped
 
 
 RESEND_API_URL = "https://api.resend.com/emails"
@@ -854,11 +901,18 @@ class SaaSService:
         # Keep existing short-key format; hash overlong keys instead of
         # truncating distinct requests to the same idempotency key.
         key = _idem_key(workspace_id, idempotency_key, limit=len(workspace_id)+201)
+        legacy = _legacy_idem_key(workspace_id, idempotency_key, 200, key)
+        kind = str(kind)[:40]
         with self.lock:
             existing = self._one(
-                "SELECT id FROM usage_events WHERE idempotency_key=?", (key,))
+                "SELECT workspace_id,kind,minutes,idempotency_key FROM usage_events WHERE idempotency_key IN (?,?) "
+                "ORDER BY CASE WHEN idempotency_key=? THEN 0 ELSE 1 END LIMIT 1", (key,legacy,key))
             if existing:
+                if (existing["workspace_id"] != workspace_id or existing["kind"] != kind
+                        or float(existing["minutes"]) != minutes):
+                    return 409, {"error": "idempotency key conflict"}
                 return 200, {"ok": True, "deduplicated": True,
+                             "legacy_key_match": existing["idempotency_key"] != key,
                              "usage": self.usage_summary(workspace_id)}
             if self.usage_summary(workspace_id)["remaining_minutes"] < minutes:
                 return 402, {"error": "plan minutes exhausted",
@@ -1023,6 +1077,13 @@ class SaaSService:
         is_refund = event_l in self._REFUND_EVENTS or "refund" in event_l
         if is_failure or is_refund:
             is_success = False
+        if is_refund and event_l == "charge.refunded" and not amount_cumulative:
+            return 400, {"error": "charge refund requires cumulative amount_refunded"}
+        if is_refund and provider == "stripe" and not amount_cumulative:
+            # Stripe charge.refunded totals are authoritative. Individual
+            # notifications can overlap an aggregate and must not be added
+            # to it as a second independent refund.
+            return 200, {"ok": True, "ignored": True, "event": event}
         if not event or not (is_success or is_failure or is_refund):
             return 200, {"ok": True, "ignored": True, "event": event}
         if plan not in PLANS or plan == "trial" or not workspace_id:
@@ -1059,14 +1120,16 @@ class SaaSService:
         raw_key = str(payload.get("idempotency_key") or payload.get("id")
                or _hash(body.decode("utf-8", "ignore")))
         key = _idem_key(f"{provider}:{workspace_id}", raw_key, limit=300)
+        legacy = _legacy_idem_key(f"{provider}:{workspace_id}", raw_key, 200, key)
         payload_hash = hashlib.sha256(body).hexdigest()
         order = None
         refund_amount = None
+        refund_ledger_key = None
         period_end = time.time() + 30 * 86400
         activated = False
         requires_review = False
         with self.lock:
-            existing = self._one("SELECT * FROM billing_events WHERE idempotency_key=?", (key,))
+            existing = self._one("SELECT * FROM billing_events WHERE idempotency_key IN (?,?) ORDER BY CASE WHEN idempotency_key=? THEN 0 ELSE 1 END LIMIT 1", (key,legacy,key))
             if existing:
                 if existing["payload_hash"] and existing["payload_hash"] != payload_hash:
                     return 409, {"error": "webhook replay with different payload"}
@@ -1097,11 +1160,16 @@ class SaaSService:
                 else:
                     if checkout["status"] not in ("paid", "partially_refunded", "refunded"):
                         return 409, {"error": "refund for unpaid order"}
-                    # Same provider refund already recorded via the manual
-                    # workflow: this webhook is its confirmation, not a
-                    # second refund.
-                    if self._one("SELECT id FROM refund_requests WHERE provider_ref=? AND status='processed'", (provider_ref,)):
-                        return 200, {"ok": True, "deduplicated": True}
+                    # Individual refund IDs and cumulative charge totals are
+                    # different identities. A charge can emit multiple
+                    # increasing amount_refunded events with the same ID.
+                    if not amount_cumulative:
+                        refund_ledger_key = _idem_key(f"refund:{provider}", provider_ref, limit=300)
+                        prior = self._one("SELECT checkout_ref,amount_paise FROM checkout_refund_ledger WHERE idempotency_key=?", (refund_ledger_key,))
+                        if prior:
+                            if prior["checkout_ref"] != match_ref or int(prior["amount_paise"]) != amount_paise:
+                                return 409, {"error": "refund reference conflict"}
+                            return 200, {"ok": True, "deduplicated": True}
                     ledger = self._one(
                         "SELECT COALESCE(SUM(amount_paise),0) s FROM checkout_refund_ledger WHERE checkout_ref=?",
                         (match_ref,))
@@ -1110,10 +1178,15 @@ class SaaSService:
                         # Pre-ledger refund: amount unknown, fail closed
                         # rather than risk refunding more than was paid.
                         return 409, {"error": "refund already recorded; reconcile manually"}
-                    if amount_paise is None:
-                        refund_amount = expected["amount_paise"] - already
-                    elif amount_cumulative:
+                    if amount_cumulative:
+                        if amount_paise <= already:
+                            # A delayed or repeated cumulative notification is
+                            # already reflected in our monotonically increasing
+                            # checkout ledger.
+                            return 200, {"ok": True, "deduplicated": True}
                         refund_amount = amount_paise - already
+                        refund_ledger_key = _idem_key(
+                            f"refund-cumulative:{provider}:{match_ref}", str(amount_paise), limit=300)
                     else:
                         refund_amount = amount_paise
                     if refund_amount <= 0 or already + refund_amount > expected["amount_paise"]:
@@ -1137,14 +1210,17 @@ class SaaSService:
                     "SELECT o.* FROM orders o JOIN billing_events b "
                     "ON b.idempotency_key=o.idempotency_key "
                     "WHERE b.provider_ref=? AND o.workspace_id=? "
-                    "AND o.status IN ('paid','partially_refunded')",
+                    "AND o.status IN ('paid','partially_refunded') AND LOWER(b.event) NOT LIKE '%refund%'",
                     (match_ref, workspace_id))
                 if admin_order is None:
                     cands = self._all(
-                        "SELECT * FROM orders WHERE workspace_id=? AND plan=? "
-                        "AND provider=? AND status IN ('paid','partially_refunded')",
+                        "SELECT o.* FROM orders o WHERE o.workspace_id=? AND o.plan=? "
+                        "AND o.provider=? AND o.status IN ('paid','partially_refunded') "
+                        "AND NOT EXISTS (SELECT 1 FROM billing_events b WHERE b.idempotency_key=o.idempotency_key AND LOWER(b.event) LIKE '%refund%')",
                         (workspace_id, plan, provider))
                     admin_order = cands[0] if len(cands) == 1 else None
+                if admin_order is None:
+                    return 409, {"error": "refund purchase cannot be uniquely reconciled"}
             try:
                 self.db.execute("BEGIN IMMEDIATE")
                 event_amount = (expected["amount_ex_gst_inr"] if is_success else
@@ -1186,7 +1262,7 @@ class SaaSService:
                     self.db.execute(
                         "INSERT OR IGNORE INTO checkout_refund_ledger VALUES(?,?,?,?)",
                         (match_ref, refund_amount,
-                         _idem_key(f"refund:{provider}", provider_ref, limit=300),
+                         refund_ledger_key,
                          time.time()))
                     if admin_order is not None:
                         now = time.time()
@@ -1194,7 +1270,7 @@ class SaaSService:
                             "INSERT OR IGNORE INTO refund_requests(id,workspace_id,order_id,amount_paise,reason,status,idempotency_key,created_at,updated_at,failure_reason,provider_ref) "
                             "VALUES(?,?,?,?,?,'processed',?,?,?,'',?)",
                             (uuid.uuid4().hex, workspace_id, admin_order["id"],
-                             refund_amount, "provider webhook",
+                             refund_amount, "provider cumulative webhook" if amount_cumulative else "provider webhook",
                              _idem_key("webhook", key, limit=300), now, now,
                              provider_ref))
                         self.db.execute("UPDATE orders SET status=? WHERE id=?",
@@ -1261,15 +1337,17 @@ class SaaSService:
         try: amount_paise=int(amount_paise)
         except (TypeError,ValueError): return 400, {"error":"amount_paise must be a positive integer"}
         key=_idem_key(str(workspace_id), idempotency_key, limit=200)
+        legacy=_legacy_idem_key(workspace_id,idempotency_key,160,key)
         with self.lock:
-            existing=self._one("SELECT * FROM refund_requests WHERE idempotency_key=?",(key,))
+            existing=self._one("SELECT * FROM refund_requests WHERE idempotency_key IN (?,?) ORDER BY CASE WHEN idempotency_key=? THEN 0 ELSE 1 END LIMIT 1",(key,legacy,key))
             if existing:
                 if existing["order_id"]!=order_id or int(existing["amount_paise"])!=amount_paise:
                     return 409, {"error":"idempotency key conflict"}
                 return 200, {"ok":True,"deduplicated":True,"refund":existing}
             order=self._one("SELECT * FROM orders WHERE id=? AND workspace_id=?",(order_id,workspace_id))
-            if not order or order["status"] not in ("paid","partially_refunded"):
-                return 409, {"error":"only a paid order can be refunded"}
+            if (not order or order["status"] not in ("paid","partially_refunded")
+                    or self._one("SELECT id FROM billing_events WHERE idempotency_key=? AND LOWER(event) LIKE '%refund%'", (order["idempotency_key"],))):
+                return 409, {"error":"only an original paid purchase can be refunded"}
             paid_paise=int(round((order["amount_inr"]*1.18)*100))
             used=self._one("SELECT COALESCE(SUM(amount_paise),0) s FROM refund_requests WHERE order_id=? AND status IN ('requested','approved','processed')",(order_id,))
             if amount_paise<=0 or amount_paise>paid_paise-int(used["s"] if used else 0):
@@ -1299,13 +1377,20 @@ class SaaSService:
                 if clash: return 409, {"error":"provider_ref already used for another processed refund"}
             if action in ("retry","process"):
                 order0=self._one("SELECT * FROM orders WHERE id=?",(row["order_id"],))
-                if not order0 or order0["status"] not in ("paid","partially_refunded"):
+                if (not order0 or order0["status"] not in ("paid","partially_refunded")
+                        or self._one("SELECT id FROM billing_events WHERE idempotency_key=? AND LOWER(event) LIKE '%refund%'", (order0["idempotency_key"],))):
                     return 409, {"error":"order no longer refundable"}
                 paid0=int(round((order0["amount_inr"]*1.18)*100))
                 others=self._one("SELECT COALESCE(SUM(amount_paise),0) s FROM refund_requests WHERE order_id=? AND id!=? AND status IN ('requested','approved','processed')",(row["order_id"],refund_id))
                 if int(row["amount_paise"])>paid0-int(others["s"] if others else 0):
                     return 409, {"error":"refund exceeds remaining paid amount"}
                 if action=="process":
+                    # A cumulative notification does not identify each refund.
+                    # Avoid counting a verified individual Stripe refund on top
+                    # of an already-recorded aggregate without reconciliation.
+                    if order0["provider"] == "stripe" and self._one(
+                        "SELECT id FROM refund_requests WHERE order_id=? AND status='processed' AND (reason='provider cumulative webhook' OR (reason='provider webhook' AND SUBSTR(provider_ref,1,3)='ch_')) LIMIT 1", (row["order_id"],)):
+                        return 409, {"error":"cumulative Stripe refunds must be reconciled by signed charge totals"}
                     provider = self.billing.get(order0["provider"])
                     try:
                         confirmed = bool(provider and provider.verify_refund(
@@ -1345,8 +1430,17 @@ class SaaSService:
                                         ("refunded" if full else "partially_refunded",
                                          checkout["provider_ref"]))
                     if full:
-                        # Only downgrade if no newer paid order/subscription exists.
-                        newer=self._one("SELECT id FROM orders WHERE workspace_id=? AND status IN ('paid','partially_refunded') AND created_at>? LIMIT 1",(row["workspace_id"],order["created_at"] if order else 0))
+                        # The authoritative checkout table contains purchases,
+                        # never refund mirror rows. A partial refund mirror
+                        # created later must not count as a newer purchase.
+                        if checkout is not None:
+                            newer=self._one("SELECT provider_ref FROM checkout_orders WHERE workspace_id=? AND provider_ref!=? AND status IN ('paid','partially_refunded') AND created_at>? LIMIT 1",
+                                (row["workspace_id"],checkout["provider_ref"],checkout["created_at"] or 0))
+                        else:
+                            # Legacy manually-created purchases may not have
+                            # checkout rows. Explicitly exclude refund mirrors.
+                            newer=self._one("SELECT o.id FROM orders o WHERE o.workspace_id=? AND o.id!=? AND o.status IN ('paid','partially_refunded') AND o.created_at>? AND NOT EXISTS (SELECT 1 FROM billing_events b WHERE b.idempotency_key=o.idempotency_key AND LOWER(b.event) LIKE '%refund%') LIMIT 1",
+                                (row["workspace_id"],row["order_id"],order["created_at"] if order else 0))
                         if not newer:
                             self.db.execute("UPDATE workspaces SET plan='trial' WHERE id=?",(row["workspace_id"],))
                             self.db.execute("UPDATE subscriptions SET status='refunded' WHERE workspace_id=?",(row["workspace_id"],))
@@ -1382,9 +1476,10 @@ class SaaSService:
             return 400,{"error":"invalid slot window"}
         ttl=_bounded_int(ttl_seconds,900,60,86400)
         key=_idem_key(workspace_id, idempotency_key, limit=200)
+        legacy=_legacy_idem_key(workspace_id,idempotency_key,160,key)
         self._release_expired_bookings(now)
         with self.lock:
-            existing=self._one("SELECT * FROM bookings WHERE idempotency_key=?",(key,))
+            existing=self._one("SELECT * FROM bookings WHERE idempotency_key IN (?,?) ORDER BY CASE WHEN idempotency_key=? THEN 0 ELSE 1 END LIMIT 1",(key,legacy,key))
             if existing:
                 if (existing["user_id"]!=user["id"] or float(existing["slot_start"])!=start
                         or float(existing["slot_end"])!=end):
@@ -1480,8 +1575,9 @@ class SaaSService:
         if len(json.dumps(payload))>16384:
             return 413,{"error":"payload too large"}
         key=_idem_key("", idempotency_key, limit=200); now=time.time()
+        legacy=_legacy_idem_key("",idempotency_key,200,key)
         with self.lock:
-            ex=self._one("SELECT id,status,kind,payload_json FROM outbox_events WHERE idempotency_key=?",(key,))
+            ex=self._one("SELECT id,status,kind,payload_json FROM outbox_events WHERE idempotency_key IN (?,?) ORDER BY CASE WHEN idempotency_key=? THEN 0 ELSE 1 END LIMIT 1",(key,legacy,key))
             if ex:
                 if ex["kind"]!=kind or json.loads(ex["payload_json"] or "{}")!=payload:
                     return 409,{"error":"idempotency key conflict"}
@@ -1503,43 +1599,80 @@ class SaaSService:
             # attempt counts, else a crash-looping handler redelivers
             # forever and never reaches the DLQ.
             if idempotent_handler:
-                dead+=self._one("SELECT COUNT(*) c FROM outbox_events WHERE status='processing' AND claimed_at<? AND attempts+1>=?",(now-stale,max_attempts))["c"]
-                self.db.execute("UPDATE outbox_events SET attempts=attempts+1,status=CASE WHEN attempts+1>=? THEN 'dead' ELSE 'pending' END,claim_token='',claimed_at=NULL,last_error=CASE WHEN attempts+1>=? THEN 'worker died mid-delivery' ELSE last_error END WHERE status='processing' AND claimed_at<?",(max_attempts,max_attempts,now-stale))
-            else:
-                # Delivery may already have happened. Do not blindly retry
-                # a non-idempotent side effect. Reconcile before manual retry.
-                cur=self.db.execute("UPDATE outbox_events SET attempts=attempts+1,status='dead',claim_token='',claimed_at=NULL,last_error='delivery outcome unknown; reconcile before retry' WHERE status='processing' AND claimed_at<?",(now-stale,))
+                # Both the original claimant and the reaper must explicitly
+                # promise idempotency. Historical claims default to unsafe.
+                cur=self.db.execute("UPDATE outbox_events SET attempts=attempts+1,status='dead',claim_token='',claimed_at=NULL,claim_idempotent=0,last_error='worker died mid-delivery' WHERE status='processing' AND claimed_at<? AND claim_idempotent=1 AND attempts+1>=?",(now-stale,max_attempts))
                 dead+=cur.rowcount
+                self.db.execute("UPDATE outbox_events SET attempts=attempts+1,status='pending',claim_token='',claimed_at=NULL,claim_idempotent=0 WHERE status='processing' AND claimed_at<? AND claim_idempotent=1 AND attempts+1<?",(now-stale,max_attempts))
+            # Unknown delivery cannot be replayed automatically, even by
+            # a reaper whose own handler is idempotent.
+            cur=self.db.execute("UPDATE outbox_events SET attempts=attempts+1,status='dead',claim_token='',claimed_at=NULL,claim_idempotent=0,last_error='delivery outcome unknown; reconcile before retry' WHERE status='processing' AND claimed_at<?",(now-stale,))
+            dead+=cur.rowcount
             ids=[r[0] for r in self.db.execute("SELECT id FROM outbox_events WHERE status IN ('pending','failed') AND next_attempt_at<=? ORDER BY created_at LIMIT ?",(now,_bounded_int(limit,50,1,500)))]
             for oid in ids:
                 # Guarded claim: concurrent worker that already claimed wins;
                 # never overwrite its token and double-deliver (Postgres).
-                self.db.execute("UPDATE outbox_events SET status='processing',claimed_at=?,claim_token=? WHERE id=? AND status IN ('pending','failed')",(now,claim,oid))
+                self.db.execute("UPDATE outbox_events SET status='processing',claimed_at=?,claim_token=?,claim_idempotent=? WHERE id=? AND status IN ('pending','failed')",(now,claim,int(idempotent_handler),oid))
             self.db.commit()
         rows=self._all("SELECT * FROM outbox_events WHERE claim_token=? AND status='processing'",(claim,))
-        for row in rows:
-            # Refresh only the currently owned claim before starting a
-            # side effect; a stale/invalidated batch row is never delivered.
-            with self.lock:
-                cur=self.db.execute("UPDATE outbox_events SET claimed_at=? WHERE id=? AND claim_token=? AND status='processing'",(time.time(),row["id"],claim))
-                self.db.commit()
-                if cur.rowcount != 1:
-                    continue
-            try:
-                handler(row["kind"], json.loads(row["payload_json"] or "{}"))
-            except Exception as exc:
-                attempts=int(row["attempts"])+1
-                status="dead" if attempts>=max_attempts else "failed"
-                nxt=now+min(3600, 30*(2**(attempts-1)))
+        lost_claim=0
+        stop=threading.Event()
+
+        def heartbeat():
+            # Extend the whole batch while a slow handler runs. A reaper
+            # can reclaim only after a real gap in ownership heartbeats.
+            while not stop.wait(max(1.0, stale / 3.0)):
                 with self.lock:
-                    safe=re.sub(r"(?i)(bearer\s+\S+|re_[A-Za-z0-9_\-]{8,}|sk-[A-Za-z0-9_\-]{8,}|(?:secret|password|api[_-]?key|token)\s*[:=]\s*\S+)","[redacted]",f"{type(exc).__name__}: {exc}")[:300]
-                    self.db.execute("UPDATE outbox_events SET status=?,attempts=?,next_attempt_at=?,last_error=?,claim_token='',updated_at=? WHERE id=? AND claim_token=?",(status,attempts,nxt,safe,time.time(),row["id"],claim)); self.db.commit()
-                failed+=1; dead+= 1 if status=="dead" else 0
-            else:
+                    if stop.is_set():
+                        return
+                    try:
+                        self.db.execute("UPDATE outbox_events SET claimed_at=? WHERE claim_token=? AND status='processing'",(time.time(),claim))
+                        self.db.commit()
+                    except Exception:
+                        self.db.rollback()
+                        return
+
+        lease=threading.Thread(target=heartbeat, name="outbox-lease", daemon=True) if rows else None
+        if lease:
+            lease.start()
+        try:
+            for row in rows:
+                # Confirm ownership before the side effect; the heartbeat
+                # cannot renew a claim that another worker invalidated.
                 with self.lock:
-                    self.db.execute("UPDATE outbox_events SET status='delivered',attempts=attempts+1,claim_token='',updated_at=? WHERE id=? AND claim_token=?",(time.time(),row["id"],claim)); self.db.commit()
-                done+=1
-        return {"delivered":done,"failed":failed,"dead":dead}
+                    cur=self.db.execute("UPDATE outbox_events SET claimed_at=? WHERE id=? AND claim_token=? AND status='processing'",(time.time(),row["id"],claim))
+                    self.db.commit()
+                    if cur.rowcount != 1:
+                        lost_claim+=1
+                        continue
+                try:
+                    handler(row["kind"], json.loads(row["payload_json"] or "{}"))
+                except Exception as exc:
+                    attempts=int(row["attempts"])+1
+                    status="dead" if attempts>=max_attempts else "failed"
+                    nxt=time.time()+min(3600, 30*(2**(attempts-1)))
+                    with self.lock:
+                        safe=re.sub(r"(?i)(bearer\s+\S+|re_[A-Za-z0-9_\-]{8,}|sk-[A-Za-z0-9_\-]{8,}|(?:secret|password|api[_-]?key|token)\s*[:=]\s*\S+)","[redacted]",f"{type(exc).__name__}: {exc}")[:300]
+                        cur=self.db.execute("UPDATE outbox_events SET status=?,attempts=?,next_attempt_at=?,last_error=?,claim_token='',claim_idempotent=0,updated_at=? WHERE id=? AND claim_token=? AND status='processing'",(status,attempts,nxt,safe,time.time(),row["id"],claim)); self.db.commit()
+                    if cur.rowcount == 1:
+                        failed+=1
+                        dead+=int(status=="dead")
+                    else:
+                        lost_claim+=1
+                else:
+                    with self.lock:
+                        cur=self.db.execute("UPDATE outbox_events SET status='delivered',attempts=attempts+1,claim_token='',claim_idempotent=0,updated_at=? WHERE id=? AND claim_token=? AND status='processing'",(time.time(),row["id"],claim)); self.db.commit()
+                    if cur.rowcount == 1:
+                        done+=1
+                    else:
+                        # A worker that lost ownership cannot claim success.
+                        # The durable row requires provider reconciliation.
+                        lost_claim+=1
+        finally:
+            stop.set()
+            if lease:
+                lease.join(timeout=1)
+        return {"delivered":done,"failed":failed,"dead":dead,"lost_claim":lost_claim}
     def admin_outbox(self, user, action="", outbox_id="", reconciled=False):
         self.admin._audit(user,"outbox."+(action or "list"),outbox_id)
         if action=="retry" and outbox_id:
@@ -1547,7 +1680,7 @@ class SaaSService:
                 row=self._one("SELECT last_error FROM outbox_events WHERE id=?", (outbox_id,))
                 if row and "delivery outcome unknown" in (row["last_error"] or "") and reconciled is not True:
                     return 409, {"error":"confirm provider non-delivery before retrying; reconciled=true required"}
-                cur=self.db.execute("UPDATE outbox_events SET status='pending',attempts=0,next_attempt_at=?,last_error='',claim_token='',claimed_at=NULL,updated_at=? WHERE id=? AND status IN ('dead','failed')",(time.time(),time.time(),outbox_id)); self.db.commit()
+                cur=self.db.execute("UPDATE outbox_events SET status='pending',attempts=0,next_attempt_at=?,last_error='',claim_token='',claimed_at=NULL,claim_idempotent=0,updated_at=? WHERE id=? AND status IN ('dead','failed')",(time.time(),time.time(),outbox_id)); self.db.commit()
             return (200,{"ok":True,"retried":cur.rowcount}) if cur.rowcount else (404,{"error":"dead/failed outbox event not found"})
         return 200,{"outbox":self._all("SELECT id,kind,status,attempts,next_attempt_at,last_error,created_at,updated_at FROM outbox_events ORDER BY created_at DESC LIMIT 200"),
                     "dead_letter":self._all("SELECT id,kind,attempts,last_error,created_at FROM outbox_events WHERE status='dead' ORDER BY created_at DESC LIMIT 200")}
