@@ -26,7 +26,7 @@ jobs:
       - name: Prepare static site
         run: |
           mkdir -p _site/assets
-          cp index.html _site/
+          cp index.html sw.js  manifest.webmanifest _site/
           cp -R assets/. _site/assets/
       - name: Setup Pages
         uses: actions/configure-pages@v5
