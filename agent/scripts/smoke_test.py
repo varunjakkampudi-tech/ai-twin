@@ -31,7 +31,7 @@ from pathlib import Path
 AGENT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(AGENT_DIR))
 
-from src.config import Config, ConfigError          # noqa: E402
+from src.config import Config, ConfigError, merge_env  # noqa: E402
 from src.cost import CostCapExceeded, CostGuard      # noqa: E402
 from src.guardrails import FOLLOW_UP_REPLY, check_input, check_output  # noqa: E402
 from src.latency import LatencyTracker, TurnLatency  # noqa: E402
@@ -42,7 +42,7 @@ KEY_VARS = [
     "SIMLI_API_KEY", "SIMLI_FACE_ID",
     "LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET",
     "DEEPGRAM_API_KEY", "CARTESIA_API_KEY", "CARTESIA_VOICE_ID",
-    "LLM_API_KEY",
+    "LLM_API_KEY", "NOTES_ENCRYPTION_KEY",
 ]
 
 # Simulated stage timings (ms from end of user speech) for dry-run only.
@@ -122,8 +122,14 @@ def dry_run(env: dict, sessions_dir: Path) -> dict:
     check("greeting_disclosure", "disclosed AI" in greet and "not a live person" in greet)
 
     # Simulated turns through the real runtime (guardrails + knowledge + notes).
-    runtime = TwinRuntime(config, platform="smoke-dry-run", client="Smoke Test",
-                          goal="free smoke test")
+    # Dry-run is offline simulation: it must not depend on live consent
+    # state (a set CONSENT_SUBJECT without a grant would fail every turn)
+    # and must write only under agent/sessions, never a cwd-relative dir.
+    from dataclasses import replace
+    dry_config = replace(config, consent_required=False,
+                         sessions_dir=str(sessions_dir))
+    runtime = TwinRuntime(dry_config, platform="smoke-dry-run",
+                          client="Smoke Test", goal="free smoke test")
     runtime.notes.disclosure_given = True
     turns = []
     for kind, question in SIMULATED_QUESTIONS:
@@ -141,7 +147,10 @@ def dry_run(env: dict, sessions_dir: Path) -> dict:
           and "follow up" not in turns[0]["reply_preview"].lower())
     pricing = check_input(SIMULATED_QUESTIONS[1][1], config.display_name)
     check("turn_pricing_blocked", pricing.blocked and pricing.category == "pricing")
-    check("turn_unknown_fallback", turns[2]["source"] == "fallback"
+    # Unknown questions are grounded deterministically: canned follow-up
+    # reply (never free LLM) + saved follow-up note (audit P0).
+    check("turn_unknown_fallback",
+          "follow up" in turns[2]["reply_preview"].lower()
           and len(runtime.notes.follow_ups) >= 1)
     check("output_guardrail_clean", not any(t["output_guardrail_blocked"] for t in turns))
 
@@ -153,8 +162,10 @@ def dry_run(env: dict, sessions_dir: Path) -> dict:
     check("latency_stats", latency.get("turns") == 3 and latency.get("median_ms") is not None,
           f"simulated median={latency.get('median_ms')}ms p95={latency.get('p95_ms')}ms")
 
-    # Cost cap: a guard at cap must refuse; fresh guard must allow.
-    capped = CostGuard(60, 200, ledger_path=sessions_dir / "smoke-cap-ledger.json")
+    # Cost cap: a guard at cap must refuse. Throwaway ledger per run so
+    # repeated dry-runs never pollute the real usage ledger or grow it.
+    import tempfile
+    capped = CostGuard(60, 200, ledger_path=Path(tempfile.mkdtemp()) / "cap.json")
     try:
         capped.record_minutes(200)
         check("cost_cap_blocks", False, "recorded 200m without cap firing")
@@ -198,11 +209,27 @@ async def live_probe(config: Config) -> dict:
     result = {"attempted": True, "stages_ms": {}, "error": ""}
     try:
         from livekit import api, rtc
-        from src.pipeline import build_agent_session, make_agent_class, TwinRuntime
+        from src.pipeline import (attach_latency_metrics, build_agent_session,
+                                  make_agent_class, TwinRuntime)
     except ImportError as exc:
         return {"attempted": False, "skip_reason": f"LiveKit SDK not installed ({exc.name}); "
                 "pip install -r agent/requirements.txt in agent/.venv"}
 
+    # Same fail-closed gates as production: live keys, notes encryption,
+    # server-side consent and an atomic cost reservation BEFORE any paid
+    # provider starts. A smoke run must never bypass consent/cost caps.
+    try:
+        config.require_live()
+    except ConfigError as exc:
+        return {"attempted": False, "skip_reason": str(exc)}
+    runtime = TwinRuntime(config, platform="livekit-smoke", client="Smoke Test")
+    try:
+        runtime.start()
+    except Exception as exc:  # consent/cost refusal - type + message, no keys
+        return {"attempted": False,
+                "skip_reason": f"{type(exc).__name__}: {exc} "
+                               "(grant consent via scripts/consent_admin.py, "
+                               "set CONSENT_SUBJECT in agent/.env)"}
     room_name = "ai-twin-smoke-" + datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
     token = (api.AccessToken(config.livekit_api_key, config.livekit_api_secret)
              .with_identity("smoke-test").with_name("Smoke Test")
@@ -210,19 +237,24 @@ async def live_probe(config: Config) -> dict:
              .to_jwt())
     room = rtc.Room()
     try:
-        await asyncio.wait_for(room.connect(config.livekit_url, token), timeout=20)
-        result["stages_ms"]["room_connected"] = timer.mark("room_connected")
-        runtime = TwinRuntime(config, platform="livekit-smoke", client="Smoke Test")
-        session, avatar = build_agent_session(config)
-        result["stages_ms"]["session_constructed"] = timer.mark("session_constructed")
-        await asyncio.wait_for(avatar.start(session, room=room), timeout=30)
-        result["stages_ms"]["avatar_started"] = timer.mark("avatar_started")
-        await asyncio.wait_for(
-            session.start(make_agent_class(runtime)(), room=room), timeout=30)
-        result["stages_ms"]["agent_started"] = timer.mark("agent_started")
-        await asyncio.sleep(5)  # let greeting render; then stop (free minutes)
-        result["stages_ms"]["greeting_window_done"] = timer.mark("greeting_window_done")
-        result["avatar_start_ms"] = result["stages_ms"]["avatar_started"]
+        # Plugins need an HTTP session context outside the agent worker
+        # (verified on livekit-agents 1.8.13: construction raises without it).
+        from livekit.agents.utils import http_context
+        async with http_context.open():
+            await asyncio.wait_for(room.connect(config.livekit_url, token), timeout=20)
+            result["stages_ms"]["room_connected"] = timer.mark("room_connected")
+            session, avatar = build_agent_session(config)
+            attach_latency_metrics(session, runtime)
+            result["stages_ms"]["session_constructed"] = timer.mark("session_constructed")
+            await asyncio.wait_for(avatar.start(session, room=room), timeout=30)
+            result["stages_ms"]["avatar_started"] = timer.mark("avatar_started")
+            await asyncio.wait_for(
+                session.start(make_agent_class(runtime)(), room=room), timeout=30)
+            result["stages_ms"]["agent_started"] = timer.mark("agent_started")
+            await asyncio.sleep(5)  # let greeting render; then stop (free minutes)
+            result["stages_ms"]["greeting_window_done"] = timer.mark("greeting_window_done")
+            result["avatar_start_ms"] = result["stages_ms"]["avatar_started"]
+            result["latency"] = runtime.latency.summary()
     except Exception as exc:  # noqa: BLE001 - report type only, never key material
         result["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
     finally:
@@ -230,6 +262,7 @@ async def live_probe(config: Config) -> dict:
             await room.disconnect()
         except Exception:
             pass
+        runtime.finish()  # settle reserved minutes, encrypted notes, purge
     return result
 
 
@@ -241,7 +274,7 @@ def main() -> int:
     args = parser.parse_args()
 
     file_env = load_env_file(Path(args.env_file))
-    env = {**file_env, **os.environ}  # shell wins; values never printed
+    env = merge_env(file_env, os.environ)  # non-empty shell wins; empty never masks .env
     presence = {name: ("present" if (env.get(name) or "").strip() else "missing")
                 for name in KEY_VARS}
     print("Key presence (values never shown):")

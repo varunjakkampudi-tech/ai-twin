@@ -33,12 +33,18 @@ def file_lock(path):
     """Exclusive lock across threads AND processes for ``path``'s store."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
     lock = _thread_lock(path)
     lock.acquire()
     handle = None
     try:
         if fcntl is not None:
-            handle = open(path.with_suffix(path.suffix + ".lock"), "a+")
+            lock_path = path.with_suffix(path.suffix + ".lock")
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            handle = os.fdopen(fd, "a+")
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         yield
     finally:
@@ -78,6 +84,10 @@ def atomic_write_json(path, data) -> None:
     """Write JSON via temp file + fsync + os.replace (no torn ledgers)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:

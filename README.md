@@ -35,7 +35,9 @@ flowchart LR
 ```
 
 Full design, safety boundaries and verification steps:
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Decisions:
+[docs/adr/](docs/adr/README.md). Dependencies/SBOM:
+[docs/SBOM.md](docs/SBOM.md).
 
 ## Web studio routes
 
@@ -59,7 +61,8 @@ python3 -m http.server 4173
 # open http://localhost:4173
 ```
 
-The web studio is a static app (`index.html` + `assets/`) with no build step.
+The web studio is a static app (`index.html` + `assets/`) with no build step
+and no runtime JS dependencies (`package.json` pins lint tooling only).
 
 ## Agent setup
 
@@ -68,8 +71,15 @@ cd agent
 cp .env.example .env
 chmod 600 .env
 # Fill provider keys in .env only. Never commit .env or real keys.
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt   # pinned; tests need cryptography
 python3 -m unittest discover -s tests
 ```
+
+Without the venv dependencies the encrypted-notes tests fail with
+`cryptography package required` — that is a setup gap, not a code failure.
+CI installs the pinned `cryptography` only, which is enough for the
+key-free test/smoke gates.
 
 See [agent/README.md](agent/README.md) and
 [docs/SMOKE-TEST.md](docs/SMOKE-TEST.md).
@@ -77,10 +87,26 @@ See [agent/README.md](agent/README.md) and
 ## Test
 
 ```bash
-python3 scripts/validate.py
-node --check assets/app.js
-cd agent && python3 -m unittest discover -s tests
+python3 scripts/validate.py            # studio/policy checks, expect 36/36
+python3 qa/static-a11y.py              # static a11y checks, expect 38/38
+node qa/lib-check.mjs                  # expect 11/11
+node qa/control-check.mjs              # takeover/emergency ack, expect 16/16
+npm ci --ignore-scripts && npm run lint  # ESLint (tooling only)
+python3 scripts/generate_sbom.py --check # SBOM freshness (docs/SBOM.md)
+python3 -m unittest discover -s ops/tests        # ops dry-run tests
+python3 -m unittest discover -s backend/tests -t .  # backend tests
+cd agent && source .venv/bin/activate  # see Agent setup above
+python3 -m unittest discover -s tests  # agent tests
+python3 scripts/provider_smoke.py      # exit 2 while keys are missing
+python3 scripts/smoke_test.py          # dry-run, no keys/network
 ```
+
+> Test totals placeholder: the studio/quality counts above are exact for
+> this change. Agent, backend and ops totals move while parallel streams
+> land, so they are deliberately not hard-coded here — re-count from the
+> commands above (or the CI `validate` job) at merge time and update this
+> note with the final totals. CI runs every suite above offline; no live
+> provider credits are used.
 
 ## Status
 

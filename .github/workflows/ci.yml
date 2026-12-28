@@ -10,23 +10,82 @@ on:
 permissions:
   contents: read
 
+# Cancel superseded pull-request runs only; push runs on main/develop are
+# never cancelled, as they are the exact-head evidence branch protection
+# relies on.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   validate:
+    name: validate
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "20"
+          node-version: "22"
       - name: Validate static site
         run: python3 scripts/validate.py
       - name: Check JavaScript syntax
-        run: node --check assets/app.js
-      - name: Install agent test dependency
-        run: pip install cryptography
+        run: git ls-files -z '*.js' | xargs -0 -r -n 1 node --check
+      - name: Static accessibility smoke
+        run: python3 qa/static-a11y.py
+      - name: Library helper checks
+        run: node qa/lib-check.mjs
+      - name: Compile Python
+        run: python3 -m compileall -q agent/src agent/scripts backend scripts
+      - name: Install pinned agent dependencies
+        run: python3 -m pip install -r agent/requirements.txt
+      - name: Install pinned backend dependencies
+        run: python3 -m pip install -r backend/requirements.txt
+      - name: Check installed dependencies
+        run: python3 -m pip check
+      - name: SDK adapter import check
+        run: python3 -c "import livekit.agents; from livekit.plugins import cartesia, deepgram, openai, silero, simli; print('SDK imports OK')"
+      - name: Audit pinned dependencies
+        run: |
+          python3 -m venv /tmp/pip-audit-venv
+          /tmp/pip-audit-venv/bin/python -m pip install pip-audit==2.10.1
+          # CVE-2026-137940: pillow 13.0.0 transitive, ImageMath crash on
+          # crafted TIFF; no fix release yet and unreachable here (no
+          # TIFF/ImageMath input anywhere). Drop this ignore as soon as a
+          # fixed pillow resolves; check on every dependency bump.
+          /tmp/pip-audit-venv/bin/pip-audit -r agent/requirements.txt --ignore-vuln CVE-2026-137940
+          /tmp/pip-audit-venv/bin/pip-audit -r backend/requirements.txt
       - name: Run agent unit tests
         working-directory: agent
         run: python3 -m unittest discover -s tests
+      - name: Run backend unit tests
+        run: python3 -m unittest discover -s backend/tests -t .
+      - name: Smoke test (dry-run, no keys)
+        run: python3 agent/scripts/smoke_test.py --env-file /dev/null
+      - name: Live-gate prep (dry-run, no keys)
+        run: python3 agent/scripts/live_gate_prep.py
+      - name: Provider smoke must fail closed without keys
+        run: |
+          set +e
+          python3 agent/scripts/provider_smoke.py --env-file /dev/null
+          code=$?
+          set -e
+          if [ "$code" -ne 2 ]; then
+            echo "provider_smoke.py exited $code; expected 2 (fail-closed, no keys)"
+            exit 1
+          fi
+      - name: Live smoke must fail closed without keys
+        run: |
+          set +e
+          python3 agent/scripts/smoke_test.py --live --env-file /dev/null
+          code=$?
+          set -e
+          if [ "$code" -ne 2 ]; then
+            echo "smoke_test.py --live exited $code; expected 2 (fail-closed, no keys)"
+            exit 1
+          fi

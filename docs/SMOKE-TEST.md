@@ -165,3 +165,55 @@ Plan:
    A US-only miss is a config issue, not a product verdict.
 4. Keep agent + STT/TTS/LLM endpoints as close to India as offered;
    fix slowest stage (stage medians in latency summary) before retest.
+
+## 9. Live-gate prep automation (2026-12-25, no keys needed)
+
+```bash
+python3 agent/scripts/provider_smoke.py          # per-provider presence booleans + paste-steps, exit 2 if missing
+python3 agent/scripts/provider_smoke.py --live   # free auth probes only when keys present (0 session minutes)
+python3 agent/scripts/live_gate_prep.py          # disclosure tile + OBS checklist + STT fixtures + gate table
+```
+
+- `agent/src/live_gates.py`: provider status (booleans only), interruption
+  verdict (>=10 trials, p95 <=300 ms), AV-sync verdict (>=20 samples,
+  p95 |offset| <=100 ms), Telugu/Hindi/English/mixed STT fixtures with
+  transcript scoring, OBS virtual-cam/mic checklist verdict, disclosure
+  tile HTML, honest gate table. Below minimum samples = `NOT_MEASURED`.
+- Artifacts land in gitignored `agent/sessions/`: `disclosure-tile.html`
+  (OBS browser source), `obs-checklist.json`, `stt-fixtures.json`,
+  `gate-table.json`.
+- The only step that spends free Simli/LiveKit minutes remains
+  `smoke_test.py --live`, after every key is present in `agent/.env`.
+
+## 10. Live latency instrumentation (2026-12-26)
+
+The live pipeline now times every user turn (`TurnTimer` in
+`agent/src/latency.py`, wired in `agent/src/pipeline.py`):
+`stt_final` at turn completion, `llm_first_token` at the first generated
+text chunk, `tts_first_audio` at the first synthesized frame. Session
+notes include the latency summary plus the honest gate verdict.
+
+Update 2026-12-27 (SDK source verified locally on pinned
+livekit-agents 1.8.13, no keys): assistant `ChatMessage.metrics` carries
+`e2e_latency` (user stopped speaking → avatar started speaking, playback
+included) plus `playback_latency`, `llm_node_ttft` and `tts_node_ttfb`,
+delivered on the `conversation_item_added` session event.
+`attach_latency_metrics()` now feeds those totals into the latency gate:
+a diagnostic stage turn covered by an SDK e2e total counts as measured,
+an uncovered incomplete turn still keeps the gate `NOT_MEASURED`, and
+partial stages alone can never PASS. Session construction with dummy
+values was verified in the pinned venv (no network). Also fixed from
+the same SDK check: `avatar_participant_name` belongs on
+`AvatarSession` (not `SimliConfig` — wrong placement raises), Simli
+plugin defaults (600s session / 30s idle) are overridden to the 60-min
+session cap / 300s idle, Deepgram runs `language="multi"` with en/hi
+hints (plugin language list has no Telugu — Telugu STT is a gate risk
+to prove live, not a promised capability), and the smoke live probe
+opens the SDK HTTP context it needs outside the agent worker.
+
+Stage diagnostics (`stage_medians_ms` + `stage_counts` in the latency
+summary) are computed from every turn where that stage was observed,
+including incomplete turns, so a live run immediately shows the slowest
+observed stage. End-to-end median/p95 still use complete turns only.
+Env loading: a non-empty shell/host value wins, but an empty shell
+variable never masks a value pasted into `agent/.env` (`merge_env`).

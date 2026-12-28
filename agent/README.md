@@ -1,9 +1,10 @@
 # Viswatra AI Twin — Phase 2 Agent Pipeline
 
 Disclosed AI representative for scheduled client meetings. Never impersonation,
-never interviews, never undisclosed. Owner approved the Simli pilot (~$10/month)
-on 2026-12-24; accounts/keys are set up separately — this code contains **no
-secrets** and fails closed until keys exist in `agent/.env`.
+never interviews, never undisclosed. No payment has been made: any
+payment/subscription needs **both** Muse and ChatGPT approval, in INR only,
+and only after the live gates in `docs/LIVE-TEST-RUNBOOK.md` pass. This code
+contains **no secrets** and fails closed until keys exist in `agent/.env`.
 
 ## Architecture
 
@@ -112,7 +113,13 @@ an owner decision, edited in `.env` only.
 - Simli LiveKit guide (face setup, session behaviour):
   https://docs.simli.com/api-reference/livekit
 
-TODO once keys exist: confirm transcript/metrics event names and
-`on_user_turn_completed`/`StopResponse` on the installed 1.8.x (hooks are
-defensive), pick Cartesia voice + Simli face, test Telugu/Indian-English STT
-accuracy, measure real latency from India.
+Verified on the installed livekit-agents 1.8.13 (2026-12-27, SDK source +
+dummy-value construction in the pinned venv, no network/keys):
+`on_user_turn_completed` signature, `StopResponse`, `Agent.default.tts_node`,
+`session.start/say/aclose/shutdown`, Simli `AvatarSession` construction
+(participant name on `AvatarSession`; session/idle caps set explicitly),
+and per-turn `ChatMessage.metrics` e2e latency via
+`conversation_item_added`. Still live-only: Cartesia voice + Simli face
+quality, Telugu/Indian-English STT accuracy (Deepgram plugin language
+list has en-IN/hi/multi but no Telugu — prove it at the gate), and real
+latency from India.

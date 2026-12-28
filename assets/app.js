@@ -2,36 +2,220 @@
 /* Viswatra AI Twin — disclosed AI representative.
    Phase 1 web app: consent, meeting preparation, live session preview,
    notes / requirements, scripts, knowledge base and render queue.
-   All data stays in this browser (localStorage). No network calls. */
+   Data stays in this browser (localStorage) unless the user connects a
+   backend in Settings; then only the actions they press (test, sync,
+   create session, takeover event) call that backend. The backend URL and
+   token live in sessionStorage only — never localStorage, never export. */
 
 const main = document.querySelector('#main');
 const toast = document.querySelector('#toast');
 
-/* ---------- Safe rendering ---------- */
-const esc = (value) => String(value ?? '')
-  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-  .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-const nl2br = (value) => esc(value).replace(/\n/g, '<br>');
+/* Safe-rendering helpers (esc, nl2br) live in assets/lib.js, loaded first. */
 
-/* ---------- Storage ---------- */
+/* ---------- Storage ----------
+   Failures are surfaced, not swallowed: a failed write toasts once per
+   failure burst (the flag resets on the next successful access), and a
+   corrupt saved value toasts once per key. set() returns whether the
+   write actually landed so callers can avoid claiming success. */
+let storageFailureWarned = false;
+const storageParseWarned = new Set();
+function warnStorageFailure() {
+  if (storageFailureWarned) return;
+  storageFailureWarned = true;
+  say('Storage full/blocked — changes may not save');
+}
 const store = {
   get(key, fallback) {
+    let raw;
     try {
-      const raw = localStorage.getItem('twin-' + key);
-      return raw === null ? fallback : JSON.parse(raw);
-    } catch { return fallback; }
+      raw = localStorage.getItem('twin-' + key);
+    } catch { warnStorageFailure(); return fallback; }
+    storageFailureWarned = false;
+    if (raw === null) return fallback;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      if (!storageParseWarned.has(key)) {
+        storageParseWarned.add(key);
+        say('Saved data could not be read — that section starts fresh');
+      }
+      return fallback;
+    }
   },
-  set(key, value) { try { localStorage.setItem('twin-' + key, JSON.stringify(value)); } catch { /* storage full/blocked */ } },
-  has(key) { return localStorage.getItem('twin-' + key) !== null; }
+  set(key, value) {
+    try {
+      localStorage.setItem('twin-' + key, JSON.stringify(value));
+      storageFailureWarned = false;
+      return true;
+    } catch { warnStorageFailure(); return false; }
+  },
+  has(key) {
+    try {
+      const present = localStorage.getItem('twin-' + key) !== null;
+      storageFailureWarned = false;
+      return present;
+    } catch { warnStorageFailure(); return false; }
+  }
 };
-const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-const nowISO = () => new Date().toISOString();
-const fmtDate = (iso) => {
-  if (!iso) return '';
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? esc(iso)
-    : d.toLocaleString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+
+/* ---------- Backend connection (sessionStorage only) ----------
+   URL + token are kept for this tab session only: never localStorage,
+   never in the JSON export, and cleared with all local data. "Connected"
+   is claimed only after a successful test in this page load; otherwise
+   the studio is honestly a local preview. */
+const BACKEND_URL_KEY = 'twin-backend-url';
+const BACKEND_TOKEN_KEY = 'twin-backend-token';
+const BACKEND_SESSION_KEY = 'twin-backend-session';
+function sessionGet(key) {
+  try { return sessionStorage.getItem(key) || ''; } catch { return ''; }
+}
+function sessionSet(key, value) {
+  try {
+    if (value) sessionStorage.setItem(key, value);
+    else sessionStorage.removeItem(key);
+    return true;
+  } catch { return false; }
+}
+const backendState = {
+  connected: false,
+  health: null,
+  metrics: null,
+  sessionId: sessionGet(BACKEND_SESSION_KEY),
+  consentSubject: '',
+  lastError: '',
+  message: ''
 };
+function backendConfig() {
+  return { url: sessionGet(BACKEND_URL_KEY), token: sessionGet(BACKEND_TOKEN_KEY) };
+}
+function normalizeBackendUrl(raw) {
+  const value = String(raw || '').trim().replace(/\/+$/, '');
+  if (!value) return '';
+  let parsed;
+  try { parsed = new URL(value); } catch { return null; }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  return value;
+}
+async function backendFetch(path, options) {
+  const { url, token } = backendConfig();
+  const base = normalizeBackendUrl(url);
+  if (!base) throw new Error('Enter a valid backend URL (https://…) in Settings first');
+  if (!token) throw new Error('Enter the backend token in Settings first');
+  const opts = options || {};
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  let response;
+  try {
+    response = await fetch(base + path, {
+      method: opts.method || 'GET',
+      headers: {
+        Authorization: 'Bearer ' + token,
+        ...(opts.body !== undefined ? { 'Content-Type': 'application/json' } : {})
+      },
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      signal: controller.signal
+    });
+  } catch (err) {
+    throw new Error(err && err.name === 'AbortError'
+      ? 'Backend request timed out'
+      : 'Could not reach the backend (offline, wrong URL, or CORS blocked)');
+  } finally { clearTimeout(timer); }
+  let data = null;
+  try { data = await response.json(); } catch { /* non-JSON body */ }
+  if (!response.ok) {
+    const detail = data && typeof data.error === 'string' ? data.error : '';
+    const error = new Error(`Backend returned ${response.status}${detail ? ' — ' + detail : ''}`);
+    error.status = response.status;
+    throw error;
+  }
+  return data || {};
+}
+/* uid, nowISO, fmtDate live in assets/lib.js, loaded first. */
+
+/* ---------- Takeover / emergency-stop control ----------
+   Contract + pure ack parsing live in assets/control.js. The emergency
+   latch is stored in localStorage (twin-emergencyStop) so it survives
+   reload and navigation; it is never exported/imported and only an
+   explicit operator action (or clearing all local data) removes it. */
+backendState.control = { action: '', ack: 'idle', detail: '' };
+const emergencyStopLatch = () => parseEmergencyStop(store.get('emergencyStop', null));
+function setEmergencyStopLatch(sessionId) {
+  store.set('emergencyStop', makeEmergencyStop(sessionId, nowISO()));
+}
+function clearEmergencyStopLatch() {
+  try { localStorage.removeItem('twin-emergencyStop'); } catch { warnStorageFailure(); }
+}
+/* Send a control action to the backend/agent endpoint. Returns an honest
+   ack object; never throws. Falls back to the session event + transition
+   endpoints only when /control is not deployed yet (404/405). */
+async function sendControl(action) {
+  const sessionId = backendState.sessionId;
+  if (!sessionId) {
+    return { acknowledged: false, agentAcknowledged: false, localOnly: true,
+      detail: 'local only — no backend session' };
+  }
+  const base = `/v1/sessions/${encodeURIComponent(sessionId)}`;
+  try {
+    const response = await backendFetch(`${base}/control`, {
+      method: 'POST', body: controlRequest(action)
+    });
+    return { ...interpretControlAck(action, response), localOnly: false };
+  } catch (err) {
+    if (err.status !== 404 && err.status !== 405) {
+      return { acknowledged: false, agentAcknowledged: false, localOnly: false,
+        detail: `control request failed: ${err.message}` };
+    }
+  }
+  const fallback = controlFallback(action);
+  try {
+    await backendFetch(`${base}/events`, {
+      method: 'POST',
+      body: { type: fallback.eventType, payload: { source: 'studio' } }
+    });
+  } catch (err) {
+    return { acknowledged: false, agentAcknowledged: false, localOnly: false,
+      detail: `backend event failed: ${err.message}` };
+  }
+  let transitionNote = '';
+  try {
+    await backendFetch(`${base}/transition`, {
+      method: 'POST', body: { to: fallback.transitionTo }
+    });
+  } catch (err) {
+    transitionNote = `; session transition not applied (${err.message})`;
+  }
+  return { acknowledged: true, agentAcknowledged: false, localOnly: false,
+    detail: 'backend recorded; agent ack pending — external meeting still needs agent data channel / OBS' + transitionNote };
+}
+
+/* ---------- View timer registry ----------
+   Every timer created by a view (preview session clock, speaking
+   indicator, delayed preview answers, render-preview progress) is
+   registered here. render() clears the registry on every route change,
+   so nothing from a view the user has left can fire afterwards. The
+   toast and download timers are deliberately global: they must survive
+   navigation (for example "Consent saved" while moving to Studio). */
+const viewTimers = new Set();
+function trackTimeout(callback, delay) {
+  const id = setTimeout(() => { viewTimers.delete(id); callback(); }, delay);
+  viewTimers.add(id);
+  return id;
+}
+function trackInterval(callback, delay) {
+  const id = setInterval(callback, delay);
+  viewTimers.add(id);
+  return id;
+}
+function clearTrackedTimer(id) {
+  if (id === null || id === undefined) return;
+  clearTimeout(id);
+  clearInterval(id);
+  viewTimers.delete(id);
+}
+function clearViewTimers() {
+  viewTimers.forEach((id) => { clearTimeout(id); clearInterval(id); });
+  viewTimers.clear();
+}
 
 let toastTimer = null;
 function say(message) {
@@ -69,19 +253,9 @@ const profile = () => store.get('profile', { name: store.get('name', ''), role: 
 const consentActive = () => store.get('consent', false) === true;
 const displayName = () => (profile().name || '').trim() || 'Viswatra AI Twin';
 
-/* ---------- Seed knowledge base (generic, no prices) ---------- */
-const KB_SEED = [
-  { q: 'What services does Viswatra offer?', a: 'Viswatra builds websites, web applications and AI products for businesses — from a professional online presence to customer-facing tools that help you get enquiries, bookings and repeat customers. Tell me about your business and I will note exactly what you need.', tags: 'services offer build website app product' },
-  { q: 'Who are you? Are you a real person?', a: 'I am a disclosed AI representative of Viswatra Technologies. I am not a live person and I never pretend to be one. I can explain our services, answer questions from approved information, and record your requirements for the team to follow up.', tags: 'who ai real person human identity disclosed' },
-  { q: 'How does the process work?', a: 'First we understand your requirement in a short discovery call. Then we share a clear plan — scope, timeline and next steps — in writing. Development happens in stages with regular updates, and you review before anything goes live.', tags: 'process how work steps start begin' },
-  { q: 'How long will my project take?', a: 'Timelines depend on scope. A focused business website is usually faster than a full application with logins and payments. Share your requirement and the team will confirm a realistic timeline in writing before work begins.', tags: 'time long timeline duration weeks delivery' },
-  { q: 'What do you need from us to start?', a: 'Three things help most: what your business does, who your customers are, and what result you want — more calls, bookings, orders or enquiries. Any existing logo, photos or content you already have is a bonus; we can guide you on the rest.', tags: 'need start requirements information logo content' },
-  { q: 'Can you redesign our existing website?', a: 'Yes. We review your current site first — speed, mobile experience, search visibility and how easily customers can contact you — then rebuild what is holding it back while keeping what already works.', tags: 'redesign existing website improve revamp' },
-  { q: 'Will our website work on mobile phones?', a: 'Yes. Every site is designed mobile-first and checked on phones, tablets and desktops, because most customers will first find you on a phone.', tags: 'mobile phone responsive tablet' },
-  { q: 'Can customers book or order through the website?', a: 'Yes — booking forms, enquiry forms, WhatsApp contact, online ordering and payments can be built in, depending on what your business needs. I can record your exact requirement for the team.', tags: 'booking order payment enquiry whatsapp customers' },
-  { q: 'Do you help after the website goes live?', a: 'Yes. Support, updates and improvements continue after launch, and we track whether the site is actually bringing enquiries — a website should work as a sales system, not just an online brochure.', tags: 'support after launch maintenance help updates' },
-  { q: 'How do we contact the team directly?', a: 'Share your name, business and requirement here and I will save it as a follow-up note for the team. You can also reach Viswatra Technologies, Hitech City, Hyderabad through the contact details shared with your meeting invite.', tags: 'contact reach team call email follow up' }
-];
+/* KB_SEED, SCRIPT_TEMPLATES, avatarSVG, PLATFORMS, MEETING_MODES,
+   AGENCY_TEMPLATES, NOTE_TYPES and their label helpers live in
+   assets/content.js, loaded before this file. */
 function knowledge() {
   if (!store.has('kb')) {
     store.set('kb', KB_SEED.map((item) => ({ id: uid(), ...item })));
@@ -90,59 +264,48 @@ function knowledge() {
   return Array.isArray(kb) ? kb : [];
 }
 
-/* ---------- Script templates ---------- */
-const SCRIPT_TEMPLATES = [
-  {
-    id: 'intro', title: 'Introduction & disclosure',
-    body: 'Hello, and thank you for your time. I am the disclosed AI representative of Viswatra Technologies — I am not a live person, and I will always be clear about that. I can explain what we build, answer your questions, and record your requirements carefully so the team can follow up with a clear plan. Shall we begin with a little about your business?'
-  },
-  {
-    id: 'pitch', title: 'Services pitch',
-    body: 'Viswatra builds websites and AI products that work as sales systems, not just online brochures. We focus on three outcomes: customers find you easily, customers can contact or book you in seconds, and customers come back. Everything is designed mobile-first, loads fast, and is checked on every screen size before it goes live.'
-  },
-  {
-    id: 'discovery', title: 'Discovery questions',
-    body: 'To understand your requirement, may I ask a few questions? What does your business do, and who are your customers? How do customers reach you today — calls, WhatsApp, walk-ins? What is the one result you want most from a website or app? And is there a date you are working towards? I will note everything for the team.'
-  },
-  {
-    id: 'closing', title: 'Closing & next steps',
-    body: 'Thank you — I have recorded your requirements and questions from this meeting. The next step is simple: the team will review these notes and share a clear written plan covering scope, timeline and next steps. If anything else comes to mind, please share it now and I will add it to the notes.'
-  }
-];
-
-/* ---------- Avatar mark (abstract, premium) ---------- */
-const avatarSVG = `
-<svg viewBox="0 0 300 360" role="img" aria-label="Abstract disclosed AI avatar mark">
-  <defs>
-    <linearGradient id="twinGold" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#e8bc4a"/><stop offset="1" stop-color="#b8860b"/>
-    </linearGradient>
-    <linearGradient id="twinNavy" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#123a7d"/><stop offset="1" stop-color="#071a3d"/>
-    </linearGradient>
-  </defs>
-  <circle cx="150" cy="146" r="112" fill="none" stroke="url(#twinGold)" stroke-width="2.5"/>
-  <circle cx="150" cy="146" r="94" fill="none" stroke="rgba(7,26,61,.18)" stroke-width="1.5"/>
-  <circle cx="150" cy="146" r="80" fill="url(#twinNavy)"/>
-  <path d="M104 96l46 102L196 96h-24l-22 52-22-52Z" fill="#ffffff"/>
-  <path d="M178 96h17l-36 80-9-21Z" fill="url(#twinGold)"/>
-  <path d="M52 322c30-28 62-42 98-42s68 14 98 42" stroke="#071a3d" stroke-width="9" fill="none" stroke-linecap="round" opacity=".85"/>
-  <circle cx="150" cy="34" r="4" fill="#d4a020"/>
-  <circle cx="262" cy="146" r="4" fill="#d4a020"/>
-  <circle cx="38" cy="146" r="4" fill="#d4a020"/>
-</svg>`;
-
-const shieldSVG = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 12l2 2 4-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-
-const PLATFORMS = ['Zoom', 'Microsoft Teams', 'Google Meet'];
-const NOTE_TYPES = [
-  { id: 'note', label: 'Note' },
-  { id: 'requirement', label: 'Requirement' },
-  { id: 'action', label: 'Action item' },
-  { id: 'question', label: 'Open question' }
-];
-const noteTypeLabel = (id) => (NOTE_TYPES.find((t) => t.id === id) || NOTE_TYPES[0]).label;
-
+/* Client Requirement OS (studio mirror of agent/src/requirement_os.py):
+   deterministic brief from captured notes — no invented pricing/dates. */
+function requirementBrief(list) {
+  const text = list.map((n) => `${n.title}. ${n.body || ''}`).join('\n');
+  const lines = text.split(/[\n.;]+/).map((x) => x.trim()).filter(Boolean);
+  const pick = (re) => [...new Set(lines.filter((l) => re.test(l)))].slice(0, 8);
+  const brief = {
+    scope: list.filter((n) => n.type === 'requirement').map((n) => n.title),
+    budget: pick(/\brs\.?\b|budget|lakh|rupees/i),
+    timeline: pick(/within|by next|urgent|asap|\d+\s*(days|weeks|months)/i),
+    decisionMaker: pick(/owner|founder|director|decide|approve/i)[0] || '',
+    objections: pick(/expensive|costly|concern|worried|not sure|doubt/i),
+    approvals: pick(/approved|go ahead|proceed|confirmed|agreed/i),
+    nextActions: list.filter((n) => n.type === 'action').map((n) => n.title),
+    openQuestions: list.filter((n) => n.type === 'question').map((n) => n.title)
+  };
+  if (!brief.scope.length) brief.scope = pick(/need|want|require|looking for/i);
+  if (!brief.nextActions.length) brief.nextActions = pick(/send|share|schedule|call|follow up/i);
+  brief.confidence = (brief.scope.length ? 25 : 0) + (brief.budget.length ? 15 : 0)
+    + (brief.timeline.length ? 15 : 0) + (brief.decisionMaker ? 15 : 0)
+    + (brief.nextActions.length ? 15 : 0)
+    + ((brief.approvals.length || brief.objections.length) ? 15 : 0);
+  brief.flags = [];
+  if (brief.budget.length) brief.flags.push('Budget mentioned — owner confirms pricing in writing');
+  if (brief.timeline.length) brief.flags.push('Timeline mentioned — owner confirms dates');
+  if (brief.objections.length) brief.flags.push('Objection raised — owner follow-up');
+  if (!brief.decisionMaker) brief.flags.push('Decision-maker not identified');
+  if (!brief.scope.length) brief.flags.push('Scope unclear — discovery still open');
+  if (brief.confidence < 60) brief.flags.push(`Low confidence (${brief.confidence}/100) — human review before proposal`);
+  return brief;
+}
+function briefMarkdown(b) {
+  const block = (t, items) => `## ${t}\n${items.length ? items.map((i) => `- ${i}`).join('\n') : '- None captured'}`;
+  return ['# Client requirement brief', '', `Confidence: ${b.confidence}/100`, '',
+    block('Scope', b.scope), '', block('Budget mentions (owner review)', b.budget), '',
+    block('Timeline mentions (owner review)', b.timeline), '',
+    `## Decision-maker\n- ${b.decisionMaker || 'Not identified'}`, '',
+    block('Objections', b.objections), '', block('Approvals', b.approvals), '',
+    block('Next actions', b.nextActions), '', block('Open questions', b.openQuestions), '',
+    block('Human-review flags', b.flags), '',
+    'Captured by disclosed AI representative; owner review required before proposal.'].join('\n');
+}
 const meetings = () => { const m = store.get('meetings', []); return Array.isArray(m) ? m : []; };
 const notes = () => { const n = store.get('notes', []); return Array.isArray(n) ? n : []; };
 const renders = () => { const r = store.get('renders', []); return Array.isArray(r) ? r : []; };
@@ -150,6 +313,20 @@ const meetingTitle = (id) => {
   const m = meetings().find((x) => x.id === id);
   return m ? (m.client || m.goal || 'Meeting') : '';
 };
+
+function previewBanner() {
+  if (backendState.connected) {
+    return `<div class="preview-banner" role="note">Backend connected for notes, knowledge and session records — the live meeting agent still needs its data channel / OBS bridge, so this page remains a preview for meetings.</div>`;
+  }
+  return `<div class="preview-banner" role="note">Local studio preview — data stays in this browser, not connected to live agent/backend yet. Connect a backend in Settings to sync.</div>`;
+}
+
+/* Shown wherever the user types data that will be persisted (audit #2
+   item 10): localStorage is unencrypted, so warn at entry point, not
+   only in Settings. Clear-all lives in Settings. */
+function storageNotice() {
+  return `<p class="hint" role="note">Saved unencrypted in this browser only — do not enter passwords, API keys, payment details or other secrets. Clear all local data anytime in <a href="#/settings">Settings</a>.</p>`;
+}
 
 function consentNotice() {
   if (consentActive()) return '';
@@ -161,11 +338,12 @@ function consentNotice() {
 
 /* ================= Landing ================= */
 function viewLanding() {
-  const latency = [
+  const latencyTargets = [
     ['Speech recognition', 220], ['Answer generation', 380],
     ['Voice synthesis', 240], ['Avatar & lip-sync', 120]
   ];
   return `
+  ${previewBanner()}
   <section class="hero">
     <div>
       <span class="badge">${shieldSVG} Disclosed AI Avatar</span>
@@ -215,7 +393,7 @@ function viewLanding() {
     <div class="section-head">
       <p class="eyebrow">Meeting platforms</p>
       <h2 id="platforms-title">Desktop-first, on the tools clients already use</h2>
-      <p class="lead">Prepare once, then join from the desktop app as a virtual camera and microphone.
+      <p class="lead">Prepare once here; joining from the desktop app as a virtual camera and microphone is the supervised meeting bridge being validated — it is not connected from this preview yet.
       Phone-call support follows in a later phase.</p>
     </div>
     <div class="grid">
@@ -230,9 +408,10 @@ function viewLanding() {
     <div class="panel">
       <p class="eyebrow">Response latency budget</p>
       <h2 id="latency-title" style="font-size:34px">Under one second, end to end</h2>
-      <p class="mut">Target budget for a natural conversation. Each stage is measured in the live session
-      preview so slow stages are visible, never hidden.</p>
-      ${latency.map(([label, ms]) => `<div class="latency-row">
+      <p class="mut">Target budget for a natural conversation. Stage timings in the session
+      preview are simulated against this budget until a live agent is connected.</p>
+      <p><span class="pill gold">Simulated preview — not live telemetry</span></p>
+      ${latencyTargets.map(([label, ms]) => `<div class="latency-row">
         <span>${esc(label)}</span>
         <span class="latency-bar" aria-hidden="true"><i style="width:${Math.round(ms / 10)}%"></i></span>
         <span class="latency-ms">${ms} ms</span></div>`).join('')}
@@ -272,7 +451,15 @@ function viewOnboarding() {
   <h2>Consent first. Always.</h2>
   <p class="lead">Your twin is created only from media you own, only for uses you approve,
   and every output stays labelled. All three checks are required.</p>
+  <ol class="hint" aria-label="Onboarding steps">
+    <li>Consent (this step) — revocable anytime</li>
+    <li>Twin setup — name, role, languages, approved knowledge</li>
+    <li>Test meeting — disclosure, takeover drill, notes check</li>
+    <li>Plan &amp; minutes — choose in Settings; billing is not enabled yet, no payment is taken</li>
+    <li>Client meetings — invite always carries the AI pre-disclosure</li>
+  </ol>
   <div style="height:26px"></div>
+  ${previewBanner()}
   <form class="panel" id="consent-form" novalidate>
     <div class="field-row">
       <div>
@@ -298,6 +485,7 @@ function viewOnboarding() {
       I understand it must never be used for impersonation, interviews, or undisclosed calls.</label>
     <label class="check"><input type="checkbox" class="consent-check" required>
       I agree every meeting and video shows a clear AI disclosure.</label>
+    ${storageNotice()}
     <div class="form-actions">
       <button class="btn" type="submit" id="consent-submit" disabled>Save consent &amp; continue</button>
       <span class="small-text" id="consent-hint">Enter a display name and complete all three checks to continue.</span>
@@ -354,6 +542,7 @@ function viewStudio() {
     ? `${esc(displayName())}${p.role ? ' · ' + esc(p.role) : ''} — consent active, disclosure always on.`
     : 'Complete consent, then prepare meetings, scripts and knowledge in one place.'}</p>
   <div style="height:24px"></div>
+  ${previewBanner()}
   ${consentNotice()}
   <section class="grid four" aria-label="Summary">
     <article class="card stat-card"><small>Consent</small><div class="big">${consentActive() ? 'Active' : 'Pending'}</div>
@@ -374,7 +563,7 @@ function viewStudio() {
       <a class="btn" href="#/meeting">Prepare a meeting</a>
       <a class="btn gold" href="#/live">Live session preview</a>
       <a class="btn ghost" href="#/script">Edit script</a>
-      <a class="btn ghost" href="#/render">Render queue</a>
+      <a class="btn ghost" href="#/render">Render preview</a>
     </div>
   </section>
 
@@ -417,6 +606,7 @@ function viewMeeting() {
   <p class="lead">Set the platform, client and goal. The disclosure message updates as you type —
   send it before the meeting so every participant knows in advance.</p>
   <div style="height:24px"></div>
+  ${previewBanner()}
   ${consentNotice()}
   <section class="split wide-left">
     <form class="panel" id="meeting-form">
@@ -436,11 +626,33 @@ function viewMeeting() {
       <input id="m-client" name="client" required placeholder="e.g. Sunrise Dental, Hyderabad" autocomplete="off">
       <label for="m-goal">Meeting goal</label>
       <input id="m-goal" name="goal" required placeholder="e.g. understand their website requirement and agree next steps" autocomplete="off">
+      <div class="field-row">
+        <div>
+          <label for="m-mode">Meeting mode</label>
+          <select id="m-mode" name="mode">
+            ${MEETING_MODES.map((m) => `<option value="${m.id}" ${m.id === 'participate' ? 'selected' : ''}>${m.label}</option>`).join('')}
+          </select>
+        </div>
+        <div>
+          <label for="m-template">Agency template</label>
+          <select id="m-template" name="template">
+            ${AGENCY_TEMPLATES.map((t) => `<option value="${t.id}">${t.label}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <label for="m-link">Meeting link (Meet / Zoom / Teams — generates join plan)</label>
+      <input id="m-link" name="link" placeholder="https://meet.google.com/xxx-xxxx-xxx" autocomplete="off">
+      <div class="readonly-box" id="joinplan-preview" aria-live="polite">Join plan will appear here.</div>
+      <label for="m-invite">Paste calendar invite (optional — generates pre-brief)</label>
+      <textarea id="m-invite" name="invite" placeholder="Title: Website discussion&#10;Attendees: client@example.com&#10;Agenda: understand requirement on Google Meet"></textarea>
+      <div class="form-actions"><button class="btn ghost" type="button" id="gen-prebrief">Generate pre-brief</button></div>
+      <div class="readonly-box" id="prebrief-preview" aria-live="polite">Pre-brief will appear here.</div>
       <label for="m-agenda">Agenda</label>
       <textarea id="m-agenda" name="agenda" placeholder="1. Introduction and disclosure&#10;2. Their business and customers&#10;3. Requirement and timeline&#10;4. Next steps"></textarea>
+      ${storageNotice()}
       <div class="form-actions">
         <button class="btn" type="submit">Save meeting</button>
-        <a class="btn ghost" href="#/live">Open live session</a>
+        <a class="btn ghost" href="#/live">Open live preview</a>
       </div>
     </form>
     <div class="panel">
@@ -463,11 +675,12 @@ function viewMeeting() {
           <span class="pill gold">${esc(m.platform || '')}</span>
         </div>
         <p><strong>Goal:</strong> ${esc(m.goal || '—')}</p>
+        <p class="small-text">${esc(modeLabel(m.mode))} · ${esc(templateLabel(m.template))}</p>
         ${m.agenda ? `<p>${nl2br(m.agenda)}</p>` : ''}
         <p class="small-text">${m.when ? esc(fmtDate(m.when)) : 'Time not set'} · Disclosure message ready</p>
         <div class="item-actions">
           <button class="btn small ghost" type="button" data-copy-meeting="${esc(m.id)}">Copy disclosure</button>
-          <a class="btn small ghost" href="#/live">Live session</a>
+          <a class="btn small ghost" href="#/live">Live preview</a>
           <a class="btn small ghost" href="#/notes">Notes</a>
           <button class="link-btn danger" type="button" data-delete-meeting="${esc(m.id)}">Delete</button>
         </div>
@@ -485,7 +698,11 @@ function bindMeeting() {
     when: form.querySelector('#m-when').value,
     client: form.querySelector('#m-client').value.trim(),
     goal: form.querySelector('#m-goal').value.trim(),
-    agenda: form.querySelector('#m-agenda').value.trim()
+    agenda: form.querySelector('#m-agenda').value.trim(),
+    mode: form.querySelector('#m-mode').value,
+    template: form.querySelector('#m-template').value,
+    invite: form.querySelector('#m-invite').value.trim(),
+    link: form.querySelector('#m-link')?.value.trim() || ''
   });
   const refresh = () => { preview.textContent = disclosureMessage(read()); };
   form.addEventListener('input', refresh);
@@ -493,6 +710,26 @@ function bindMeeting() {
   refresh();
   document.querySelector('#copy-disclosure').addEventListener('click', () =>
     copyText(disclosureMessage(read()), 'Disclosure message copied'));
+  form.querySelector('#m-link')?.addEventListener('input', (e) => {
+    const v = e.target.value.trim();
+    const box = document.querySelector('#joinplan-preview');
+    const meet = v.match(/meet\.google\.com\/([a-z]{3}-[a-z]{4}-[a-z]{3})/i);
+    const zoom = v.match(/zoom\.us\/(?:j|wc\/join)\/(\d{9,11})/i);
+    const teams = /teams\.(microsoft|live)\.com\//i.test(v);
+    box.textContent = meet ? `Google Meet ${meet[1]} — join as "AI Representative - disclosed AI", OBS Virtual Camera + VB-CABLE mic, host admits, spoken disclosure first.`
+      : zoom ? `Zoom ${zoom[1]} — join as "AI Representative - disclosed AI", OBS rig, passcode from invite if asked, spoken disclosure first.`
+      : teams ? 'Microsoft Teams — organiser admits from lobby, OBS rig, spoken disclosure first.'
+      : v ? 'Link not recognised as Meet / Zoom / Teams — check before joining.' : 'Join plan will appear here.';
+  });
+  document.querySelector('#gen-prebrief')?.addEventListener('click', () => {
+    const d = read();
+    const emails = [...new Set((d.invite.match(/[\w.+-]+@[\w-]+\.[\w.]+/g) || []))];
+    const platform = /zoom/i.test(d.invite) ? 'Zoom' : /teams/i.test(d.invite) ? 'Microsoft Teams' : /meet/i.test(d.invite) ? 'Google Meet' : d.platform;
+    const agenda = (d.invite.match(/(?:agenda|goal|purpose)\s*[:\-]\s*([^\n]+)/i) || [])[1] || d.goal;
+    document.querySelector('#prebrief-preview').textContent =
+      `Meeting: ${d.client || 'Client meeting'} (${platform})\nMode: ${modeLabel(d.mode)} | Template: ${templateLabel(d.template)}\nAttendees: ${emails.join(', ') || 'not listed'}\nGoal: ${agenda || 'discovery and requirement capture'}\nNever commit on: pricing, deadlines, contracts — escalate to owner.\nDisclosure: AI representative, not a live person — state at start, keep label visible.`;
+    say('Pre-brief generated');
+  });
   form.addEventListener('submit', (event) => {
     event.preventDefault();
     const data = read();
@@ -557,14 +794,16 @@ function answerQuestion(question) {
   };
 }
 
-/* Simulated stage latency, measured against the 1,000 ms budget */
-function measureLatency() {
-  const stage = (min, max) => Math.round(min + Math.random() * (max - min));
+/* Simulated preview stage timings, shown against the 1,000 ms target
+   budget. These are illustrative values generated in the browser with
+   Math.random — not measurements from a live agent. */
+function simulatePreviewLatency() {
+  const simulatedStage = (min, max) => Math.round(min + Math.random() * (max - min));
   const parts = [
-    ['Speech recognition', stage(140, 260)],
-    ['Answer generation', stage(240, 430)],
-    ['Voice synthesis', stage(150, 280)],
-    ['Avatar & lip-sync', stage(70, 150)]
+    ['Speech recognition', simulatedStage(140, 260)],
+    ['Answer generation', simulatedStage(240, 430)],
+    ['Voice synthesis', simulatedStage(150, 280)],
+    ['Avatar & lip-sync', simulatedStage(70, 150)]
   ];
   return { parts, total: parts.reduce((sum, [, ms]) => sum + ms, 0) };
 }
@@ -572,14 +811,23 @@ function measureLatency() {
 /* ================= Live session ================= */
 let liveState = { status: 'idle', meetingId: '', log: [] };
 
+function controlAckText() {
+  const control = backendState.control || { action: '', ack: 'idle', detail: '' };
+  if (!control.action) return 'Control: no takeover or emergency-stop command sent yet.';
+  const label = { takeover: 'Takeover', resume: 'Resume', emergency_stop: 'Emergency stop' }[control.action] || control.action;
+  return `Control: ${label} — ${control.detail || control.ack}.`;
+}
+
 function viewLive() {
   const ms = meetings();
   return `
-  <p class="eyebrow">Live session</p>
+  <p class="eyebrow">Live session preview · Simulated</p>
   <h2>Meeting room preview</h2>
   <p class="lead">Rehearse the exact flow your twin follows: disclosure first, approved answers,
-  honest follow-ups, and every question captured into notes.</p>
+  honest follow-ups, and every question captured into notes. This is a simulated preview in
+  your browser — no live agent joins a meeting from here yet.</p>
   <div style="height:24px"></div>
+  ${previewBanner()}
   ${consentNotice()}
   <section class="meeting" id="live-meeting" aria-label="Live meeting preview">
     <div class="banner">AI Avatar — Disclosed · Not a live person</div>
@@ -593,7 +841,8 @@ function viewLive() {
         <div class="waveform" aria-hidden="true">${'<i></i>'.repeat(17)}</div>
         <div class="session-state">
           <span class="pill" id="session-pill">Not started</span>
-          <span id="session-timer" aria-label="Session time">00:00</span>
+          <span class="pill gold">Simulated preview</span>
+          <span id="session-timer" aria-label="Preview session time">00:00</span>
         </div>
         <label for="live-meeting-select" style="color:#fff">Linked meeting</label>
         <select id="live-meeting-select">
@@ -601,19 +850,25 @@ function viewLive() {
           ${ms.map((m) => `<option value="${esc(m.id)}" ${liveState.meetingId === m.id ? 'selected' : ''}>${esc(m.client || 'Client meeting')} · ${esc(m.platform || '')}</option>`).join('')}
         </select>
         <div class="form-actions">
-          <button class="btn gold" type="button" id="session-start">Start session</button>
+          <button class="btn gold" type="button" id="session-start">Start preview</button>
           <button class="btn ghost" type="button" id="session-pause" style="color:#fff;border-color:#fff" disabled>Pause</button>
+          <button class="btn ghost" type="button" id="session-takeover" style="color:#fff;border-color:#fff" disabled>Human takeover</button>
+          <button class="btn ghost" type="button" id="session-resume" style="color:#fff;border-color:#fff" disabled>Resume twin</button>
+          <button class="btn danger" type="button" id="session-emergency">Emergency stop</button>
           <button class="btn ghost" type="button" id="session-end" style="color:#fff;border-color:#fff" disabled>End &amp; save notes</button>
         </div>
-        <div class="latency-panel" aria-label="Response latency">
+        <p class="control-ack" id="control-ack" role="status" aria-live="polite">${esc(controlAckText())}</p>
+        <div id="emergency-banner"></div>
+        <div class="latency-panel" aria-label="Simulated response latency preview">
           <h3 style="color:#fff;margin-bottom:6px">Response latency</h3>
-          <p class="small-text" style="color:rgba(255,255,255,.75);margin:0 0 8px">Budget: 1,000 ms end to end.</p>
-          <div id="latency-body"><p class="small-text" style="color:rgba(255,255,255,.75)">Ask a question to measure each stage.</p></div>
+          <p style="margin:0 0 8px"><span class="pill gold">Simulated preview — not live telemetry</span></p>
+          <p class="small-text" style="color:rgba(255,255,255,.75);margin:0 0 8px">Illustrative stage timings against a 1,000 ms target budget.</p>
+          <div id="latency-body"><p class="small-text" style="color:rgba(255,255,255,.75)">Ask a question to see simulated stage timings.</p></div>
         </div>
       </div>
       <div>
         <div class="chat" id="chat" aria-live="polite" aria-label="Conversation">
-          <div class="bubble twin"><small>${esc(displayName())} · Disclosed AI</small>Start the session and I will introduce myself with full disclosure, then answer client questions from approved knowledge.</div>
+          <div class="bubble twin"><small>${esc(displayName())} · Disclosed AI · Simulated preview</small>Start the preview and I will introduce myself with full disclosure, then answer client questions from approved knowledge.</div>
         </div>
         <form class="ask-row" id="ask-form">
           <label class="skip" for="ask-input">Client question</label>
@@ -625,7 +880,9 @@ function viewLive() {
             .map((q) => `<button type="button" data-quick="${esc(q)}">${esc(q)}</button>`).join('')}
         </div>
         <p class="small-text" style="color:rgba(255,255,255,.75);margin-top:16px">
-          Every question and answer is captured into Notes when you end the session.
+          Human takeover pauses this local preview immediately, cancels any pending answer and sends a takeover control command to the backend session; the acknowledgement state above shows whether the backend — and separately the agent — confirmed. Emergency stop also latches in this browser across reloads until you clear it. Taking over an external Zoom/Teams/Meet call still needs the agent data channel / OBS bridge, which this page cannot do by itself. Resume only when ready.
+          Simulated preview: answers come from approved knowledge saved in this browser.
+          Every question and answer is captured into Notes when you end the preview.
           Unknown answers are saved as open questions — never guessed.</p>
       </div>
     </div>
@@ -640,26 +897,79 @@ function bindLive() {
   const timerEl = root.querySelector('#session-timer');
   const startBtn = root.querySelector('#session-start');
   const pauseBtn = root.querySelector('#session-pause');
+  const takeoverBtn = root.querySelector('#session-takeover');
+  const resumeBtn = root.querySelector('#session-resume');
+  const emergencyBtn = root.querySelector('#session-emergency');
+  const ackEl = root.querySelector('#control-ack');
+  const emergencyBanner = root.querySelector('#emergency-banner');
   const endBtn = root.querySelector('#session-end');
   const askForm = root.querySelector('#ask-form');
   const askInput = root.querySelector('#ask-input');
   const askSubmit = root.querySelector('#ask-submit');
   const meetingSelect = root.querySelector('#live-meeting-select');
   let seconds = 0;
-  let timer = null;
+  let sessionTimer = null;
   let speakingTimer = null;
+  const pendingAnswerTimers = new Set();
+  let generation = 0;
+  const cancelPendingAnswers = () => {
+    generation += 1;
+    pendingAnswerTimers.forEach((id) => clearTrackedTimer(id));
+    pendingAnswerTimers.clear();
+  };
+  const stopSessionTimers = () => {
+    cancelPendingAnswers();
+    clearTrackedTimer(sessionTimer); sessionTimer = null;
+    clearTrackedTimer(speakingTimer); speakingTimer = null;
+  };
 
+  const showAck = (action, ack, detail) => {
+    backendState.control = { action, ack, detail };
+    if (ackEl) ackEl.textContent = controlAckText();
+  };
+  const showEmergencyBanner = () => {
+    const latch = emergencyStopLatch();
+    if (!emergencyBanner) return;
+    if (!latch) { emergencyBanner.innerHTML = ''; return; }
+    const when = latch.at ? ` at ${fmtDate(latch.at)}` : '';
+    const session = latch.sessionId
+      ? ` for backend session ${esc(latch.sessionId.slice(0, 8))}…` : '';
+    emergencyBanner.innerHTML = `<div class="emergency-banner" role="alert">
+      <strong>Emergency stop is latched</strong>${esc(when)}${session}. The twin stays
+      stopped in this browser across reloads until you clear it.
+      <button class="btn ghost" type="button" id="emergency-clear">Clear emergency stop</button>
+    </div>`;
+    emergencyBanner.querySelector('#emergency-clear').addEventListener('click', () => {
+      if (!confirm('Clear the emergency stop? Only do this after confirming the agent/meeting has actually stopped.')) return;
+      clearEmergencyStopLatch();
+      showEmergencyBanner();
+      if (liveState.status === 'stopped') setStatus('idle', 'Emergency stop cleared — not started');
+      say('Emergency stop cleared');
+    });
+  };
   const setStatus = (status, label) => {
     liveState.status = status;
     pill.textContent = label;
-    pill.className = 'pill' + (status === 'live' ? ' ok' : status === 'paused' ? ' gold' : '');
+    pill.className = 'pill' + (status === 'live' ? ' ok'
+      : status === 'paused' || status === 'takeover' ? ' gold'
+      : status === 'stopped' ? ' bad' : '');
     const active = status === 'live';
     askInput.disabled = !active;
     askSubmit.disabled = !active;
-    startBtn.disabled = status === 'live' || status === 'paused';
+    startBtn.disabled = status !== 'idle' || Boolean(emergencyStopLatch());
     pauseBtn.disabled = !(status === 'live' || status === 'paused');
+    takeoverBtn.disabled = !(status === 'live' || status === 'paused' || status === 'takeover');
+    takeoverBtn.textContent = status === 'takeover' ? 'Retry takeover' : 'Human takeover';
+    resumeBtn.disabled = status !== 'takeover';
+    emergencyBtn.disabled = status === 'stopped';
     pauseBtn.textContent = status === 'paused' ? 'Resume' : 'Pause';
     endBtn.disabled = status === 'idle';
+  };
+  const haltLocally = () => {
+    clearTrackedTimer(sessionTimer); sessionTimer = null;
+    cancelPendingAnswers();
+    clearTrackedTimer(speakingTimer); speakingTimer = null;
+    root.classList.remove('speaking');
   };
   const tick = () => {
     seconds += 1;
@@ -677,17 +987,18 @@ function bindLive() {
   };
   const speak = (ms) => {
     root.classList.add('speaking');
-    clearTimeout(speakingTimer);
-    speakingTimer = setTimeout(() => root.classList.remove('speaking'), ms || 2600);
+    clearTrackedTimer(speakingTimer);
+    speakingTimer = trackTimeout(() => root.classList.remove('speaking'), ms || 2600);
   };
-  const showLatency = ({ parts, total }) => {
-    const within = total <= 1000;
+  const showSimulatedLatency = ({ parts, total }) => {
+    const withinTarget = total <= 1000;
     root.querySelector('#latency-body').innerHTML =
       parts.map(([label, ms]) => `<div class="latency-row"><span>${esc(label)}</span>
         <span class="latency-bar" aria-hidden="true"><i style="width:${Math.min(100, Math.round(ms / 5))}%"></i></span>
         <span class="latency-ms">${ms} ms</span></div>`).join('')
-      + `<div class="latency-total" style="color:#fff"><span>Total</span>
-         <span>${total} ms <span class="pill ${within ? 'ok' : 'bad'}">${within ? 'Within 1s budget' : 'Over budget'}</span></span></div>`;
+      + `<div class="latency-total" style="color:#fff"><span>Simulated total</span>
+         <span>${total} ms <span class="pill ${withinTarget ? 'ok' : 'bad'}">${withinTarget ? 'Within 1s target' : 'Over 1s target'}</span></span></div>`
+      + `<p class="small-text" style="color:rgba(255,255,255,.75)">Simulated preview — not live telemetry.</p>`;
   };
   const ask = (question) => {
     const q = question.trim();
@@ -695,23 +1006,29 @@ function bindLive() {
     addBubble('client', 'Client', q);
     const started = performance.now();
     const answer = answerQuestion(q);
-    const computeMs = Math.max(1, Math.round(performance.now() - started));
-    const latency = measureLatency();
+    const localAnswerMs = Math.max(1, Math.round(performance.now() - started));
+    const simulatedLatency = simulatePreviewLatency();
     speak(Math.min(4200, 1400 + answer.text.length * 9));
-    setTimeout(() => {
+    const answerGeneration = generation;
+    const answerTimer = trackTimeout(() => {
+      pendingAnswerTimers.delete(answerTimer);
+      if (answerGeneration !== generation || liveState.status !== 'live' || !root.isConnected) return;
       addBubble('twin', `${displayName()} · Disclosed AI · ${answer.source}`, answer.text);
-      showLatency(latency);
-      liveState.log.push({ q, a: answer.text, source: answer.source, latencyMs: latency.total, computeMs, at: nowISO() });
+      showSimulatedLatency(simulatedLatency);
+      liveState.log.push({ q, a: answer.text, source: answer.source, simulatedLatencyMs: simulatedLatency.total, localAnswerMs, at: nowISO() });
     }, 450);
+    pendingAnswerTimers.add(answerTimer);
   };
 
   meetingSelect.addEventListener('change', () => { liveState.meetingId = meetingSelect.value; });
   startBtn.addEventListener('click', () => {
+    if (emergencyStopLatch()) { say('Emergency stop is latched — clear it before starting'); showEmergencyBanner(); return; }
     if (!consentActive()) { say('Complete consent before starting a session'); location.hash = '#/onboarding'; return; }
+    stopSessionTimers();
     liveState = { status: 'live', meetingId: meetingSelect.value, log: [] };
     seconds = 0; timerEl.textContent = '00:00';
-    clearInterval(timer); timer = setInterval(tick, 1000);
-    setStatus('live', 'Live — disclosure on screen');
+    sessionTimer = trackInterval(tick, 1000);
+    setStatus('live', 'Preview running — disclosure on screen');
     const intro = SCRIPT_TEMPLATES[0].body;
     addBubble('twin', `${displayName()} · Disclosed AI · Introduction`, intro);
     liveState.log.push({ q: '(session start)', a: intro, source: 'Introduction', at: nowISO() });
@@ -720,15 +1037,61 @@ function bindLive() {
   });
   pauseBtn.addEventListener('click', () => {
     if (liveState.status === 'live') {
-      clearInterval(timer);
+      haltLocally();
       setStatus('paused', 'Paused — disclosure stays on screen');
     } else if (liveState.status === 'paused') {
-      timer = setInterval(tick, 1000);
-      setStatus('live', 'Live — disclosure on screen');
+      sessionTimer = trackInterval(tick, 1000);
+      setStatus('live', 'Preview running — disclosure on screen');
     }
   });
+  takeoverBtn.addEventListener('click', async () => {
+    if (!['live', 'paused', 'takeover'].includes(liveState.status)) return;
+    /* Local pause first, immediately — never wait on the network. */
+    haltLocally();
+    setStatus('takeover', 'Human takeover — twin paused, disclosure stays on screen');
+    showAck('takeover', 'sending', 'sending to backend…');
+    const ack = await sendControl('takeover');
+    showAck('takeover', ack.acknowledged ? 'acknowledged' : 'unacknowledged', ack.detail);
+    say(ack.localOnly
+      ? 'Human takeover — local preview paused (no backend session; external meetings need the agent data channel / OBS bridge)'
+      : ack.acknowledged
+        ? `Human takeover — ${ack.detail}`
+        : `Human takeover — preview paused, but ${ack.detail}. Retry takeover or use the agent data channel / OBS bridge.`);
+  });
+  resumeBtn.addEventListener('click', async () => {
+    if (liveState.status !== 'takeover') return;
+    if (emergencyStopLatch()) { say('Emergency stop is latched — clear it before resuming'); return; }
+    showAck('resume', 'sending', 'sending to backend…');
+    const ack = await sendControl('resume');
+    /* Fail closed: with a backend session, the twin resumes locally only
+       after the backend acknowledges. Local-only preview may resume. */
+    if (!ack.acknowledged && !ack.localOnly) {
+      showAck('resume', 'unacknowledged', ack.detail);
+      say(`Resume not acknowledged — twin stays paused. ${ack.detail}`);
+      return;
+    }
+    showAck('resume', ack.acknowledged ? 'acknowledged' : 'local', ack.detail);
+    sessionTimer = trackInterval(tick, 1000);
+    setStatus('live', 'Preview running — disclosure on screen');
+    say(ack.localOnly ? 'Twin resumed (local preview)' : `Twin resumed — ${ack.detail}`);
+  });
+  emergencyBtn.addEventListener('click', async () => {
+    if (liveState.status === 'stopped') return;
+    /* Latch first, locally and persistently — never wait on the network. */
+    setEmergencyStopLatch(backendState.sessionId);
+    haltLocally();
+    setStatus('stopped', 'Emergency stop — twin stopped, disclosure stays on screen');
+    showEmergencyBanner();
+    showAck('emergency_stop', 'sending', 'latched in this browser; sending to backend…');
+    const ack = await sendControl('emergency_stop');
+    showAck('emergency_stop', ack.acknowledged ? 'acknowledged' : 'unacknowledged',
+      `latched in this browser; ${ack.detail}`);
+    say(ack.acknowledged
+      ? `Emergency stop — ${ack.detail}`
+      : `Emergency stop latched locally — ${ack.detail}. Stop the agent / OBS bridge directly too.`);
+  });
   endBtn.addEventListener('click', () => {
-    clearInterval(timer);
+    stopSessionTimers();
     root.classList.remove('speaking');
     const qa = liveState.log.filter((entry) => entry.q !== '(session start)');
     if (qa.length) {
@@ -751,8 +1114,8 @@ function bindLive() {
     sessions.push({ id: uid(), meetingId: liveState.meetingId, seconds, exchanges: qa.length, endedAt: nowISO() });
     store.set('sessions', sessions);
     liveState = { status: 'idle', meetingId: meetingSelect.value, log: [] };
-    setStatus('idle', 'Session ended — notes saved');
-    say(qa.length ? `${qa.length} exchange${qa.length === 1 ? '' : 's'} saved to Notes` : 'Session ended');
+    setStatus('idle', 'Preview ended — notes saved');
+    say(qa.length ? `${qa.length} exchange${qa.length === 1 ? '' : 's'} saved to Notes` : 'Preview ended');
   });
   askForm.addEventListener('submit', (event) => {
     event.preventDefault();
@@ -760,14 +1123,22 @@ function bindLive() {
     askInput.value = '';
   });
   root.querySelectorAll('[data-quick]').forEach((btn) => btn.addEventListener('click', () => {
-    if (liveState.status !== 'live') { say('Start the session first'); return; }
+    if (liveState.status !== 'live') { say('Start the preview first'); return; }
     ask(btn.dataset.quick);
   }));
-  setStatus('idle', 'Not started');
+  showEmergencyBanner();
+  if (emergencyStopLatch()) {
+    setStatus('stopped', 'Emergency stop latched — twin stopped');
+    if (!backendState.control.action) {
+      showAck('emergency_stop', 'latched', 'latched in this browser from an earlier stop');
+    }
+  } else {
+    setStatus('idle', 'Not started');
+  }
 }
 
 /* ================= Notes / requirements ================= */
-let noteFilter = { search: '', type: 'all' };
+const noteFilter = { search: '', type: 'all' };
 let editingNoteId = '';
 
 function notesMarkdown(list) {
@@ -796,6 +1167,7 @@ function viewNotes() {
   <p class="lead">Everything your twin captures — requirements, decisions, action items and open
   questions — ready to export as a clear follow-up plan.</p>
   <div style="height:24px"></div>
+  ${previewBanner()}
   <section class="split wide-left">
     <div>
       <div class="toolbar" style="margin-top:0">
@@ -811,6 +1183,18 @@ function viewNotes() {
           </select>
         </div>
         <button class="btn ghost" type="button" id="export-notes">Export .md</button>
+      </div>
+      <div class="panel" id="requirement-os">
+        <h3>Client Requirement OS</h3>
+        <p class="mut">Structured brief from captured notes: scope, budget, timeline,
+        decision-maker, objections, approvals, next actions, confidence and
+        human-review flags. Owner reviews before any proposal.</p>
+        <div class="form-actions">
+          <button class="btn" type="button" id="gen-brief">Generate brief</button>
+          <button class="btn ghost" type="button" id="export-brief">Brief .md</button>
+          <button class="btn ghost" type="button" id="export-crm">CRM JSON</button>
+        </div>
+        <div class="readonly-box" id="brief-preview" aria-live="polite">Generate a brief from your notes.</div>
       </div>
       <div id="note-list"></div>
     </div>
@@ -830,6 +1214,7 @@ function viewNotes() {
         <option value="">No linked meeting</option>
         ${ms.map((m) => `<option value="${esc(m.id)}" ${editing && editing.meetingId === m.id ? 'selected' : ''}>${esc(m.client || 'Client meeting')} · ${esc(m.platform || '')}</option>`).join('')}
       </select>
+      ${storageNotice()}
       <div class="form-actions">
         <button class="btn" type="submit">${editing ? 'Save changes' : 'Add to notes'}</button>
         ${editing ? '<button class="btn ghost" type="button" id="cancel-edit">Cancel</button>' : ''}
@@ -891,6 +1276,24 @@ function bindNotes() {
     download('viswatra-ai-twin-notes.md', notesMarkdown(notes()), 'text/markdown;charset=utf-8');
     say('Notes exported');
   });
+  document.querySelector('#gen-brief')?.addEventListener('click', () => {
+    document.querySelector('#brief-preview').textContent = briefMarkdown(requirementBrief(notes()));
+    say('Requirement brief generated');
+  });
+  document.querySelector('#export-brief')?.addEventListener('click', () => {
+    download('client-requirement-brief.md', briefMarkdown(requirementBrief(notes())), 'text/markdown;charset=utf-8');
+    say('Brief exported');
+  });
+  document.querySelector('#export-crm')?.addEventListener('click', () => {
+    const b = requirementBrief(notes());
+    download('client-crm-export.json', JSON.stringify({
+      schema: 'ai-twin.crm-export/v1', brief: b,
+      tasks: [...b.nextActions.map((t) => ({ task: t, owner: 'team' })),
+              ...b.flags.map((f) => ({ task: `Review: ${f}`, owner: 'owner' }))],
+      disclosure: 'Captured by disclosed AI representative; owner review required.'
+    }, null, 2), 'application/json;charset=utf-8');
+    say('CRM export downloaded');
+  });
   document.querySelector('#cancel-edit')?.addEventListener('click', () => { editingNoteId = ''; render(); });
   document.querySelector('#note-form')?.addEventListener('submit', (event) => {
     event.preventDefault();
@@ -925,16 +1328,18 @@ function viewScript() {
   <p class="lead">Write and approve the words in advance. Start from a professional template,
   edit freely, and nothing is spoken or rendered without your approval.</p>
   <div style="height:24px"></div>
+  ${previewBanner()}
   ${consentNotice()}
   <section class="split wide-left">
     <div class="panel">
       <label for="script-text">Approved script</label>
       <textarea id="script-text" class="tall" placeholder="Hello, I am a disclosed AI representative speaking from an approved script…">${esc(script)}</textarea>
       <p class="small-text" id="script-count" aria-live="polite"></p>
+      ${storageNotice()}
       <div class="form-actions">
         <button class="btn" type="button" id="save-script">Save script</button>
         <button class="btn ghost" type="button" id="copy-script">Copy</button>
-        <a class="btn gold" href="#/render">Queue render</a>
+        <a class="btn gold" href="#/render">Preview render</a>
       </div>
     </div>
     <div>
@@ -1000,6 +1405,7 @@ function viewKnowledge() {
   <p class="lead">Your twin answers client questions from this list. Anything not covered here is
   saved as an open question for follow-up — never guessed, and pricing is never shared in meetings.</p>
   <div style="height:24px"></div>
+  ${previewBanner()}
   <section class="split wide-left">
     <div>
       <h3>Answers (${kb.length})</h3>
@@ -1026,6 +1432,7 @@ function viewKnowledge() {
       <label for="k-tags">Keywords</label>
       <input id="k-tags" placeholder="small business startup local shop" value="${esc(editing ? editing.tags || '' : '')}" autocomplete="off">
       <p class="hint">Keywords help match differently-worded questions.</p>
+      ${storageNotice()}
       <div class="form-actions">
         <button class="btn" type="submit">${editing ? 'Save changes' : 'Add answer'}</button>
         ${editing ? '<button class="btn ghost" type="button" id="cancel-kb-edit">Cancel</button>' : ''}
@@ -1070,48 +1477,49 @@ function bindKnowledge() {
   });
 }
 
-/* ================= Render queue ================= */
-let renderTimer = null;
+/* ================= Render preview ================= */
 
 function viewRender() {
   const script = store.get('script', '');
   const jobs = [...renders()].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
   return `
-  <p class="eyebrow">Render</p>
-  <h2>Render &amp; share</h2>
-  <p class="lead">Turn an approved script into a labelled studio video. Jobs run locally in this
-  preview; the production render provider is connected only after approval.</p>
+  <p class="eyebrow">Render preview</p>
+  <h2>Render preview</h2>
+  <p class="lead">Preview how an approved script will be presented as a labelled studio video.
+  Preview only — no video is rendered yet, and nothing leaves this browser.</p>
   <div style="height:24px"></div>
+  ${previewBanner()}
   ${consentNotice()}
   <section class="panel">
-    <h3>New render job</h3>
+    <h3>New preview job</h3>
     <p class="mut">Script: ${script.length} characters${script.trim() ? '' : ' — write a script first'}.
-    Every render carries the on-screen AI disclosure.</p>
-    <div class="progress" role="progressbar" aria-label="Render progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="render-progress">
+    The preview checks presentation and disclosure placement only.</p>
+    <p><span class="pill gold">Preview only — no video is rendered yet</span></p>
+    <div class="progress" role="progressbar" aria-label="Preview progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="render-progress">
       <i id="render-bar" style="width:0%"></i>
     </div>
-    <p id="render-status" aria-live="polite">Ready.</p>
+    <p id="render-status" aria-live="polite">Ready to preview.</p>
     <div class="form-actions">
-      <button class="btn" type="button" id="start-render" ${script.trim() ? '' : 'disabled'}>Create render job</button>
+      <button class="btn" type="button" id="start-render" ${script.trim() ? '' : 'disabled'}>Create preview job</button>
       <button class="btn ghost" type="button" id="cancel-render" disabled>Cancel</button>
       <a class="btn ghost" href="#/script">Edit script</a>
     </div>
   </section>
   <section class="section" style="margin-top:40px">
-    <div class="item-head"><h3>Render history (${jobs.length})</h3>
+    <div class="item-head"><h3>Preview history (${jobs.length})</h3>
       ${jobs.length ? '<button class="link-btn danger" type="button" id="clear-renders">Clear history</button>' : ''}</div>
     <div style="height:14px"></div>
     ${jobs.length ? `<div class="item-list">${jobs.map((job) => `
       <article class="item">
-        <div class="item-head"><h3>${esc(job.title || 'Studio render')}</h3>
-        <span class="pill ${job.status === 'ready' ? 'ok' : 'bad'}">${job.status === 'ready' ? 'Ready · Disclosed' : 'Cancelled'}</span></div>
-        <p>${esc((job.scriptPreview || '').slice(0, 200))}</p>
-        <p class="small-text">${esc(fmtDate(job.createdAt))} · ${Number(job.chars) || 0} characters</p>
+        <div class="item-head"><h3>${esc(job.title || 'Studio render preview')}</h3>
+        <span class="pill ${job.status === 'cancelled' ? 'bad' : 'ok'}">${job.status === 'cancelled' ? 'Cancelled' : 'Preview complete · No video rendered'}</span></div>
+        <p>Preview only — no video was rendered for this job.</p>
+        <p class="small-text">${esc(fmtDate(job.createdAt))} · ${Number(job.chars) || 0} characters · Disclosure label previewed</p>
         <div class="item-actions">
           <button class="link-btn danger" type="button" data-delete-render="${esc(job.id)}">Delete</button>
         </div>
       </article>`).join('')}</div>`
-    : `<div class="empty"><b>No renders yet</b>Approve a script, then create your first render job.</div>`}
+    : `<div class="empty"><b>No previews yet</b>Approve a script, then create your first preview job.</div>`}
   </section>`;
 }
 
@@ -1123,9 +1531,10 @@ function bindRender() {
   const status = document.querySelector('#render-status');
   if (!startBtn) return;
   let job = null;
+  let previewTimer = null;
   const finish = (state) => {
-    clearInterval(renderTimer);
-    renderTimer = null;
+    clearTrackedTimer(previewTimer);
+    previewTimer = null;
     if (job) {
       const list = renders();
       list.push({ ...job, status: state });
@@ -1133,30 +1542,32 @@ function bindRender() {
       job = null;
     }
     render();
-    say(state === 'ready' ? 'Render ready — disclosure included' : 'Render cancelled');
+    say(state === 'preview-complete' ? 'Preview complete — no video was rendered' : 'Preview cancelled');
   };
   startBtn.addEventListener('click', () => {
-    if (!consentActive()) { say('Complete consent before rendering'); location.hash = '#/onboarding'; return; }
+    if (!consentActive()) { say('Complete consent before creating a preview'); location.hash = '#/onboarding'; return; }
     const script = store.get('script', '');
+    /* Minimisation: keep only the character count, never a copy of the
+       script text, in preview history. */
     job = {
-      id: uid(), title: 'Studio render', chars: script.length,
-      scriptPreview: script.slice(0, 220), createdAt: nowISO()
+      id: uid(), title: 'Studio render preview', chars: script.length,
+      createdAt: nowISO()
     };
     startBtn.disabled = true;
     cancelBtn.disabled = false;
     let pct = 0;
-    const stages = ['Preparing disclosed preview', 'Applying voice and lip-sync', 'Adding provenance label', 'Finalising'];
-    renderTimer = setInterval(() => {
+    const stages = ['Checking approved script', 'Previewing disclosure label', 'Checking presentation', 'Finishing preview'];
+    previewTimer = trackInterval(() => {
       pct += 10;
       bar.style.width = pct + '%';
       progress.setAttribute('aria-valuenow', String(pct));
       status.textContent = `${stages[Math.min(stages.length - 1, Math.floor(pct / 30))]}… ${pct}%`;
-      if (pct >= 100) finish('ready');
+      if (pct >= 100) finish('preview-complete');
     }, 320);
   });
   cancelBtn.addEventListener('click', () => finish('cancelled'));
   document.querySelector('#clear-renders')?.addEventListener('click', () => {
-    if (!confirm('Clear all render history?')) return;
+    if (!confirm('Clear all preview history?')) return;
     store.set('renders', []);
     render();
   });
@@ -1167,23 +1578,73 @@ function bindRender() {
 }
 
 /* ================= Settings ================= */
+/* EXPORT_KEYS and validateImportData live in assets/import-validate.js,
+   loaded before this file. */
 function exportData() {
   const data = {};
-  Object.keys(localStorage)
-    .filter((k) => k.startsWith('twin-'))
-    .forEach((k) => { data[k.slice(5)] = store.get(k.slice(5), null); });
+  EXPORT_KEYS.forEach((key) => { if (store.has(key)) data[key] = store.get(key, null); });
   return { app: 'viswatra-ai-twin', version: 1, exportedAt: nowISO(), data };
+}
+
+/* Replace stored data in one step. A snapshot is taken first; if any
+   write fails, the previous data is restored before returning false. */
+function applyImportedData(data) {
+  const snapshot = {};
+  Object.keys(localStorage).filter((k) => k.startsWith('twin-'))
+    .forEach((k) => { snapshot[k] = localStorage.getItem(k); });
+  const latch = snapshot['twin-emergencyStop'];
+  try {
+    Object.keys(snapshot).forEach((k) => localStorage.removeItem(k));
+    Object.entries(data).forEach(([key, value]) =>
+      localStorage.setItem('twin-' + key, JSON.stringify(value)));
+    if (latch) localStorage.setItem('twin-emergencyStop', latch);
+  } catch {
+    Object.keys(localStorage).filter((k) => k.startsWith('twin-'))
+      .forEach((k) => localStorage.removeItem(k));
+    Object.entries(snapshot).forEach(([k, v]) => {
+      try { localStorage.setItem(k, v); } catch { /* keep restoring the rest */ }
+    });
+    return false;
+  }
+  return true;
+}
+
+function clearAllLocalData() {
+  try {
+    Object.keys(localStorage).filter((k) => k.startsWith('twin-'))
+      .forEach((k) => localStorage.removeItem(k));
+  } catch { warnStorageFailure(); }
+  /* Backend URL/token/session are session-only, but clearing everything
+     must forget them too. */
+  sessionSet(BACKEND_URL_KEY, '');
+  sessionSet(BACKEND_TOKEN_KEY, '');
+  sessionSet(BACKEND_SESSION_KEY, '');
+  backendState.connected = false;
+  backendState.health = null;
+  backendState.metrics = null;
+  backendState.sessionId = '';
+  backendState.consentSubject = '';
+  backendState.lastError = '';
+  backendState.message = '';
+  backendState.control = { action: '', ack: 'idle', detail: '' };
+  /* Empty markers only, so starter answers do not reappear after a clear. */
+  store.set('kb', []);
+  store.set('consent', false);
+  editingNoteId = ''; editingKbId = '';
+  liveState = { status: 'idle', meetingId: '', log: [] };
 }
 
 function viewSettings() {
   const p = profile();
   const consentAt = store.get('consentAt', '');
+  const backend = backendConfig();
   return `
   <p class="eyebrow">Settings</p>
   <h2>Settings, provenance &amp; control</h2>
-  <p class="lead">Your data stays in this browser. Export it, import it on another device,
-  or revoke consent and delete everything at any time.</p>
+  <p class="lead">Your data stays in this browser unless you connect a backend below and press
+  sync. Export it, import it on another device, or revoke consent and delete everything at any time.</p>
   <div style="height:24px"></div>
+  ${previewBanner()}
   <section class="grid">
     <article class="card">
       <h3>Consent</h3>
@@ -1196,8 +1657,8 @@ function viewSettings() {
     </article>
     <article class="card">
       <h3>Provenance</h3>
-      <p>Every meeting and render carries persistent on-screen disclosure, with C2PA-ready
-      provenance metadata when the production render provider is connected.</p>
+      <p>Every meeting preview and render preview carries persistent on-screen disclosure, with
+      C2PA-ready provenance metadata when video rendering is connected.</p>
       <span class="pill gold">Persistent on-screen</span>
     </article>
     <article class="card">
@@ -1212,27 +1673,286 @@ function viewSettings() {
     <div class="panel">
       <h3>Your data</h3>
       <p class="mut">Meetings: ${meetings().length} · Notes: ${notes().length} ·
-      Knowledge answers: ${knowledge().length} · Renders: ${renders().length}</p>
+      Knowledge answers: ${knowledge().length} · Render previews: ${renders().length}</p>
+      <div class="privacy-warning" role="note">
+        <strong>Stored unencrypted in this browser.</strong>
+        <p>Meetings, notes, scripts and knowledge are saved in this browser's local storage
+        without encryption. Anyone who can use this browser profile or device could read them,
+        and an exported JSON file is also unencrypted — store it somewhere safe. Never enter
+        passwords, API keys, payment details or other secrets here.</p>
+      </div>
       <div class="form-actions">
         <button class="btn" type="button" id="export-data">Export JSON</button>
         <label class="btn ghost" for="import-data" style="margin:0;cursor:pointer">Import JSON</label>
         <input id="import-data" type="file" accept="application/json,.json" class="skip" aria-label="Import JSON file">
         <button class="btn ghost" type="button" id="export-notes-settings">Export notes .md</button>
+        <button class="btn danger" type="button" id="clear-local-data">Clear all local data</button>
       </div>
-      <p class="hint">Import replaces current local data with the file contents.</p>
+      <p class="hint">Import is checked before anything changes: only a valid AI Twin export is
+      accepted, and current data is replaced only after the whole file passes. Clearing removes
+      everything stored in this browser and cannot be undone.</p>
     </div>
     <div class="panel">
       <h3>Revoke &amp; delete</h3>
       <p class="mut">Revoking consent stops your twin immediately and deletes profile, meetings,
-      notes, script, knowledge and renders stored in this browser. This cannot be undone.</p>
+      notes, script, knowledge and render previews stored in this browser. This cannot be undone.</p>
       <div class="form-actions">
         <button class="btn danger" type="button" id="revoke">Revoke consent &amp; delete all data</button>
       </div>
     </div>
+  </section>
+
+  <section class="panel section" style="margin-top:36px" aria-labelledby="backend-title">
+    <h3 id="backend-title">Backend connection</h3>
+    <p class="mut">Optional. Connect the AI Twin backend to sync notes and knowledge and to
+    create backend sessions. The URL and token are kept in this tab's session storage only —
+    never in local storage, never in the JSON export, and forgotten when the tab closes or
+    you clear all data. Without a tested connection this studio is a local preview only.
+    The backend must allow this site's origin (CORS) or be served from the same origin.</p>
+    <p><span class="pill ${backendState.connected ? 'ok' : 'gold'}" id="backend-pill">${backendState.connected ? 'Connected' : 'Not connected — local preview'}</span>
+    ${backendState.sessionId ? `<span class="pill navy">Backend session ${esc(backendState.sessionId.slice(0, 8))}…</span>` : ''}</p>
+    <div class="field-row">
+      <div>
+        <label for="backend-url">Backend URL</label>
+        <input id="backend-url" type="url" inputmode="url" autocomplete="off"
+          placeholder="https://backend.example.com" value="${esc(backend.url)}">
+      </div>
+      <div>
+        <label for="backend-token">Backend token</label>
+        <input id="backend-token" type="password" autocomplete="off"
+          placeholder="${backend.token ? 'Saved for this tab — leave blank to keep' : 'Paste the backend token'}">
+        <p class="hint">Session storage only. Never exported.</p>
+      </div>
+    </div>
+    <label for="backend-consent-subject">Consent subject ID (required to create a backend session)</label>
+    <input id="backend-consent-subject" autocomplete="off"
+      placeholder="e.g. client-123 — who consented to this twin session"
+      value="${esc(backendState.consentSubject)}">
+    <p class="hint">Sent as consent_subject when recording consent and creating the session. Not stored.</p>
+    <div class="form-actions">
+      <button class="btn" type="button" id="backend-test">Test connection</button>
+      <button class="btn ghost" type="button" id="backend-sync">Sync notes + knowledge</button>
+      <button class="btn ghost" type="button" id="backend-create-session">Create backend session</button>
+      <button class="btn ghost" type="button" id="backend-disconnect">Forget connection</button>
+    </div>
+    <p class="small-text" id="backend-status" aria-live="polite">${esc(backendState.message || (backendState.connected
+      ? 'Connected — health and metrics verified in this page load.'
+      : 'Not connected. Test the connection to verify health and metrics; until then everything stays a local preview.'))}</p>
+  </section>
+
+  <section class="panel section" style="margin-top:36px" aria-labelledby="plans-title">
+    <h3 id="plans-title">Plan &amp; minutes</h3>
+    <p class="mut">Plans are priced by meeting minutes. Billing is not enabled yet —
+    choosing a plan here only records your preference in this browser; no payment
+    is taken and no card is asked for. Bot-join minutes (twin joins your client's
+    meeting link) are a paid add-on, never bundled free.</p>
+    <div class="grid" role="group" aria-label="Plans">
+      ${[['starter', 'Starter', '250 minutes · 1 concurrent meeting'],
+         ['pro', 'Pro', '750 minutes · 3 concurrent meetings'],
+         ['team', 'Team', '2,000 minutes · 10 concurrent meetings']]
+        .map(([id, name, detail]) => `
+      <article class="card">
+        <h3>${name}</h3>
+        <p>${detail}</p>
+        <p>Price confirmed in writing before billing starts.</p>
+        <button class="btn small ${store.get('planPreference', '') === id ? '' : 'ghost'}"
+          type="button" data-plan="${id}" aria-pressed="${store.get('planPreference', '') === id}">
+          ${store.get('planPreference', '') === id ? 'Preferred plan' : 'Prefer ' + name}</button>
+      </article>`).join('')}
+    </div>
+    <p class="hint" id="plan-status" aria-live="polite">${store.get('planPreference', '')
+      ? 'Preference saved in this browser only. We will confirm in writing before any billing starts.'
+      : 'No plan preference saved yet.'}</p>
   </section>`;
 }
 
 function bindSettings() {
+  /* ---- Plan preference (billing hook only; no payment) ---- */
+  document.querySelectorAll('[data-plan]').forEach((button) => {
+    button.addEventListener('click', () => {
+      store.set('planPreference', button.getAttribute('data-plan'));
+      say('Plan preference saved — billing is not enabled, no payment taken');
+      render();
+    });
+  });
+  /* ---- Backend connection ---- */
+  const backendStatus = document.querySelector('#backend-status');
+  const backendPill = document.querySelector('#backend-pill');
+  const backendButtons = ['#backend-test', '#backend-sync', '#backend-create-session', '#backend-disconnect']
+    .map((sel) => document.querySelector(sel)).filter(Boolean);
+  const setBackendBusy = (busy) => backendButtons.forEach((b) => { b.disabled = busy; });
+  const showBackendStatus = (message) => { backendState.message = message; if (backendStatus) backendStatus.textContent = message; };
+  const refreshBackendPill = () => {
+    if (!backendPill) return;
+    backendPill.textContent = backendState.connected ? 'Connected' : 'Not connected — local preview';
+    backendPill.className = 'pill ' + (backendState.connected ? 'ok' : 'gold');
+  };
+  /* Read the form into sessionStorage. A blank token field keeps the
+     token already saved for this tab (it is never rendered back). */
+  const saveBackendForm = () => {
+    const urlInput = document.querySelector('#backend-url');
+    const tokenInput = document.querySelector('#backend-token');
+    const url = normalizeBackendUrl(urlInput ? urlInput.value : '');
+    if (url === null) throw new Error('Enter a valid backend URL starting with https:// (or http:// for local testing)');
+    if (!url) throw new Error('Enter the backend URL first');
+    const typedToken = tokenInput ? tokenInput.value.trim() : '';
+    const token = typedToken || sessionGet(BACKEND_TOKEN_KEY);
+    if (!token) throw new Error('Enter the backend token first');
+    if (!sessionSet(BACKEND_URL_KEY, url) || !sessionSet(BACKEND_TOKEN_KEY, token)) {
+      throw new Error('Session storage is blocked — the connection cannot be kept for this tab');
+    }
+    if (tokenInput) tokenInput.value = '';
+    return { url, token };
+  };
+  const summarizeMetrics = (metrics) => {
+    if (!metrics || typeof metrics !== 'object') return '';
+    const parts = Object.entries(metrics)
+      .filter(([, v]) => typeof v === 'number' || typeof v === 'string' || typeof v === 'boolean')
+      .slice(0, 8)
+      .map(([k, v]) => `${k}: ${v}`);
+    return parts.length ? ` Metrics — ${parts.join(' · ')}.` : '';
+  };
+
+  document.querySelector('#backend-test')?.addEventListener('click', async () => {
+    setBackendBusy(true);
+    try {
+      saveBackendForm();
+      showBackendStatus('Testing connection…');
+      const health = await backendFetch('/health');
+      let metrics = null;
+      let metricsError = '';
+      try {
+        metrics = await backendFetch('/v1/metrics');
+      } catch (err) { metricsError = err.message; }
+      backendState.health = health;
+      backendState.metrics = metrics;
+      backendState.connected = Boolean(metrics);
+      backendState.lastError = metricsError;
+      refreshBackendPill();
+      if (metrics) {
+        showBackendStatus(`Connected — health ok${health && health.service ? ` (${health.service})` : ''}.${summarizeMetrics(metrics)}`);
+        say('Backend connected');
+      } else {
+        showBackendStatus(`Backend reachable (health ok) but not fully connected — metrics check failed: ${metricsError}. Sync and sessions may still work; treat this as not connected until metrics passes.`);
+        say('Backend reachable — metrics check failed');
+      }
+    } catch (err) {
+      backendState.connected = false;
+      backendState.lastError = err.message;
+      refreshBackendPill();
+      showBackendStatus(`Not connected — ${err.message}. This studio remains a local preview.`);
+      say('Backend connection failed');
+    } finally { setBackendBusy(false); }
+  });
+
+  document.querySelector('#backend-sync')?.addEventListener('click', async () => {
+    setBackendBusy(true);
+    try {
+      saveBackendForm();
+      const noteItems = notes();
+      const kbItems = knowledge();
+      let sent = 0;
+      let failed = 0;
+      let firstError = '';
+      showBackendStatus(`Syncing ${noteItems.length} notes and ${kbItems.length} knowledge answers…`);
+      for (const note of noteItems) {
+        try {
+          await backendFetch('/v1/notes', {
+            method: 'POST',
+            body: {
+              title: String(note.title || 'Untitled').slice(0, 200),
+              body: String(note.body || note.title || 'Note').slice(0, 20000)
+            }
+          });
+          sent += 1;
+        } catch (err) { failed += 1; if (!firstError) firstError = err.message; }
+      }
+      for (const item of kbItems) {
+        try {
+          await backendFetch('/v1/knowledge', {
+            method: 'POST',
+            body: {
+              title: String(item.q || 'Question').slice(0, 200),
+              body: String(item.a || item.q || 'Answer').slice(0, 20000)
+                + (item.tags ? `\n\nKeywords: ${item.tags}` : '')
+            }
+          });
+          sent += 1;
+        } catch (err) { failed += 1; if (!firstError) firstError = err.message; }
+      }
+      if (failed === 0) {
+        showBackendStatus(`Sync complete — ${sent} item${sent === 1 ? '' : 's'} sent to the backend. Local copies are kept in this browser.`);
+        say('Notes and knowledge synced');
+      } else {
+        showBackendStatus(`Sync partial — ${sent} sent, ${failed} failed. First error: ${firstError}. Local data is unchanged.`);
+        say('Sync incomplete — see Settings status');
+      }
+    } catch (err) {
+      showBackendStatus(`Sync failed — ${err.message}. Local data is unchanged.`);
+      say('Sync failed');
+    } finally { setBackendBusy(false); }
+  });
+
+  document.querySelector('#backend-create-session')?.addEventListener('click', async () => {
+    setBackendBusy(true);
+    try {
+      saveBackendForm();
+      const subjectInput = document.querySelector('#backend-consent-subject');
+      const consentSubject = subjectInput ? subjectInput.value.trim() : '';
+      if (!consentSubject) {
+        showBackendStatus('Enter the consent subject ID first — a backend session is never created without recorded consent.');
+        say('Consent subject ID required');
+        subjectInput?.focus();
+        return;
+      }
+      backendState.consentSubject = consentSubject;
+      showBackendStatus('Recording consent, then creating the backend session…');
+      const consent = await backendFetch('/v1/consents', {
+        method: 'POST',
+        body: {
+          subject: consentSubject,
+          consent_subject: consentSubject,
+          scopes: ['meeting', 'notes']
+        }
+      });
+      const session = await backendFetch('/v1/sessions', {
+        method: 'POST',
+        body: {
+          consent_subject: consentSubject,
+          consent_id: consent.id || consent.consent_id || undefined,
+          display_name: displayName(),
+          purpose: 'Disclosed AI twin session from the studio'
+        }
+      });
+      const sessionId = session.session_id || session.id || '';
+      if (!sessionId) throw new Error('Backend did not return a session id');
+      backendState.sessionId = sessionId;
+      sessionSet(BACKEND_SESSION_KEY, sessionId);
+      /* Any participant token in the response is deliberately not stored
+         or shown — the agent/OBS bridge owns meeting media. */
+      showBackendStatus(`Backend session created (${sessionId.slice(0, 8)}…)${session.room ? ` in room ${session.room}` : ''}. Consent recorded for ${consentSubject}. Joining an external meeting still needs the agent data channel / OBS bridge.`);
+      say('Backend session created');
+      render();
+    } catch (err) {
+      showBackendStatus(`Could not create backend session — ${err.message}. No session was started from this page.`);
+      say('Backend session failed');
+    } finally { setBackendBusy(false); }
+  });
+
+  document.querySelector('#backend-disconnect')?.addEventListener('click', () => {
+    sessionSet(BACKEND_URL_KEY, '');
+    sessionSet(BACKEND_TOKEN_KEY, '');
+    sessionSet(BACKEND_SESSION_KEY, '');
+    backendState.connected = false;
+    backendState.health = null;
+    backendState.metrics = null;
+    backendState.sessionId = '';
+    backendState.lastError = '';
+    backendState.message = '';
+    say('Backend connection forgotten for this tab');
+    render();
+  });
+
   document.querySelector('#export-data')?.addEventListener('click', () => {
     download('viswatra-ai-twin-data.json', JSON.stringify(exportData(), null, 2), 'application/json');
     say('Data exported');
@@ -1246,30 +1966,44 @@ function bindSettings() {
     const file = importInput.files && importInput.files[0];
     if (!file) return;
     try {
-      const parsed = JSON.parse(await file.text());
-      const data = parsed && parsed.data && typeof parsed.data === 'object' ? parsed.data : null;
-      if (!data) throw new Error('bad format');
+      if (file.size > IMPORT_LIMITS.fileBytes) {
+        say('Import failed — the file is too large. Nothing was changed.');
+        return;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(await file.text());
+      } catch {
+        say('Import failed — choose a valid AI Twin JSON export. Nothing was changed.');
+        return;
+      }
+      const result = validateImportData(parsed);
+      if (!result.ok) {
+        say(`Import failed — ${result.reason}. Nothing was changed.`);
+        return;
+      }
       if (!confirm('Replace current local data with the imported file?')) return;
-      Object.keys(localStorage).filter((k) => k.startsWith('twin-'))
-        .forEach((k) => localStorage.removeItem(k));
-      Object.entries(data).forEach(([key, value]) => store.set(key, value));
+      if (!applyImportedData(result.data)) {
+        say('Import failed — browser storage could not be updated. Your previous data was restored.');
+        return;
+      }
       editingNoteId = ''; editingKbId = '';
+      liveState = { status: 'idle', meetingId: '', log: [] };
       say('Data imported');
       render();
-    } catch {
-      say('Import failed — choose a valid AI Twin JSON export');
     } finally {
       importInput.value = '';
     }
   });
+  document.querySelector('#clear-local-data')?.addEventListener('click', () => {
+    if (!confirm('Clear all AI Twin data stored in this browser? This cannot be undone.')) return;
+    clearAllLocalData();
+    say('All local data cleared');
+    render();
+  });
   document.querySelector('#revoke')?.addEventListener('click', () => {
     if (!confirm('Revoke consent and delete all AI Twin data in this browser?')) return;
-    Object.keys(localStorage).filter((k) => k.startsWith('twin-'))
-      .forEach((k) => localStorage.removeItem(k));
-    store.set('kb', []);
-    store.set('consent', false);
-    editingNoteId = ''; editingKbId = '';
-    liveState = { status: 'idle', meetingId: '', log: [] };
+    clearAllLocalData();
     say('Consent revoked and local data deleted');
     render();
   });
@@ -1281,6 +2015,8 @@ function viewNotFound() {
   <p class="eyebrow">404</p>
   <h2>Page not found</h2>
   <p class="lead">This page does not exist. Your twin, meetings and notes are safe in the Studio.</p>
+  <div style="height:24px"></div>
+  ${previewBanner()}
   <div class="actions">
     <a class="btn" href="#/">Go to Overview</a>
     <a class="btn ghost" href="#/studio">Open Studio</a>
@@ -1292,18 +2028,44 @@ const ROUTES = {
   '/onboarding': { view: viewOnboarding, bind: bindOnboarding, title: 'Consent — Viswatra AI Twin' },
   '/studio': { view: viewStudio, title: 'Studio — Viswatra AI Twin' },
   '/meeting': { view: viewMeeting, bind: bindMeeting, title: 'Meetings — Viswatra AI Twin' },
-  '/live': { view: viewLive, bind: bindLive, title: 'Live session — Viswatra AI Twin' },
+  '/live': { view: viewLive, bind: bindLive, title: 'Live session preview — Viswatra AI Twin' },
   '/notes': { view: viewNotes, bind: bindNotes, title: 'Notes — Viswatra AI Twin' },
   '/script': { view: viewScript, bind: bindScript, title: 'Script — Viswatra AI Twin' },
   '/knowledge': { view: viewKnowledge, bind: bindKnowledge, title: 'Knowledge — Viswatra AI Twin' },
-  '/render': { view: viewRender, bind: bindRender, title: 'Render — Viswatra AI Twin' },
+  '/render': { view: viewRender, bind: bindRender, title: 'Render preview — Viswatra AI Twin' },
   '/settings': { view: viewSettings, bind: bindSettings, title: 'Settings — Viswatra AI Twin' }
 };
 
+let currentRoute = null;
+let restoringHash = false;
 function render() {
-  clearInterval(renderTimer);
-  renderTimer = null;
-  const route = location.hash.replace(/^#/, '') || '/';
+  /* Restoring the hash after a cancelled live-session leave fires
+     hashchange again; swallow exactly that one event, no loop. */
+  if (restoringHash) { restoringHash = false; return; }
+  /* '#main' is the skip-link target, never a route: ignore it so it can
+     never render the 404 view (the click handler focuses #main). */
+  if (location.hash === '#main' && currentRoute !== null) return;
+  const route = location.hash === '#main' ? '/' : (location.hash.replace(/^#/, '') || '/');
+  /* Live preview navigate-away guard: leaving a running/paused preview
+     with a conversation log asks first. Cancelling restores '#/live'
+     and keeps the session, its timers and its log untouched. */
+  if (currentRoute === '/live' && route !== '/live'
+    && (liveState.status === 'live' || liveState.status === 'paused')
+    && liveState.log.length > 0) {
+    if (!confirm('Leave the live preview? The current session and its unsaved conversation will be discarded. End & save notes first to keep them.')) {
+      restoringHash = true;
+      location.hash = '#/live';
+      return;
+    }
+  }
+  /* Central cleanup: every view timer (session clock, delayed preview
+     answers, render-preview progress) stops on route change, so nothing
+     fires after the user has left the view that created it. */
+  clearViewTimers();
+  if (currentRoute === '/live' && route !== '/live') {
+    liveState = { status: 'idle', meetingId: liveState.meetingId, log: [] };
+  }
+  currentRoute = route;
   const entry = ROUTES[route];
   main.innerHTML = entry ? entry.view() : viewNotFound();
   document.title = entry ? entry.title : 'Page not found — Viswatra AI Twin';
@@ -1322,12 +2084,31 @@ function render() {
   window.scrollTo({ top: 0 });
 }
 
+/* Skip link: move focus to <main> without touching the hash, so the
+   hash router never sees '#main' and never renders a 404 for it. */
+document.querySelector('.skip')?.addEventListener('click', (event) => {
+  event.preventDefault();
+  main.focus({ preventScroll: false });
+});
+
 const menuButton = document.querySelector('.menu');
+function closeMenu(returnFocus) {
+  const nav = document.querySelector('#nav');
+  if (!nav.classList.contains('open')) return false;
+  nav.classList.remove('open');
+  menuButton.setAttribute('aria-expanded', 'false');
+  menuButton.setAttribute('aria-label', 'Open menu');
+  if (returnFocus) menuButton.focus();
+  return true;
+}
 menuButton.addEventListener('click', () => {
   const nav = document.querySelector('#nav');
   const open = nav.classList.toggle('open');
   menuButton.setAttribute('aria-expanded', String(open));
   menuButton.setAttribute('aria-label', open ? 'Close menu' : 'Open menu');
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') closeMenu(true);
 });
 
 window.addEventListener('hashchange', render);

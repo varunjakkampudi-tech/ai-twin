@@ -1,0 +1,665 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AI Twin backend bridge",
+    "version": "1.0.0",
+    "description": "Authenticated, owner-scoped bridge. Disclosure invariant: a session can never be active without disclosure_given, and only the separate agent credential can confirm disclosure playback. Consent revocation terminates linked live sessions and emits a consent_revoked event the agent must acknowledge."
+  },
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Owner/admin/operator/member token"
+      },
+      "agentBearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Separate agent service token (BACKEND_AGENT_TOKEN)"
+      },
+      "agentHmac": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-Agent-Signature",
+        "description": "sha256=<HMAC> over METHOD\\nPATH\\nTIMESTAMP\\nSHA256(body); X-Agent-Timestamp within 300s"
+      }
+    }
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "Service health (unauthenticated)",
+        "x-required-role": "none",
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        }
+      }
+    },
+    "/v1/openapi.json": {
+      "get": {
+        "summary": "This OpenAPI spec",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/sessions": {
+      "post": {
+        "summary": "Create session (requires active meeting+notes consent; disclosure starts unconfirmed)",
+        "x-required-role": "operator",
+        "responses": {
+          "201": {
+            "description": "Created"
+          },
+          "403": {
+            "description": "No active consent / role"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "List sessions",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "get": {
+        "summary": "Get session",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "x-agent-credential": "allowed"
+      },
+      "delete": {
+        "summary": "Delete session, cascading events/notes",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/transition": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Lifecycle transition; 'active' requires disclosure_given (409 otherwise). Optional expected_version for compare-and-swap.",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/events": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "get": {
+        "summary": "List session events (incl. consent_revoked)",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "x-agent-credential": "allowed"
+      },
+      "post": {
+        "summary": "Post event. disclosure_playback_confirmed and consent_revocation_ack require the agent credential; owner credentials are rejected.",
+        "x-required-role": "operator",
+        "responses": {
+          "201": {
+            "description": "Recorded"
+          },
+          "403": {
+            "description": "Wrong credential/role"
+          }
+        },
+        "x-agent-credential": "required-for-disclosure/ack",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/consents": {
+      "post": {
+        "summary": "Record consent grant",
+        "x-required-role": "operator",
+        "responses": {
+          "201": {
+            "description": "Created"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "List consents",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/consents/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "get": {
+        "summary": "Get consent",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Revoke consent; terminates linked live sessions (unless another active grant covers the subject) and emits consent_revoked events requiring agent ack",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/notes": {
+      "post": {
+        "summary": "Create note",
+        "x-required-role": "member",
+        "responses": {
+          "201": {
+            "description": "Created"
+          }
+        },
+        "x-agent-credential": "allowed",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "List notes",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/notes/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "get": {
+        "summary": "Get note",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete note",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/knowledge": {
+      "post": {
+        "summary": "Create knowledge entry",
+        "x-required-role": "member",
+        "responses": {
+          "201": {
+            "description": "Created"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "List knowledge entries",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/knowledge/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "get": {
+        "summary": "Get knowledge entry",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete knowledge entry",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/export": {
+      "get": {
+        "summary": "Export all owner records",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/metrics": {
+      "get": {
+        "summary": "Request metrics (admin-only)",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/audit": {
+      "get": {
+        "summary": "Tamper-evident audit trail + chain verification (admin-only)",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/memory/search": {
+      "post": {
+        "summary": "Search notes memory",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/brief": {
+      "post": {
+        "summary": "Client brief from transcript",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/prebrief": {
+      "post": {
+        "summary": "Calendar pre-brief",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/meeting-link": {
+      "post": {
+        "summary": "Parse meeting link",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/retention/cleanup": {
+      "post": {
+        "summary": "Delete records past retention",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

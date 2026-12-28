@@ -1,5 +1,7 @@
 # Pinned exactly (audit P1): upgrades are deliberate, reviewed changes.
 # Mirror of pyproject.toml dependencies for pip users.
+# CI installs this file, import-checks the SDK adapters below, and audits
+# it with pip-audit (pinned in pyproject.toml dev extras, not runtime).
 livekit-agents[simli,deepgram,cartesia,openai,silero,turn-detector]==1.8.13
 cryptography==51.0.1
 python-dotenv==1.2.4

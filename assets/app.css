@@ -1,5 +1,5 @@
 :root{
-  --navy:#071a3d; --navy-2:#0d2a5c; --gold:#d4a020; --gold-dark:#9a7208;
+  --navy:#071a3d; --navy-2:#0d2a5c; --gold:#d4a020; --gold-dark:#8a6508;
   --ivory:#faf7f0; --ink:#191919; --mut:#555b66; --line:#e3ddd0; --card:#fff;
   --ok:#177245; --bad:#b3261e; --radius:16px;
   --shadow:0 24px 60px rgba(7,26,61,.12);
@@ -137,6 +137,10 @@ input:focus,textarea:focus,select:focus{border-color:var(--gold);outline:2px sol
 .notice{border:1px solid var(--gold);background:#fdf6e0;border-radius:14px;padding:18px 22px;display:flex;gap:16px;
   justify-content:space-between;align-items:center;flex-wrap:wrap;margin-bottom:24px}
 .notice p{margin:0}
+.preview-banner{border:1px solid var(--gold);background:#fdf6e0;color:var(--navy);border-radius:12px;
+  padding:13px 18px;font-weight:600;margin-bottom:24px}
+.privacy-warning{border:1px solid #f0c6c3;background:#fdf0ef;border-radius:12px;padding:16px 18px;margin:18px 0}
+.privacy-warning p{margin:6px 0 0;color:var(--mut);line-height:1.6}
 
 /* Live meeting */
 .meeting{background:var(--navy);color:#fff;border-radius:20px;padding:clamp(18px,3vw,30px);box-shadow:var(--shadow)}
@@ -208,3 +212,10 @@ footer{display:flex;justify-content:space-between;gap:14px 24px;flex-wrap:wrap;
   *,*::before,*::after{transition:none!important;animation:none!important}
   html{scroll-behavior:auto}
 }
+
+/* Takeover / emergency-stop control */
+#session-emergency{background:#b3261e;color:#fff;border:1px solid #f2b8b2}
+#session-emergency:hover:not(:disabled){background:#8c1d18}
+.control-ack{color:rgba(255,255,255,.85);font-size:14px;margin:12px 0 0}
+.emergency-banner{background:#fdecea;color:#7a1710;border:1px solid #f2b8b2;border-radius:12px;padding:14px 16px;margin-top:14px;line-height:1.55}
+.emergency-banner .btn{margin-top:10px;color:#7a1710;border-color:#7a1710}
