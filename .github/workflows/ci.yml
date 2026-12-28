@@ -89,3 +89,17 @@ jobs:
             echo "smoke_test.py --live exited $code; expected 2 (fail-closed, no keys)"
             exit 1
           fi
+      - name: Install Playwright Chromium (axe-core via npm ci above)
+        run: |
+          python3 -m pip install playwright
+          python3 -m playwright install --with-deps chromium
+      - name: Playwright end-to-end and axe accessibility gate
+        env:
+          AI_TWIN_REQUIRE_BROWSER_E2E: "1"
+        run: python3 qa/playwright-e2e.py
+      - name: Ops tests
+        run: python3 -m unittest discover -s ops/tests -v
+      - name: SBOM check
+        run: python3 scripts/generate_sbom.py --check
+      - name: CI gates check
+        run: python3 qa/ci-gates-check.py
