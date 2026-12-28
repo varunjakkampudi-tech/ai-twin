@@ -2286,9 +2286,9 @@ function viewNotFound() {
 function viewAccount() {
   return `<section class="card"><h1>Account &amp; Workspace</h1>
   <p>Passwordless sign-in with email code. Workspace plans with included meeting minutes.</p>
-  <label>Email <input id="saas-email" type="email" autocomplete="email"></label>
+  <label for="saas-email">Email <input id="saas-email" type="email" autocomplete="email"></label>
   <button class="btn" id="saas-otp" type="button">Send code</button>
-  <label>Code <input id="saas-code" inputmode="numeric" autocomplete="one-time-code"></label>
+  <label for="saas-code">Code <input id="saas-code" inputmode="numeric" autocomplete="one-time-code"></label>
   <button class="btn" id="saas-verify" type="button">Verify &amp; sign in</button>
   <div id="saas-status" role="status"></div>
   <h2>Workspace</h2><div id="saas-workspaces"></div>
