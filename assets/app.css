@@ -274,3 +274,35 @@ main,section,article{min-width:0;overflow-wrap:anywhere}
 .card,.actions>*,.toolbar>*,.row>*,.ask-row>*{min-width:0}
 a,button,.btn{max-width:100%;overflow-wrap:anywhere}
 input,select,textarea{min-width:0}
+
+/* Competitor P1 wiring: booking panel, token recovery, forecast.
+   Long ids/tokens/dates must wrap inside the card at any width or
+   zoom instead of forcing horizontal scroll. */
+.booking-panel{border-top:1px solid var(--line);margin-top:18px;padding-top:16px;min-width:0}
+.booking-panel h3{margin-bottom:6px}
+.booking-actions{margin:16px 0;gap:10px}
+.booking-status{overflow-wrap:anywhere}
+.booking-list{display:grid;gap:12px;min-width:0}
+.booking-item{min-width:0;overflow-wrap:anywhere}
+.booking-item .item-head h3{min-width:0;overflow-wrap:anywhere}
+.booking-recovery{border:1px solid var(--gold);background:#fdf6e0;border-radius:12px;
+  padding:14px 16px;margin-top:12px;min-width:0;overflow-wrap:anywhere}
+.booking-recovery p{margin:0 0 8px;color:var(--ink)}
+/* Overflow hardening for existing fixed-track layouts: tracks shrink
+   (minmax(0,...)) and flex/grid children can go below content size. */
+.latency-row{grid-template-columns:minmax(0,190px) minmax(0,1fr) minmax(0,92px)}
+.latency-panel .latency-row{grid-template-columns:minmax(0,130px) minmax(0,1fr) minmax(0,78px)}
+.toolbar .grow{min-width:min(220px,100%)}
+.field-row>*,.usage-grid>*,.item-head>*,.participant-row>*,.form-actions>*{min-width:0}
+.readonly-box,.pill,.bubble,.item h3{overflow-wrap:anywhere}
+.pill{max-width:100%}
+.brand{min-width:0}
+@media(max-width:640px){
+  .latency-row{grid-template-columns:minmax(0,120px) minmax(0,1fr) minmax(0,76px)}
+  .latency-panel .latency-row{grid-template-columns:minmax(0,96px) minmax(0,1fr) minmax(0,64px)}
+  .booking-actions .btn{flex:1 1 auto}
+}
+@media(max-width:400px){
+  .brand{white-space:normal;overflow-wrap:anywhere}
+  header{gap:8px}
+}

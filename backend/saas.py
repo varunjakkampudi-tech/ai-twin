@@ -121,25 +121,45 @@ MIGRATIONS.append((3, """
 # app sets app.workspace_id (service role bypass must be explicit).
 POSTGRES_RLS_DDL = """
 ALTER TABLE workspaces ENABLE ROW LEVEL SECURITY;
+ALTER TABLE workspaces FORCE ROW LEVEL SECURITY;
 ALTER TABLE memberships ENABLE ROW LEVEL SECURITY;
+ALTER TABLE memberships FORCE ROW LEVEL SECURITY;
 ALTER TABLE tenant_config ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tenant_config FORCE ROW LEVEL SECURITY;
 ALTER TABLE usage_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE usage_events FORCE ROW LEVEL SECURITY;
 ALTER TABLE subscriptions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE subscriptions FORCE ROW LEVEL SECURITY;
 ALTER TABLE billing_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE billing_events FORCE ROW LEVEL SECURITY;
 ALTER TABLE checkout_orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE checkout_orders FORCE ROW LEVEL SECURITY;
 ALTER TABLE refund_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE refund_requests FORCE ROW LEVEL SECURITY;
 ALTER TABLE bookings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE bookings FORCE ROW LEVEL SECURITY;
 ALTER TABLE feedback ENABLE ROW LEVEL SECURITY;
-CREATE POLICY tenant_isolation ON workspaces USING (id = current_setting('app.workspace_id', true));
-CREATE POLICY tenant_isolation ON memberships USING (workspace_id = current_setting('app.workspace_id', true));
-CREATE POLICY tenant_isolation ON tenant_config USING (workspace_id = current_setting('app.workspace_id', true));
-CREATE POLICY tenant_isolation ON usage_events USING (workspace_id = current_setting('app.workspace_id', true));
-CREATE POLICY tenant_isolation ON subscriptions USING (workspace_id = current_setting('app.workspace_id', true));
-CREATE POLICY tenant_isolation ON billing_events USING (workspace_id = current_setting('app.workspace_id', true));
-CREATE POLICY tenant_isolation ON checkout_orders USING (workspace_id = current_setting('app.workspace_id', true));
-CREATE POLICY tenant_isolation ON refund_requests USING (workspace_id = current_setting('app.workspace_id', true));
-CREATE POLICY tenant_isolation ON bookings USING (workspace_id = current_setting('app.workspace_id', true));
-CREATE POLICY tenant_isolation ON feedback USING (workspace_id = current_setting('app.workspace_id', true));
+ALTER TABLE feedback FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON workspaces;
+CREATE POLICY tenant_isolation ON workspaces USING (id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (id = nullif(current_setting('app.workspace_id', true), ''));
+DROP POLICY IF EXISTS tenant_isolation ON memberships;
+CREATE POLICY tenant_isolation ON memberships USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+DROP POLICY IF EXISTS tenant_isolation ON tenant_config;
+CREATE POLICY tenant_isolation ON tenant_config USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+DROP POLICY IF EXISTS tenant_isolation ON usage_events;
+CREATE POLICY tenant_isolation ON usage_events USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+DROP POLICY IF EXISTS tenant_isolation ON subscriptions;
+CREATE POLICY tenant_isolation ON subscriptions USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+DROP POLICY IF EXISTS tenant_isolation ON billing_events;
+CREATE POLICY tenant_isolation ON billing_events USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+DROP POLICY IF EXISTS tenant_isolation ON checkout_orders;
+CREATE POLICY tenant_isolation ON checkout_orders USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+DROP POLICY IF EXISTS tenant_isolation ON refund_requests;
+CREATE POLICY tenant_isolation ON refund_requests USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+DROP POLICY IF EXISTS tenant_isolation ON bookings;
+CREATE POLICY tenant_isolation ON bookings USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+DROP POLICY IF EXISTS tenant_isolation ON feedback;
+CREATE POLICY tenant_isolation ON feedback USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
 """
 MIGRATIONS.append((4, """
     ALTER TABLE outbox_events ADD COLUMN claimed_at REAL;
@@ -147,11 +167,29 @@ MIGRATIONS.append((4, """
     CREATE INDEX IF NOT EXISTS idx_outbox_due ON outbox_events(status,next_attempt_at);
     CREATE INDEX IF NOT EXISTS idx_booking_overlap ON bookings(slot_start,slot_end,status);
     """))
+MIGRATIONS.append((5, """
+    CREATE TABLE IF NOT EXISTS checkout_refund_ledger(
+      checkout_ref TEXT, amount_paise INTEGER,
+      idempotency_key TEXT UNIQUE, created_at REAL);
+    CREATE INDEX IF NOT EXISTS idx_refund_ledger_checkout
+      ON checkout_refund_ledger(checkout_ref);
+    """))
 POSTGRES_DDL = "\n".join(d.replace("REAL", "DOUBLE PRECISION") for _, d in MIGRATIONS) + POSTGRES_RLS_DDL
 
 
 def _hash(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _idem_key(prefix: str, raw, limit: int = 200) -> str:
+    """Scoped idempotency key. Short keys keep their exact legacy form;
+    over-long keys are hashed, never truncated (truncation makes two
+    distinct keys that share a prefix collide)."""
+    raw = str(raw or uuid.uuid4().hex)
+    key = f"{prefix}:{raw}" if prefix else raw
+    if len(key) <= limit:
+        return key
+    return f"{prefix}:sha256:{_hash(raw)}" if prefix else f"sha256:{_hash(raw)}"
 
 
 RESEND_API_URL = "https://api.resend.com/emails"
@@ -807,12 +845,31 @@ class SaaSService:
             return 503, {"error": "billing not configured",
                          "provider": provider, "plan": plan,
                          **gst_breakdown(plan)}
-        ref=str(result.get("order_id") or result.get("session_id") or "")
-        if not ref:
+        ref=str(result.get("order_id") or result.get("session_id") or "").strip()
+        if not ref or len(ref) > 200:
             return 502, {"error": "provider returned no order reference"}
+        expected_paise = gst_breakdown(plan)["amount_paise"]
+        if result.get("amount_paise") is not None:
+            try:
+                if int(result["amount_paise"]) != expected_paise:
+                    return 502, {"error": "provider checkout amount mismatch"}
+            except (TypeError, ValueError):
+                return 502, {"error": "provider checkout amount mismatch"}
         with self.lock:
-            self.db.execute("INSERT OR REPLACE INTO checkout_orders VALUES(?,?,?,?,?,'pending',?,?,NULL)",
-                (ref,workspace_id,plan,provider,gst_breakdown(plan)["amount_paise"],time.time(),time.time()+3600))
+            existing = self._one(
+                "SELECT * FROM checkout_orders WHERE provider_ref=?", (ref,))
+            if existing:
+                # Never REPLACE: a reused/colliding provider ref must not
+                # un-pay a paid order or rebind it to another tenant/plan.
+                if (existing["workspace_id"] != workspace_id
+                        or existing["plan"] != plan
+                        or existing["provider"] != provider
+                        or int(existing["amount_paise"]) != expected_paise
+                        or existing["status"] != "pending"):
+                    return 409, {"error": "checkout reference already exists"}
+                return 200, result  # idempotent re-issue of same pending order
+            self.db.execute("INSERT INTO checkout_orders VALUES(?,?,?,?,?,'pending',?,?,NULL)",
+                (ref,workspace_id,plan,provider,expected_paise,time.time(),time.time()+3600))
             self.db.commit()
         return 200, result
 
@@ -820,10 +877,11 @@ class SaaSService:
         "payment.captured", "order.paid", "subscription.activated",
         "subscription.charged", "checkout.session.completed",
         "invoice.paid", "invoice.payment_succeeded",
-        "payment_intent.succeeded", "subscription.activated".lower()}
+        "payment_intent.succeeded", "checkout.session.async_payment_succeeded"}
     _FAILURE_EVENTS = {
         "payment.failed", "subscription.cancelled", "subscription.halted",
         "subscription.paused", "checkout.session.expired",
+        "checkout.session.async_payment_failed",
         "invoice.payment_failed", "payment_intent.payment_failed",
         "charge.failed"}
     _REFUND_EVENTS = {"refund.created", "refund.processed",
@@ -854,8 +912,16 @@ class SaaSService:
                         or entity.get("workspace_id"))
         plan = p.get("plan") or notes.get("plan") or entity.get("plan")
         amount_paise = None
+        amount_cumulative = False
+        # Stripe charge.refunded: `amount` is the original charge and
+        # `amount_refunded` is the cumulative refunded total so far;
+        # using `amount` would turn every partial refund into a full one.
+        amount_keys = ("amount_paise", "amount_total", "amount_paid",
+                       "amount_received", "amount")
+        if "refund" in event.lower():
+            amount_keys = ("amount_refunded",) + amount_keys
         for src in (p, entity):
-            for key in ("amount_paise", "amount_total", "amount"):
+            for key in amount_keys:
                 if src.get(key) is not None:
                     v=src[key]
                     if isinstance(v,bool) or (isinstance(v,float) and not v.is_integer()):
@@ -865,6 +931,7 @@ class SaaSService:
                             amount_paise = int(v)
                         except (TypeError, ValueError):
                             amount_paise = -1
+                    amount_cumulative = key == "amount_refunded"
                     break
             if amount_paise is not None:
                 break
@@ -880,7 +947,7 @@ class SaaSService:
                         or (entity.get("id") if event.startswith("checkout.") else "")
                         or "")
         return event, workspace_id, plan, amount_paise, amount_inr, \
-            currency, str(ref), payment_status, order_ref
+            currency, str(ref), payment_status, order_ref, amount_cumulative
 
     def billing_webhook(self, provider, body: bytes, signature, payload):
         prov = self.billing.get(provider)
@@ -889,17 +956,24 @@ class SaaSService:
         if not prov.verify_webhook(body, signature):
             return 401, {"error": "invalid webhook signature"}
         (event, workspace_id, plan, amount_paise, amount_inr,
-         currency, provider_ref, payment_status, order_ref) = \
-            self._webhook_fields(payload)
+         currency, provider_ref, payment_status, order_ref,
+         amount_cumulative) = self._webhook_fields(payload)
         event_l = event.lower()
+        # Razorpay refund.created only means initiated; refund.processed
+        # finalizes. Counting both would double-count one refund.
+        if event_l == "refund.created":
+            return 200, {"ok": True, "ignored": True, "event": event}
+        # Stripe async methods: completed+unpaid is pending, not failed;
+        # async_payment_succeeded/failed decides. Never email/past_due yet.
+        if event_l == "checkout.session.completed" \
+                and payment_status and payment_status != "paid":
+            return 200, {"ok": True, "ignored": True, "event": event,
+                         "pending_payment": True}
         is_success = event_l in self._SUCCESS_EVENTS
         is_failure = event_l in self._FAILURE_EVENTS or "fail" in event_l
         is_refund = event_l in self._REFUND_EVENTS or "refund" in event_l
         if is_failure or is_refund:
             is_success = False
-        if event_l == "checkout.session.completed" \
-                and payment_status and payment_status != "paid":
-            is_success, is_failure = False, True
         if not event or not (is_success or is_failure or is_refund):
             return 200, {"ok": True, "ignored": True, "event": event}
         if plan not in PLANS or plan == "trial" or not workspace_id:
@@ -932,12 +1006,12 @@ class SaaSService:
             except (TypeError, ValueError):
                 return 400, {"error": "amount mismatch"}
         raw_key = str(payload.get("idempotency_key") or payload.get("id")
-               or _hash(body.decode("utf-8", "ignore")))[:200]
-        key = f"{provider}:{workspace_id}:{raw_key}"
+               or _hash(body.decode("utf-8", "ignore")))
+        key = _idem_key(f"{provider}:{workspace_id}", raw_key, limit=300)
         payload_hash = hashlib.sha256(body).hexdigest()
-        order_status = ("paid" if is_success else
-                        "refunded" if is_refund else "failed")
         order = None
+        refund_amount = None
+        period_end = time.time() + 30 * 86400
         with self.lock:
             existing = self._one("SELECT * FROM billing_events WHERE idempotency_key=?", (key,))
             if existing:
@@ -950,36 +1024,116 @@ class SaaSService:
             match_ref = order_ref or provider_ref
             checkout = self._one(
                 "SELECT * FROM checkout_orders WHERE provider_ref=?", (match_ref,)) if match_ref else None
+            if checkout and (checkout["workspace_id"] != workspace_id
+                    or checkout["plan"] != plan
+                    or checkout["provider"] != provider
+                    or int(checkout["amount_paise"]) != expected["amount_paise"]):
+                return 409, {"error": "checkout order mismatch"}
             if is_success or is_refund:
                 if not checkout:
                     return 409, {"error": "no matching checkout order"}
-                if (checkout["workspace_id"] != workspace_id or checkout["plan"] != plan
-                        or checkout["provider"] != provider
-                        or int(checkout["amount_paise"]) != expected["amount_paise"]):
-                    return 409, {"error": "checkout order mismatch"}
-                if is_success and checkout["status"] == "paid":
-                    return 200, {"ok": True, "deduplicated": True}
-                # Late success after local expiry: provider captured real
-                # money — accept + activate (never strand a paid customer);
-                # expiry only blocks creating new sessions.
-                if is_refund and checkout["status"] not in ("paid", "refunded"):
-                    return 409, {"error": "refund for unpaid order"}
+                if is_success:
+                    if checkout["status"] == "paid":
+                        return 200, {"ok": True, "deduplicated": True}
+                    # Late success after local expiry/failure: provider
+                    # captured real money — accept + activate (never
+                    # strand a paid customer). But a refunded order must
+                    # never be resurrected by a replayed/late success.
+                    if checkout["status"] not in ("pending", "failed", "expired"):
+                        return 409, {"error": "checkout order already refunded"}
+                else:
+                    if checkout["status"] not in ("paid", "partially_refunded", "refunded"):
+                        return 409, {"error": "refund for unpaid order"}
+                    # Same provider refund already recorded via the manual
+                    # workflow: this webhook is its confirmation, not a
+                    # second refund.
+                    if self._one("SELECT id FROM refund_requests WHERE provider_ref=? AND status='processed'", (provider_ref,)):
+                        return 200, {"ok": True, "deduplicated": True}
+                    ledger = self._one(
+                        "SELECT COALESCE(SUM(amount_paise),0) s FROM checkout_refund_ledger WHERE checkout_ref=?",
+                        (match_ref,))
+                    already = int(ledger["s"] or 0) if ledger else 0
+                    if already == 0 and checkout["status"] in ("refunded", "partially_refunded"):
+                        # Pre-ledger refund: amount unknown, fail closed
+                        # rather than risk refunding more than was paid.
+                        return 409, {"error": "refund already recorded; reconcile manually"}
+                    if amount_paise is None:
+                        refund_amount = expected["amount_paise"] - already
+                    elif amount_cumulative:
+                        refund_amount = amount_paise - already
+                    else:
+                        refund_amount = amount_paise
+                    if refund_amount <= 0 or already + refund_amount > expected["amount_paise"]:
+                        return 409, {"error": "refund exceeds remaining paid amount"}
+            elif checkout and checkout["status"] in (
+                    "paid", "partially_refunded", "refunded", "failed"):
+                # Late/duplicate failure must not downgrade a paid plan,
+                # create a failed order, or email payment_failed.
+                return 200, {"ok": True, "deduplicated": True, "ignored": True}
+            full_refund = bool(is_refund and refund_amount is not None
+                and self._one("SELECT COALESCE(SUM(amount_paise),0) s FROM checkout_refund_ledger WHERE checkout_ref=?", (match_ref,))["s"]
+                + refund_amount >= expected["amount_paise"])
+            order_status = ("paid" if is_success else
+                            "refunded" if full_refund else
+                            "partially_refunded" if is_refund else "failed")
+            # Admin order this checkout paid for (for refund sync): via
+            # the success billing event, else a unique paid order match.
+            admin_order = None
+            if is_refund:
+                admin_order = self._one(
+                    "SELECT o.* FROM orders o JOIN billing_events b "
+                    "ON b.idempotency_key=o.idempotency_key "
+                    "WHERE b.provider_ref=? AND o.workspace_id=? "
+                    "AND o.status IN ('paid','partially_refunded')",
+                    (match_ref, workspace_id))
+                if admin_order is None:
+                    cands = self._all(
+                        "SELECT * FROM orders WHERE workspace_id=? AND plan=? "
+                        "AND provider=? AND status IN ('paid','partially_refunded')",
+                        (workspace_id, plan, provider))
+                    admin_order = cands[0] if len(cands) == 1 else None
             try:
                 self.db.execute("BEGIN IMMEDIATE")
+                event_amount = (expected["amount_ex_gst_inr"] if is_success else
+                                round(refund_amount / 118.0, 2) if is_refund else 0)
                 self.db.execute(
                     "INSERT INTO billing_events VALUES(?,?,?,?,?,?,?,?,?)",
                     (uuid.uuid4().hex, workspace_id, provider, event,
-                     expected["amount_ex_gst_inr"], key, time.time(),
-                     payload_hash, provider_ref))
+                     event_amount, key, time.time(), payload_hash,
+                     # Success rows bind to the checkout ref so a later
+                     # refund can find the paid admin order exactly.
+                     match_ref if is_success else provider_ref))
                 if is_success:
+                    sub = self._one("SELECT plan,status,current_period_end FROM subscriptions WHERE workspace_id=?", (workspace_id,))
+                    # Early same-plan renewal extends from the current
+                    # period end; it must not erase already-paid days.
+                    if (sub and sub["plan"] == plan and sub["status"] == "active"
+                            and sub["current_period_end"]
+                            and float(sub["current_period_end"]) > time.time()):
+                        period_end = float(sub["current_period_end"]) + 30 * 86400
                     self.db.execute("UPDATE workspaces SET plan=? WHERE id=?", (plan, workspace_id))
                     self.db.execute("INSERT OR REPLACE INTO subscriptions VALUES(?,?,'active',?,?,?)",
-                        (workspace_id, plan, provider, provider_ref, time.time() + 30 * 86400))
+                        (workspace_id, plan, provider, provider_ref, period_end))
                     self.db.execute("UPDATE checkout_orders SET status='paid',paid_at=? WHERE provider_ref=?",
                         (time.time(), match_ref))
                 elif is_refund:
-                    full = amount_paise is None or amount_paise >= expected["amount_paise"]
-                    if full:
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO checkout_refund_ledger VALUES(?,?,?,?)",
+                        (match_ref, refund_amount,
+                         _idem_key(f"refund:{provider}", provider_ref, limit=300),
+                         time.time()))
+                    if admin_order is not None:
+                        now = time.time()
+                        self.db.execute(
+                            "INSERT OR IGNORE INTO refund_requests(id,workspace_id,order_id,amount_paise,reason,status,idempotency_key,created_at,updated_at,failure_reason,provider_ref) "
+                            "VALUES(?,?,?,?,?,'processed',?,?,?,'',?)",
+                            (uuid.uuid4().hex, workspace_id, admin_order["id"],
+                             refund_amount, "provider webhook",
+                             _idem_key("webhook", key, limit=300), now, now,
+                             provider_ref))
+                        self.db.execute("UPDATE orders SET status=? WHERE id=?",
+                                        (order_status, admin_order["id"]))
+                    if full_refund:
                         newer=self._one("SELECT provider_ref FROM checkout_orders WHERE workspace_id=? AND status='paid' AND provider_ref!=? AND created_at>? LIMIT 1",(workspace_id,match_ref,checkout["created_at"] or 0))
                         if not newer:
                             self.db.execute("UPDATE workspaces SET plan='trial' WHERE id=?", (workspace_id,))
@@ -988,13 +1142,17 @@ class SaaSService:
                     else:
                         self.db.execute("UPDATE checkout_orders SET status='partially_refunded' WHERE provider_ref=?", (match_ref,))
                 else:
-                    if checkout and checkout["workspace_id"] == workspace_id:
+                    if checkout:
                         self.db.execute("UPDATE checkout_orders SET status='failed' WHERE provider_ref=? AND status='pending'", (match_ref,))
-                    self.db.execute("UPDATE subscriptions SET status='past_due' WHERE workspace_id=? AND status='active' AND plan!=?",
-                        (workspace_id, plan))
+                    # Only a due renewal of the same plan goes past_due.
+                    # A failed upgrade/downgrade attempt (or a failure
+                    # before the paid period ends) must not downgrade a
+                    # subscription the customer already paid for.
+                    self.db.execute("UPDATE subscriptions SET status='past_due' WHERE workspace_id=? AND status='active' AND plan=? AND current_period_end IS NOT NULL AND current_period_end<=?",
+                        (workspace_id, plan, time.time()))
                 order_amount = expected["amount_ex_gst_inr"]
-                if is_refund and amount_paise is not None:
-                    order_amount = round(amount_paise / 118.0, 2)
+                if is_refund:
+                    order_amount = round(refund_amount / 118.0, 2)
                 order = self.admin.create_order(
                     workspace_id, plan, order_amount,
                     provider=provider, provider_ref=provider_ref,
@@ -1009,14 +1167,16 @@ class SaaSService:
         if owner:
             kind = ("receipt" if is_success else
                     "payment_failed" if is_failure else "receipt")
+            mail_amount = (refund_amount / 100.0 if is_refund
+                           else expected["amount_inr"])
             self.email_sender.send_template(
                 owner["email"], kind, idempotency_key=f"receipt:{key}",
                 name=owner["display_name"] or "there", plan=plan.title(),
-                amount=f"₹{expected['amount_inr']:,.2f}",
+                amount=f"₹{mail_amount:,.2f}",
                 receipt_id=str(key)[:12],
                 date=time.strftime("%d %b %Y", time.gmtime()),
                 method=provider.title(),
-                renewal=time.strftime("%d %b %Y", time.gmtime(time.time() + 30 * 86400)))
+                renewal=time.strftime("%d %b %Y", time.gmtime(period_end)))
         current = self._one("SELECT plan FROM workspaces WHERE id=?", (workspace_id,))
         return 200, {"ok": True, "event": event,
                      "activated": bool(is_success),
@@ -1033,7 +1193,7 @@ class SaaSService:
             return 400, {"error":"amount_paise must be a positive integer"}
         try: amount_paise=int(amount_paise)
         except (TypeError,ValueError): return 400, {"error":"amount_paise must be a positive integer"}
-        key=f"{workspace_id}:{str(idempotency_key or uuid.uuid4().hex)[:160]}"
+        key=_idem_key(str(workspace_id), idempotency_key, limit=200)
         with self.lock:
             existing=self._one("SELECT * FROM refund_requests WHERE idempotency_key=?",(key,))
             if existing:
@@ -1087,6 +1247,27 @@ class SaaSService:
                     paid_paise=int(round((order["amount_inr"]*1.18)*100)) if order else 0
                     full=int(total["s"] if total else 0)>=paid_paise
                     self.db.execute("UPDATE orders SET status=? WHERE id=?",("refunded" if full else "partially_refunded",row["order_id"]))
+                    # Sync the checkout + refund ledger so a later provider
+                    # refund webhook for the same money cannot refund twice.
+                    checkout=self._one(
+                        "SELECT c.* FROM checkout_orders c JOIN billing_events b "
+                        "ON b.provider_ref=c.provider_ref JOIN orders o "
+                        "ON o.idempotency_key=b.idempotency_key WHERE o.id=?",
+                        (row["order_id"],))
+                    if checkout is None and order:
+                        cands=self._all(
+                            "SELECT * FROM checkout_orders WHERE workspace_id=? AND plan=? AND provider=? AND status IN ('paid','partially_refunded')",
+                            (row["workspace_id"],order["plan"],order["provider"]))
+                        checkout=cands[0] if len(cands)==1 else None
+                    if checkout is not None:
+                        self.db.execute(
+                            "INSERT OR IGNORE INTO checkout_refund_ledger VALUES(?,?,?,?)",
+                            (checkout["provider_ref"],int(row["amount_paise"]),
+                             _idem_key(f"refund:{order['provider'] if order else ''}",
+                                       pref, limit=300),time.time()))
+                        self.db.execute("UPDATE checkout_orders SET status=? WHERE provider_ref=?",
+                                        ("refunded" if full else "partially_refunded",
+                                         checkout["provider_ref"]))
                     if full:
                         # Only downgrade if no newer paid order/subscription exists.
                         newer=self._one("SELECT id FROM orders WHERE workspace_id=? AND status='paid' AND created_at>? LIMIT 1",(row["workspace_id"],order["created_at"] if order else 0))
@@ -1189,16 +1370,31 @@ class SaaSService:
         return 201,{"ok":True,"feedback_id":fid}
     # -- durable outbox + DLQ ------------------------------------------
     def enqueue_outbox(self, kind, payload=None, idempotency_key=None):
-        if _nested_secret(payload or {}): return 400,{"error":"secrets must not enter outbox"}
-        key=str(idempotency_key or uuid.uuid4().hex)[:200]; now=time.time()
+        kind=str(kind or "").strip()
+        if not kind or len(kind)>60:
+            return 400,{"error":"kind required (max 60 chars)"}
+        if payload is None: payload={}
+        if not isinstance(payload,dict):
+            return 400,{"error":"payload must be an object"}
+        if _nested_secret(payload): return 400,{"error":"secrets must not enter outbox"}
+        try:
+            # Normalise through JSON so replay comparison matches what
+            # was stored (int keys, tuples) and non-serialisable payloads
+            # fail cleanly instead of crashing the caller.
+            payload=json.loads(json.dumps(payload))
+        except (TypeError,ValueError):
+            return 400,{"error":"payload must be JSON serialisable"}
+        if len(json.dumps(payload))>16384:
+            return 413,{"error":"payload too large"}
+        key=_idem_key("", idempotency_key, limit=200); now=time.time()
         with self.lock:
             ex=self._one("SELECT id,status,kind,payload_json FROM outbox_events WHERE idempotency_key=?",(key,))
             if ex:
-                if ex["kind"]!=str(kind)[:60] or json.loads(ex["payload_json"] or "{}")!=(payload or {}):
+                if ex["kind"]!=kind or json.loads(ex["payload_json"] or "{}")!=payload:
                     return 409,{"error":"idempotency key conflict"}
                 return 200,{"ok":True,"deduplicated":True,"outbox":{"id":ex["id"],"status":ex["status"]}}
             oid=uuid.uuid4().hex
-            self.db.execute("INSERT INTO outbox_events(id,kind,payload_json,status,attempts,next_attempt_at,last_error,idempotency_key,created_at,updated_at) VALUES(?,?,?,'pending',0,?,'',?,?,?)",(oid,str(kind)[:60],json.dumps(payload or {}),now,key,now,now)); self.db.commit()
+            self.db.execute("INSERT INTO outbox_events(id,kind,payload_json,status,attempts,next_attempt_at,last_error,idempotency_key,created_at,updated_at) VALUES(?,?,?,'pending',0,?,'',?,?,?)",(oid,kind,json.dumps(payload),now,key,now,now)); self.db.commit()
         return 201,{"ok":True,"outbox_id":oid}
     def process_outbox(self, handler, max_attempts=5, limit=50):
         """Deliver due events; atomic claim (no duplicate processing),
@@ -1210,7 +1406,11 @@ class SaaSService:
             # Reclaim stale claims (>10 min: crashed worker).
             try: stale=max(60,int(os.environ.get('AI_TWIN_OUTBOX_STALE_SECONDS','600') or 600))
             except (TypeError,ValueError): stale=600
-            self.db.execute("UPDATE outbox_events SET status='pending',claim_token='',claimed_at=NULL WHERE status='processing' AND claimed_at<?",(now-stale,))
+            # A stale claim means the worker died mid-delivery: that
+            # attempt counts, else a crash-looping handler redelivers
+            # forever and never reaches the DLQ.
+            dead+=self._one("SELECT COUNT(*) c FROM outbox_events WHERE status='processing' AND claimed_at<? AND attempts+1>=?",(now-stale,max_attempts))["c"]
+            self.db.execute("UPDATE outbox_events SET attempts=attempts+1,status=CASE WHEN attempts+1>=? THEN 'dead' ELSE 'pending' END,claim_token='',claimed_at=NULL,last_error=CASE WHEN attempts+1>=? THEN 'worker died mid-delivery' ELSE last_error END WHERE status='processing' AND claimed_at<?",(max_attempts,max_attempts,now-stale))
             ids=[r[0] for r in self.db.execute("SELECT id FROM outbox_events WHERE status IN ('pending','failed') AND next_attempt_at<=? ORDER BY created_at LIMIT ?",(now,_bounded_int(limit,50,1,500)))]
             for oid in ids:
                 # Guarded claim: concurrent worker that already claimed wins;

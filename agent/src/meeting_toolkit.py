@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import hmac
 import io
 import json
 import math
@@ -132,9 +133,24 @@ def _cue_times(utterances: list[dict]) -> list[tuple[float, float, str, str]]:
         if _is_number(end) and float(end) > start:
             end = float(end)
         else:
-            # ~15 chars/sec reading speed, min 1.2s, max 7s per cue.
-            end = start + min(7.0, max(1.2, len(text) / 15.0))
-        cues.append((start, end, _clean(utt.get("speaker")), text))
+            # ~15 chars/sec reading speed, min 1.2s; no upper cap, or a
+            # long untimed turn would be squeezed/truncated.
+            end = start + max(1.2, len(text) / 15.0)
+        speaker = " ".join(_clean(utt.get("speaker")).split())
+        # Long turns split into sequential sub-cues instead of being
+        # truncated to two display lines: caption exports must never
+        # silently drop transcript text (the rival complaint).
+        chunks = _split_caption_text(text, speaker)
+        span = end - start
+        total_chars = sum(len(c) for c in chunks) or 1
+        offset = 0.0
+        for index, chunk in enumerate(chunks):
+            chunk_end = end if index == len(chunks) - 1 else \
+                start + span * (offset + len(chunk)) / total_chars
+            cues.append((start + span * offset / total_chars,
+                         max(chunk_end, start + span * offset / total_chars),
+                         speaker, chunk))
+            offset += len(chunk)
         cursor = end
     return cues
 
@@ -153,13 +169,27 @@ def _timestamp(seconds: float, *, comma: bool) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}{sep}{ms:03d}"
 
 
-def _wrap_caption(text: str, width: int = 42) -> str:
-    """Broadcast-style caption wrap: <=42 chars/line, <=2 lines shown."""
+def _split_caption_text(text: str, speaker: str = "",
+                        width: int = 42) -> list[str]:
+    """Split a turn into <=2-line chunks; no text is ever dropped."""
+    budget = max(20, 2 * width - (len(speaker) + 2 if speaker else 0))
     lines = textwrap.wrap(text, width=width) or [text]
-    if len(lines) > 2:  # keep the cue readable; full text stays in notes
-        lines = lines[:2]
-        lines[1] = lines[1][: width - 1].rstrip() + "…"
-    return "\n".join(lines)
+    chunks, current = [], ""
+    for line in lines:
+        candidate = f"{current} {line}".strip()
+        if current and len(candidate) > budget:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks or [text]
+
+
+def _wrap_caption(text: str, width: int = 42) -> str:
+    """Broadcast-style caption wrap: <=42 chars/line, all lines kept."""
+    return "\n".join(textwrap.wrap(text, width=width) or [text])
 
 
 def transcript_to_srt(utterances: list[dict]) -> str:
@@ -168,9 +198,10 @@ def transcript_to_srt(utterances: list[dict]) -> str:
     for idx, (start, end, speaker, text) in enumerate(
             _cue_times(utterances), start=1):
         label = f"{speaker}: " if speaker else ""
+        safe = (label + text).replace("-->", "->")
         blocks.append(
             f"{idx}\n{_timestamp(start, comma=True)} --> "
-            f"{_timestamp(end, comma=True)}\n{_wrap_caption(label + text)}")
+            f"{_timestamp(end, comma=True)}\n{_wrap_caption(safe)}")
     return "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
@@ -178,13 +209,17 @@ def transcript_to_vtt(utterances: list[dict]) -> str:
     """WebVTT captions (browser <track> ready) with voice tags."""
     blocks = ["WEBVTT"]
     for start, end, speaker, text in _cue_times(utterances):
-        # Escape markup so transcript text can never inject VTT/HTML.
-        safe = (text.replace("&", "&amp;").replace("<", "&lt;")
-                .replace(">", "&gt;"))
-        voice = f"<v {speaker}>" if speaker else ""
+        # Escape markup (speaker included) so transcript text can never
+        # inject VTT/HTML; wrap first so entities are never split.
+        def esc(value: str) -> str:
+            return (value.replace("&", "&amp;").replace("<", "&lt;")
+                    .replace(">", "&gt;").replace("-->", "->"))
+        voice = f"<v {esc(speaker)}>" if speaker else ""
+        body = "\n".join(esc(line)
+                           for line in _wrap_caption(text).split("\n"))
         blocks.append(
             f"{_timestamp(start, comma=False)} --> "
-            f"{_timestamp(end, comma=False)}\n{voice}{_wrap_caption(safe)}")
+            f"{_timestamp(end, comma=False)}\n{voice}{body}")
     return "\n\n".join(blocks) + "\n"
 
 
@@ -219,12 +254,14 @@ def action_items_to_ics(action_items: list[dict], *,
     UIDs are deterministic hashes, so re-importing an updated export
     updates the same events instead of duplicating them.
     """
-    stamp = (generated_at or datetime.now(timezone.utc)).astimezone(
-        timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp_at = generated_at or datetime.now(timezone.utc)
+    if stamp_at.tzinfo is None:  # naive means UTC here, not local time
+        stamp_at = stamp_at.replace(tzinfo=timezone.utc)
+    stamp = stamp_at.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0",
              "PRODID:-//AI Twin//Meeting Toolkit//EN",
              f"X-WR-CALNAME:{_ics_escape(_clean(calendar_name))}"]
-    for item in action_items or []:
+    for index, item in enumerate(action_items or []):
         if not isinstance(item, dict):
             continue
         due = _as_date(item.get("due"))
@@ -233,7 +270,7 @@ def action_items_to_ics(action_items: list[dict], *,
                 item.get("status") or "open").strip().lower() in _DONE:
             continue
         owner = _clean(item.get("owner") or "unassigned")
-        uid_src = f"{task}|{owner}|{due.isoformat()}"
+        uid_src = f"{index}|{task}|{owner}|{due.isoformat()}"
         uid = hashlib.sha256(uid_src.encode("utf-8")).hexdigest()[:24]
         lines += [
             "BEGIN:VEVENT",
@@ -281,7 +318,9 @@ def summary_to_text(notes: dict) -> str:
     if actions:
         for a in actions:
             due = f", due {_clean(a['due'])}" if a.get("due") else ", no due date"
-            lines.append(f"- [ ] {_clean(a['task'])} "
+            box = "x" if str(a.get("status") or "").strip().lower() \
+                in _DONE else " "
+            lines.append(f"- [{box}] {_clean(a['task'])} "
                          f"(owner: {_clean(a.get('owner') or 'unassigned')}{due})")
     else:
         lines.append("- None captured")
@@ -433,6 +472,8 @@ class Glossary:
         merge in one place; order is stable (extra first, then glossary
         insertion order) and the list is capped for provider limits.
         """
+        if limit <= 0:
+            return []
         seen, out = set(), []
         candidates = list(extra or [])
         for term in self.terms:
@@ -461,7 +502,7 @@ class Glossary:
             pattern = re.compile(
                 r"(?<!\w)" + re.escape(mishearing) + r"(?!\w)",
                 re.IGNORECASE)
-            corrected, count = pattern.subn(canonical, corrected)
+            corrected, count = pattern.subn(lambda _m: canonical, corrected)
             if count:
                 corrections.append({"heard": mishearing,
                                     "corrected_to": canonical,
@@ -542,16 +583,54 @@ _RECEIPT_DISCLOSURE = {
 }
 
 
+def _parse_moment(value) -> datetime | None:
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            moment = datetime.fromisoformat(
+                value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    return moment if moment.tzinfo else moment.replace(
+        tzinfo=timezone.utc)
+
+
+def _subject_hash_only(value) -> str:
+    """Hash-only subject: a raw identifier passed by a caller is hashed
+    here, never copied into the receipt verbatim."""
+    subject = str(value or "").strip()
+    if not subject:
+        return ""
+    if re.fullmatch(r"[0-9a-f]{64}", subject):
+        return subject
+    return hashlib.sha256(subject.lower().encode("utf-8")).hexdigest()
+
+
 def _receipt_body(records: list[dict], *, session_id: str,
                   issued_at: datetime) -> dict:
+    if issued_at.tzinfo is None:  # naive means UTC, not local time
+        issued_at = issued_at.replace(tzinfo=timezone.utc)
     scopes = {}
     for scope in SCOPES:
-        record = next((r for r in records if r.get("scope") == scope), None)
+        # Latest record wins: a re-grant after revocation (or the
+        # reverse) must not be masked by an older record in the list.
+        candidates = [r for r in records if r.get("scope") == scope]
+        record = max(
+            candidates,
+            key=lambda r: str(r.get("revoked_at")
+                              or r.get("granted_at") or ""),
+            default=None)
         if record is None:
             scopes[scope] = {"granted": False}
             continue
+        expires = _parse_moment(record.get("expires_at"))
         scopes[scope] = {
-            "granted": not record.get("revoked_at"),
+            # Expired consent is not granted consent.
+            "granted": not record.get("revoked_at")
+            and (expires is None or expires > issued_at),
             "granted_at": str(record.get("granted_at") or ""),
             "expires_at": str(record.get("expires_at") or ""),
             "revoked_at": str(record.get("revoked_at") or ""),
@@ -559,7 +638,7 @@ def _receipt_body(records: list[dict], *, session_id: str,
             "policy_version": str(record.get("policy_version")
                                   or POLICY_VERSION),
             # Hash only, exactly as stored; raw identifiers never appear.
-            "subject_hash": str(record.get("subject") or ""),
+            "subject_hash": _subject_hash_only(record.get("subject")),
         }
     return {
         "schema": "ai-twin.consent-receipt/v1",
@@ -612,7 +691,7 @@ def verify_consent_receipt(receipt: dict) -> bool:
     if not isinstance(fingerprint, str) or not fingerprint:
         return False
     body = {k: v for k, v in receipt.items() if k != "fingerprint"}
-    return _fingerprint(body) == fingerprint
+    return hmac.compare_digest(_fingerprint(body), fingerprint)
 
 
 def consent_receipt_to_text(receipt: dict, *, language: str = "en") -> str:
@@ -632,6 +711,8 @@ def consent_receipt_to_text(receipt: dict, *, language: str = "en") -> str:
                          f"expires {info.get('expires_at', '')})")
         elif info.get("revoked_at"):
             lines.append(f"- {label}: REVOKED at {info['revoked_at']}")
+        elif info.get("expires_at"):
+            lines.append(f"- {label}: EXPIRED at {info['expires_at']}")
         else:
             lines.append(f"- {label}: NO")
     lines.extend(["", f"To revoke: {receipt.get('revoke_how', '')}",
@@ -675,17 +756,23 @@ def forecast_usage(*, included_minutes: float, used_minutes: float,
     remaining = max(0.0, included_minutes - used_minutes)
 
     overall_rate = used_minutes / elapsed_days if elapsed_days else 0.0
-    recent = [float(d) for d in (daily_minutes or [])
-              if _is_number(d) and d >= 0][-7:]
+    daily = list(daily_minutes or [])
+    if any(not _is_number(d) or d < 0 for d in daily):
+        raise ValueError(
+            "daily_minutes must be finite non-negative numbers")
+    recent = [float(d) for d in daily][-7:]
     recent_rate = sum(recent) / len(recent) if recent else 0.0
     burn_rate = max(overall_rate, recent_rate)
     projected_total = used_minutes + burn_rate * remaining_days
     projected_overage = max(0.0, projected_total - included_minutes)
 
+    # Low-data forecasts promise no exhaustion date (docstring); only
+    # an already-exhausted balance is a fact, not a projection.
+    low_data = elapsed_days < 3 or used_minutes == 0
     exhaustion = None
     if remaining <= 0:
         exhaustion = today.isoformat()
-    elif burn_rate > 0 and remaining_days > 0:
+    elif not low_data and burn_rate > 0 and remaining_days > 0:
         days_left = remaining / burn_rate
         if days_left <= remaining_days:
             exhaustion = (today + timedelta(days=math.ceil(days_left))
@@ -707,7 +794,7 @@ def forecast_usage(*, included_minutes: float, used_minutes: float,
     else:
         level, action = "ok", "Usage is within the included minutes."
 
-    confidence = "low" if elapsed_days < 3 or used_minutes == 0 else \
+    confidence = "low" if low_data else \
         "medium" if len(recent) < 3 else "high"
     result = {
         "included_minutes": float(included_minutes),
