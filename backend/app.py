@@ -925,8 +925,8 @@ class EncryptedStore:
         if retention_days <= 0:
             raise ValueError("retention_days must be positive")
         cutoff = (now or _utcnow()) - timedelta(days=retention_days)
-        deleted = {kind: 0 for kind in _KINDS}
-        for kind in _KINDS:
+        deleted = {kind: 0 for kind in _KINDS + ("participant_consents",)}
+        for kind in _KINDS + ("participant_consents",):
             directory = self._owner_dir(owner) / kind
             if not directory.is_dir():
                 continue
@@ -936,8 +936,18 @@ class EncryptedStore:
                     created = datetime.fromisoformat(envelope["created_at"])
                 except Exception:
                     continue  # never delete what we cannot date
-                if created < cutoff and self.delete(
-                        owner, kind, path.name.split(".")[0]):
+                if created >= cutoff:
+                    continue
+                # Never retention-delete a live session or an active,
+                # unexpired consent out from under a meeting.
+                record=self.get(owner,kind,path.name.split(".")[0])
+                if kind=="sessions" and record and (record.get("status") or "created") in LIVE_SESSION_STATUSES:
+                    continue
+                if kind in ("consents","participant_consents") and record and record.get("status")=="active":
+                    exp=_parse_datetime(record.get("expires_at")) if record.get("expires_at") else None
+                    if exp is None or exp>_utcnow():
+                        continue
+                if self.delete(owner, kind, path.name.split(".")[0]):
                     deleted[kind] += 1
         return {"deleted": deleted, "total": sum(deleted.values()),
                 "cutoff": _iso(cutoff)}
@@ -1154,29 +1164,37 @@ class BackendApp:
                 # Compare as bytes: compare_digest(str, str) raises
                 # TypeError on non-ASCII, which must be a plain 401.
                 presented_bytes = presented.encode("utf-8", "surrogatepass")
+                _matches=[]
                 for token, token_owner in self.config.tokens.items():
                     if hmac.compare_digest(presented_bytes,
                                            str(token).encode("utf-8")):
-                        principal = Principal(token_owner, "owner")
+                        _matches.append(Principal(token_owner, "owner"))
                 for token, spec in self.config.principals.items():
                     if hmac.compare_digest(presented_bytes,
                                            str(token).encode("utf-8")) \
                             and not self._expired(spec.get("expires_at")):
-                        principal = Principal(
+                        _matches.append(Principal(
                             spec["owner"], spec["role"],
                             session_id=spec.get("session_id"),
                             scopes=tuple(spec.get("scopes") or ()),
-                            expires_at=spec.get("expires_at"))
+                            expires_at=spec.get("expires_at")))
                 for token, token_owner in self.config.agent_tokens.items():
                     if hmac.compare_digest(presented_bytes,
                                            str(token).encode("utf-8")):
                         spec = self.config.agent_token_specs.get(token, {})
                         if not self._expired(spec.get("expires_at")):
-                            principal = Principal(
+                            _matches.append(Principal(
                                 token_owner, AGENT_ROLE,
                                 session_id=spec.get("session_id"),
                                 scopes=tuple(spec.get("scopes") or ()),
-                                expires_at=spec.get("expires_at"))
+                                expires_at=spec.get("expires_at")))
+                # Ambiguous credential (same token configured for
+                # multiple principals/roles) fails closed.
+                _uniq={(m.owner,m.role,m.session_id,m.scopes) for m in _matches}
+                if len(_uniq)==1:
+                    principal=_matches[0]
+                elif len(_uniq)>1:
+                    return None
                 if principal is None:
                     principal = self._authenticate_issued(presented) \
                         or self._authenticate_participant(presented)
@@ -1247,7 +1265,13 @@ class BackendApp:
                 body: bytes = b"") -> tuple:
         path = urlparse(raw_path).path.rstrip("/") or "/"
         if method == "GET" and path == "/health":
-            return 200, {
+            try:
+                self.saas.db.execute("SELECT 1").fetchone()
+                db_ok=True
+            except Exception:
+                db_ok=False
+            return (200 if db_ok else 503), {
+                "database_configured": db_ok,
                 "status": "ok",
                 "service": "ai-twin-backend",
                 "auth_configured": self.config.auth_configured,
@@ -1258,7 +1282,7 @@ class BackendApp:
                 "email_configured": self.config.email_configured,
                 "cache_backend": self.cache.backend,
             }
-        if path.startswith("/v1/saas"):
+        if path == "/v1/saas" or path.startswith("/v1/saas/"):
             if len(body) > MAX_BODY_BYTES:
                 return 413, {"error": "request body too large"}
             payload = {}
@@ -1278,10 +1302,16 @@ class BackendApp:
                 identity = "saas:user:" + hashlib.sha256(
                     token.encode()).hexdigest()[:24]
             else:
-                client = str(headers.get("x-client-id")
-                             or headers.get("X-Client-Id")
-                             or headers.get("x-forwarded-for")
-                             or headers.get("X-Forwarded-For") or "anon")
+                # X-Forwarded-For / X-Client-Id are spoofable: only
+                # trust them behind an explicitly trusted proxy.
+                # Otherwise bucket by the real remote address the
+                # HTTP handler injects (never client-supplied).
+                if os.environ.get("BACKEND_TRUST_PROXY")=="1":
+                    client = str(headers.get("x-forwarded-for")
+                                 or headers.get("X-Forwarded-For")
+                                 or headers.get("x-remote-addr") or "anon")
+                else:
+                    client = str(headers.get("x-remote-addr") or "anon")
                 identity = "saas:client:" + hashlib.sha256(
                     client.split(",")[0].strip().encode()).hexdigest()[:24]
             if self._rate_limited(identity):
@@ -1294,7 +1324,7 @@ class BackendApp:
                 return self.saas.handle(method, parts, payload, token=token,
                                         headers=hdrs, raw_body=body)
             except Exception:
-                log_structured("internal_error", method=method, path=raw_path, status=500)
+                log_structured("internal_error", method=method, path=route_template(raw_path), status=500)
                 return 500, {"error": "internal error"}
         if not self.config.auth_configured:
             return 503, {"error": "backend auth is not configured"}
@@ -1325,7 +1355,7 @@ class BackendApp:
             # Never leak internals or crash the handler thread; the
             # write transaction has already rolled back.
             log_structured("internal_error", method=method,
-                           path=raw_path, status=500)
+                           path=route_template(raw_path), status=500)
             return 500, {"error": "internal error"}
 
     def _audit(self, principal: Principal, action: str, kind: str = "",
@@ -1731,9 +1761,8 @@ class BackendApp:
         expires_at = payload.get("expires_at")
         if expires_at is not None:
             parsed = _parse_datetime(expires_at)
-            if parsed is None:
-                return 400, {"error": "expires_at must be an ISO-8601 "
-                                      "datetime"}
+            if parsed is None or parsed > _utcnow()+timedelta(days=366):
+                return 400, {"error": "expires_at must be an ISO-8601 datetime within 366 days"}
             expires_at = _iso(parsed)
         now = _iso(_utcnow())
         record = self.store.put(owner, "consents", {
@@ -2100,12 +2129,14 @@ class BackendApp:
             return 400, {"error": "scopes must be a non-empty subset of "
                                   f"{list(CONSENT_SCOPES)}"}
         scopes = list(dict.fromkeys(scopes))
+        if not REQUIRED_SESSION_SCOPES.issubset(set(scopes)):
+            return 400, {"error": "participant consent must cover meeting and notes scopes"}
         expires_at = payload.get("expires_at")
         if expires_at is not None:
             parsed = _parse_datetime(expires_at)
-            if parsed is None or parsed <= _utcnow():
+            if parsed is None or parsed <= _utcnow() or parsed > _utcnow()+timedelta(days=366):
                 return 400, {"error": "expires_at must be a future "
-                                      "ISO-8601 datetime"}
+                                      "ISO-8601 datetime within 366 days"}
             expires_at = _iso(parsed)
         now = _iso(_utcnow())
         method = "participant_credential" if principal.is_participant \
@@ -3200,7 +3231,7 @@ def make_handler(app: BackendApp):
 
         def _reject_framing(self, method: str, status: int, message: str):
             app.record_metric(method, self.path, status)
-            log_structured("http_request", method=method, path=self.path,
+            log_structured("http_request", method=method, path=route_template(self.path),
                            status=status)
             self._send_json(status, {"error": message}, close=True)
 
@@ -3228,7 +3259,7 @@ def make_handler(app: BackendApp):
                     status, cors = preflight
                     app.record_metric(method, self.path, status)
                     log_structured(
-                        "http_request", method=method, path=self.path,
+                        "http_request", method=method, path=route_template(self.path),
                         status=status,
                         duration_ms=(time.monotonic() - started) * 1000)
                     if status == 204:
@@ -3245,8 +3276,10 @@ def make_handler(app: BackendApp):
                 self._reject_framing(method, 400, "incomplete request body")
                 return
             headers = {k.lower(): v for k, v in self.headers.items()}
+            headers.pop("x-remote-addr", None)
+            headers["x-remote-addr"] = str(self.client_address[0]) if self.client_address else "anon"
             status, payload = app.handle(method, self.path, headers, body)
-            log_structured("http_request", method=method, path=self.path,
+            log_structured("http_request", method=method, path=route_template(self.path),
                            status=status,
                            duration_ms=(time.monotonic() - started) * 1000)
             self._send_json(status, payload)

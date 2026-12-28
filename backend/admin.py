@@ -78,6 +78,19 @@ CREATE TABLE IF NOT EXISTS admin_audit(
 """
 
 
+def _csv_safe(v):
+    """Neutralise spreadsheet formula injection in CSV exports."""
+    t=str(v if v is not None else "")
+    return "'"+t if t[:1] in ("=","+","-","@","\t","\r") else t
+
+def _like(v):
+    return str(v or "").replace("\\","\\\\").replace("%","\\%").replace("_","\\_")
+
+def _int(v,default,lo,hi):
+    if isinstance(v,bool): return default
+    try: return max(lo,min(int(v),hi))
+    except (TypeError,ValueError): return default
+
 def scrub(text, limit=500):
     return _SECRET_RE.sub("[redacted]", str(text or ""))[:limit]
 
@@ -155,6 +168,7 @@ class AdminConsole:
     def record_error(self, kind, message, route="", status=0, user_id="",
                      workspace_id="", client_id=""):
         message = scrub(message)
+        status=_int(status,0,0,599); kind=str(kind or "error")[:40]; route=str(route or "")[:200]
         fp = hashlib.sha256(
             f"{kind}|{route}|{status}|{message}".encode()).hexdigest()[:32]
         now = time.time()
@@ -173,7 +187,7 @@ class AdminConsole:
                     "INSERT INTO error_events VALUES(?,?,?,?,?,?,?,?,?,?,"
                     "'open',1,?,?,NULL,'')",
                     (eid, now, fp, str(kind)[:40], message,
-                     str(route)[:200], int(status or 0),
+                     str(route)[:200], _int(status,0,0,599),
                      str(user_id or "")[:64],
                      str(workspace_id or "")[:64],
                      str(client_id or "")[:64], now, now))
@@ -191,7 +205,8 @@ class AdminConsole:
 
     # -- metrics / health ----------------------------------------------
     def metrics(self, window_hours=24):
-        since = time.time() - max(1, min(int(window_hours), 24 * 30)) * 3600
+        window_hours=_int(window_hours,24,1,720)
+        since = time.time() - window_hours * 3600
         rows = self._all(
             "SELECT status, latency_ms, route, ts FROM api_events "
             "WHERE ts>=?", (since,))
@@ -262,8 +277,9 @@ class AdminConsole:
                              ("orders", "orders"),
                              ("tickets", "support_tickets")):
             try:
+                where=" WHERE deleted_at IS NULL" if table in ("users","workspaces") else ""
                 counts[label] = (self._one(
-                    f"SELECT COUNT(*) c FROM {table}") or {}).get("c", 0)
+                    f"SELECT COUNT(*) c FROM {table}{where}") or {}).get("c", 0)
             except Exception:
                 counts[label] = 0
         revenue = (self._one(
@@ -283,10 +299,12 @@ class AdminConsole:
         if q:
             sql += (" AND (message LIKE ? OR user_id=? OR client_id=? "
                     "OR workspace_id=? OR id=?)")
-            args += [f"%{q}%", q, q, q, q]
-        rows = self._all(sql + " ORDER BY last_seen DESC LIMIT 200", args)
+            args += [f"%{_like(q)}%", q, q, q, q]
+            sql=sql.replace("message LIKE ?","message LIKE ? ESCAPE '\\'")
+        rows = self._all(sql + " ORDER BY last_seen DESC LIMIT 2000", args)
         if date:
             rows = [r for r in rows if _day(r["last_seen"]) == date]
+        rows=rows[:200]
         for r in rows:
             r["date"] = _day(r["last_seen"])
             r["last_seen_iso"] = _iso(r["last_seen"])
@@ -317,7 +335,7 @@ class AdminConsole:
                                    "workspace id or email)"}
         found = self._all(
             "SELECT id,email,display_name,created_at,deleted_at FROM users "
-            "WHERE id=? OR email LIKE ? LIMIT 10", (q, f"%{q.lower()}%"))
+            "WHERE id=? OR email LIKE ? ESCAPE '\\' LIMIT 10", (q, f"%{_like(q.lower())}%"))
         result = {"query": q, "users": found, "workspaces": [],
                   "errors": [], "tickets": [], "orders": [],
                   "recent_api": []}
@@ -355,26 +373,33 @@ class AdminConsole:
     def create_order(self, workspace_id, plan, amount_inr, provider="",
                      provider_ref="", user_id="", status="paid",
                      idempotency_key=None):
-        if idempotency_key:
-            existing=self._one("SELECT * FROM orders WHERE idempotency_key=?",(idempotency_key,))
-            if existing: return existing
         oid = uuid.uuid4().hex
         invoice_no = "INV-" + datetime.now(timezone.utc).strftime(
             "%Y%m") + "-" + oid[:8].upper()
         with self.lock:
-            self.db.execute(
-                "INSERT INTO orders VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                (oid, workspace_id, user_id, plan, int(amount_inr), status,
-                 provider, str(provider_ref)[:120], invoice_no, time.time(), idempotency_key))
-            self.db.commit()
+            if idempotency_key:
+                existing=self._one("SELECT * FROM orders WHERE idempotency_key=?",(idempotency_key,))
+                if existing: return existing
+            try:
+                self.db.execute(
+                    "INSERT INTO orders VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (oid, workspace_id, user_id, plan, int(amount_inr), status,
+                     provider, str(provider_ref)[:120], invoice_no, time.time(), idempotency_key))
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                if idempotency_key:
+                    existing=self._one("SELECT * FROM orders WHERE idempotency_key=?",(idempotency_key,))
+                    if existing: return existing
+                raise
         return self._one("SELECT * FROM orders WHERE id=?", (oid,))
 
     def list_orders(self, user, q=""):
         self._audit(user, "orders.list", q)
         rows = self._all(
-            "SELECT * FROM orders WHERE workspace_id LIKE ? OR id LIKE ? "
-            "OR invoice_no LIKE ? ORDER BY created_at DESC LIMIT 200",
-            (f"%{q}%", f"%{q}%", f"%{q}%"))
+            "SELECT * FROM orders WHERE workspace_id LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\' "
+            "OR invoice_no LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT 200",
+            (f"%{_like(q)}%", f"%{_like(q)}%", f"%{_like(q)}%"))
         for r in rows:
             r["date"] = _day(r["created_at"])
         return 200, {"orders": rows,
@@ -444,6 +469,8 @@ class AdminConsole:
         if not row or (not admin and row["user_id"] != user["id"]):
             return 404, {"error": "not found"}
         now = time.time()
+        if payload.get("message") and row["status"]=="closed" and not admin:
+            return 409, {"error": "ticket is closed"}
         if payload.get("message"):
             author = "support" if admin else "user"
             with self.lock:
@@ -451,6 +478,7 @@ class AdminConsole:
                     "INSERT INTO ticket_messages VALUES(?,?,?,?,?)",
                     (uuid.uuid4().hex, ticket_id, author,
                      scrub(payload["message"], 4000), now))
+                self.db.execute("UPDATE support_tickets SET updated_at=? WHERE id=?",(now,ticket_id))
                 if admin and not row["first_response_at"]:
                     self.db.execute(
                         "UPDATE support_tickets SET first_response_at=? "
@@ -500,7 +528,8 @@ class AdminConsole:
 
     def analytics(self, user, days=30):
         self._audit(user, "analytics")
-        since = time.time() - max(1, min(int(days), 365)) * 86400
+        days=_int(days,30,1,365)
+        since = time.time() - days * 86400
         def count(sql, args=()):
             try:
                 return (self._one(sql, args) or {}).get("c", 0)
@@ -558,9 +587,10 @@ class AdminConsole:
         rows = self._all(
             "SELECT ts,method,route,status,latency_ms,user_id,"
             "workspace_id,client_id,error FROM api_events "
-            "ORDER BY ts DESC LIMIT 5000")
+            "ORDER BY ts DESC LIMIT 20000")
         if date:
             rows = [r for r in rows if _day(r["ts"]) == date]
+        rows=rows[:5000]
         for r in rows:
             r["date"] = _day(r["ts"]); r["time_iso"] = _iso(r["ts"])
             r["error"] = scrub(r["error"], 200)
@@ -569,7 +599,7 @@ class AdminConsole:
             writer = csv.DictWriter(buf, fieldnames=list(rows[0].keys())
                                     if rows else ["ts", "method", "route",
                                                   "status"])
-            writer.writeheader(); writer.writerows(rows)
+            writer.writeheader(); writer.writerows({k:_csv_safe(v) for k,v in r.items()} for r in rows)
             return 200, {"filename": "ai-twin-logs.csv",
                          "content_type": "text/csv",
                          "content": buf.getvalue()}
@@ -595,7 +625,7 @@ class AdminConsole:
     def retention_purge(self, user, days=90):
         """Purge telemetry past retention; audit/billing retained."""
         self._audit(user, "retention.purge", str(days))
-        days=max(1,min(int(days or 90),3650)); cutoff=time.time()-days*86400
+        days=_int(days,90,1,3650); cutoff=time.time()-days*86400
         counts={}
         with self.lock:
             for table,col in (("api_events","ts"),("error_events","ts"),("analytics_events","ts"),("cookie_consents","ts"),("otp_codes","expires_at")):
@@ -608,6 +638,15 @@ class AdminConsole:
         self._audit(user, "alerts")
         m = self.metrics(24)
         out = []
+        try:
+            from .observability import evaluate_alerts
+        except ImportError:
+            from observability import evaluate_alerts
+        for a in evaluate_alerts({"total_requests":m["requests_total"],
+                "error_rate_pct":m["error_rate_pct"],
+                "latency_ms":m["latency_ms"],"signin":m["signin"]}):
+            if a["kind"] not in ("error_rate","signin_failures"):
+                out.append(a)
         if m["error_rate_alert"]:
             out.append({"level": "critical", "kind": "error_rate",
                         "message": f"Error rate {m['error_rate_pct']}% "
@@ -633,8 +672,8 @@ class AdminConsole:
         self._audit(user, "users.list", q)
         rows = self._all(
             "SELECT id,email,display_name,created_at,deleted_at FROM users "
-            "WHERE email LIKE ? OR id LIKE ? ORDER BY created_at DESC "
-            "LIMIT 200", (f"%{q}%", f"%{q}%"))
+            "WHERE email LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\' ORDER BY created_at DESC "
+            "LIMIT 200", (f"%{_like(q)}%", f"%{_like(q)}%"))
         return 200, {"users": rows}
 
     def export_users_csv(self, user):
@@ -643,7 +682,7 @@ class AdminConsole:
         buf = io.StringIO()
         writer = csv.DictWriter(buf, fieldnames=["id", "email",
                                 "display_name", "created_at", "deleted_at"])
-        writer.writeheader(); writer.writerows(rows)
+        writer.writeheader(); writer.writerows({k:_csv_safe(v) for k,v in r.items()} for r in rows)
         return 200, {"filename": "ai-twin-users.csv",
                      "content_type": "text/csv", "content": buf.getvalue()}
 
@@ -651,6 +690,13 @@ class AdminConsole:
         self._audit(user, "users.suspend" if suspend else "users.restore",
                     user_id)
         with self.lock:
+            row=self.db.execute("SELECT email,deleted_at FROM users WHERE id=?",(user_id,)).fetchone()
+            if not row:
+                return 404, {"error": "user not found"}
+            if str(row[0]).endswith("@invalid"):
+                return 409, {"error": "account deleted; cannot suspend/restore"}
+            if user.get("id")==user_id and suspend:
+                return 409, {"error": "admin cannot suspend themselves"}
             if suspend:
                 self.db.execute("UPDATE users SET deleted_at=? WHERE id=?",
                                 (time.time(), user_id))

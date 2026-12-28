@@ -22,6 +22,7 @@ import sqlite3
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 try:
@@ -43,6 +44,28 @@ def gst_breakdown(plan):
     return {"amount_ex_gst_inr": ex, "gst_inr": gst, "amount_inr": round(ex + gst, 2), "amount_paise": int(round((ex + gst) * 100))}
 ROLES = {"member": 1, "operator": 2, "admin": 3, "owner": 4}
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+def _safe_https_url(value):
+    """Checkout redirect URLs: https only, real host, no credentials."""
+    if not isinstance(value, str) or not value.strip() or len(value)>500:
+        return ""
+    try:
+        u=urllib.parse.urlsplit(value.strip())
+    except ValueError:
+        return ""
+    if u.scheme!="https" or not u.hostname or u.username or u.password:
+        return ""
+    if u.hostname.endswith(".invalid") or u.hostname in ("localhost",):
+        return ""
+    return value.strip()
+
+def _bounded_int(value, default, lo, hi):
+    if isinstance(value,bool):
+        return default
+    try:
+        return max(lo,min(int(value),hi))
+    except (TypeError,ValueError):
+        return default
 
 MIGRATIONS = [
     (1, """
@@ -232,13 +255,13 @@ class StripeProvider(BillingProvider):
         self._transport = transport
         self.tolerance = tolerance
     def create_checkout(self, workspace_id, plan, success_url="", cancel_url=""):
-        if not self.secret_key:
+        if not self.secret_key or not _safe_https_url(success_url) or not _safe_https_url(cancel_url):
             return None
         amt = gst_breakdown(plan)
         import urllib.parse as _up
         form = {"mode": "payment",
-                "success_url": success_url or "https://example.invalid/success",
-                "cancel_url": cancel_url or "https://example.invalid/cancel",
+                "success_url": success_url,
+                "cancel_url": cancel_url,
                 "line_items[0][quantity]": "1",
                 "line_items[0][price_data][currency]": "inr",
                 "line_items[0][price_data][unit_amount]": str(amt["amount_paise"]),
@@ -341,25 +364,40 @@ class SaaSService:
         return hmac.new(self._otp_secret, f"{email}:{code}".encode(), hashlib.sha256).hexdigest()
     # -- auth ---------------------------------------------------------
     def request_otp(self, email):
-        # Per-email bucket: max 3 codes / 10 min; reissue invalidates prior.
-        now = time.time(); hits = getattr(self, "_otp_hits", None)
-        if hits is None: hits = self._otp_hits = {}
-        key = str(email or "").strip().lower()
-        recent = [t for t in hits.get(key, []) if now - t < 600]
-        if len(recent) >= 3: return 429, {"error": "too many codes requested; try later"}
-        hits[key] = recent + [now]
         email = str(email or "").strip().lower()
-        if not EMAIL_RE.match(email):
+        if len(email)>254 or not EMAIL_RE.match(email):
             return 400, {"error": "valid email required"}
-        code = f"{secrets.randbelow(1000000):06d}"
+        # Per-email bucket: max 3 codes / 10 min; reissue invalidates
+        # prior. Locked + pruned + size-bounded (no unbounded growth,
+        # no race between concurrent requests for the same email).
+        now = time.time()
         with self.lock:
-            self.db.execute("UPDATE otp_codes SET used_at=? WHERE email=? AND used_at IS NULL", (time.time(), email))
+            hits = getattr(self, "_otp_hits", None)
+            if hits is None: hits = self._otp_hits = {}
+            for k in [k for k,v in hits.items() if not v or now-max(v)>=600]:
+                hits.pop(k,None)
+            recent = [t for t in hits.get(email, []) if now - t < 600]
+            if len(recent) >= 3:
+                return 429, {"error": "too many codes requested; try later",
+                             "retry_after_seconds": int(600-(now-recent[0]))+1}
+            if email not in hits and len(hits)>=10000:
+                return 429, {"error": "too many codes requested; try later",
+                             "retry_after_seconds": 60}
+            hits[email] = recent + [now]
+            code = f"{secrets.randbelow(1000000):06d}"
+            self.db.execute("UPDATE otp_codes SET used_at=? WHERE email=? AND used_at IS NULL", (now, email))
             self.db.execute(
                 "INSERT INTO otp_codes VALUES(?,?,?,?,0,NULL)",
                 (uuid.uuid4().hex, email, self._otp_hash(email, code),
-                 time.time() + self.otp_ttl))
+                 now + self.otp_ttl))
             self.db.commit()
         sent = self.email_sender.send_otp(email, code)
+        if not sent and not self.expose_otp:
+            # Fail closed: a code the user never received must not stay
+            # valid for guessing. Invalidate it immediately.
+            with self.lock:
+                self.db.execute("UPDATE otp_codes SET used_at=? WHERE email=? AND used_at IS NULL", (time.time(), email))
+                self.db.commit()
         out = {"ok": True, "email_sent": bool(sent),
                "expires_in": self.otp_ttl}
         if self.expose_otp:
@@ -368,6 +406,10 @@ class SaaSService:
 
     def verify_otp(self, email, code, display_name=""):
         email = str(email or "").strip().lower()
+        code = str(code or "").strip()
+        display_name = re.sub(r"[\x00-\x1f\x7f]", "", str(display_name or "")).strip()[:80]
+        if len(email)>254 or not EMAIL_RE.match(email) or not re.fullmatch(r"\d{6}", code):
+            return 401, {"error": "invalid code"}
         with self.lock:
             row = self._one(
                 "SELECT * FROM otp_codes WHERE email=? AND used_at IS NULL "
@@ -377,15 +419,22 @@ class SaaSService:
             if row["attempts"] >= 5:
                 return 429, {"error": "too many attempts"}
             if not hmac.compare_digest(row["code_hash"],
-                                       self._otp_hash(email, str(code))):
+                                       self._otp_hash(email, code)):
                 self.db.execute(
                     "UPDATE otp_codes SET attempts=attempts+1 WHERE id=?",
                     (row["id"],))
                 self.db.commit()
                 return 401, {"error": "invalid code"}
+            user = self._one("SELECT * FROM users WHERE email=?", (email,))
+            if user is not None and user["deleted_at"]:
+                # Do not consume/activate anything for a deleted account;
+                # burn the code so it cannot be replayed after restore.
+                self.db.execute("UPDATE otp_codes SET used_at=? WHERE id=?",
+                                (time.time(), row["id"]))
+                self.db.commit()
+                return 403, {"error": "account deleted"}
             self.db.execute("UPDATE otp_codes SET used_at=? WHERE id=?",
                             (time.time(), row["id"]))
-            user = self._one("SELECT * FROM users WHERE email=?", (email,))
             if user is None:
                 uid = uuid.uuid4().hex
                 self.db.execute(
@@ -400,8 +449,6 @@ class SaaSService:
                 self.db.execute(
                     "INSERT INTO subscriptions VALUES(?,'trial','active','',"
                     "'',?)", (wid, time.time() + 30 * 86400))
-            elif user["deleted_at"]:
-                return 403, {"error": "account deleted"}
             else:
                 uid = user["id"]
             token = secrets.token_urlsafe(32)
@@ -485,15 +532,25 @@ class SaaSService:
                 (_hash(invite_token or ""), time.time()))
             if not row or row["email"] != user["email"]:
                 return 403, {"error": "invite invalid for this account"}
+            ws = self._one("SELECT deleted_at FROM workspaces WHERE id=?",
+                           (row["workspace_id"],))
+            if not ws or ws["deleted_at"]:
+                return 403, {"error": "invite invalid for this account"}
+            existing = self._member_role(row["workspace_id"], user["id"])
+            # Never downgrade an existing (e.g. owner) membership by
+            # accepting a lower-role invite.
+            role = row["role"]
+            if existing and ROLES.get(existing,0) >= ROLES.get(role,0):
+                role = existing
             self.db.execute(
                 "INSERT OR REPLACE INTO memberships VALUES(?,?,?)",
-                (row["workspace_id"], user["id"], row["role"]))
+                (row["workspace_id"], user["id"], role))
             self.db.execute(
                 "UPDATE invites SET accepted_at=? WHERE id=?",
                 (time.time(), row["id"]))
             self.db.commit()
         return 200, {"workspace_id": row["workspace_id"],
-                     "role": row["role"]}
+                     "role": role}
 
     def members(self, token, workspace_id):
         user, err = self._require(token, workspace_id)
@@ -501,7 +558,7 @@ class SaaSService:
             return err
         return 200, {"members": self._all(
             "SELECT u.id,u.email,u.display_name,m.role FROM memberships m "
-            "JOIN users u ON u.id=m.user_id WHERE m.workspace_id=?",
+            "JOIN users u ON u.id=m.user_id WHERE m.workspace_id=? AND u.deleted_at IS NULL",
             (workspace_id,))}
 
     # -- tenant config / dispatch --------------------------------------
@@ -511,6 +568,14 @@ class SaaSService:
             return err
         if not isinstance(config, dict):
             return 400, {"error": "config must be object"}
+        try:
+            encoded=json.dumps(config)
+        except (TypeError,ValueError):
+            return 400, {"error": "config must be JSON serialisable"}
+        if len(encoded)>16384:
+            return 413, {"error": "config too large"}
+        if any(re.search(r"(?i)(secret|password|api[_-]?key|token)$",str(k)) for k in config):
+            return 400, {"error": "secrets must not be stored in tenant config"}
         with self.lock:
             self.db.execute(
                 "INSERT OR REPLACE INTO tenant_config VALUES(?,?)",
@@ -580,7 +645,10 @@ class SaaSService:
             return 400, {"error": "minutes must be numeric"}
         if not math.isfinite(minutes) or minutes <= 0 or minutes > 10000:
             return 400, {"error": "minutes out of range"}
-        key = idempotency_key or uuid.uuid4().hex
+        raw_key = str(idempotency_key or uuid.uuid4().hex)[:200]
+        # Scope idempotency to the workspace: the same client key in
+        # another tenant is a different event, never a dedupe/leak.
+        key = f"{workspace_id}:{raw_key}"
         with self.lock:
             existing = self._one(
                 "SELECT id FROM usage_events WHERE idempotency_key=?", (key,))
@@ -607,6 +675,11 @@ class SaaSService:
         prov = self.billing.get(provider)
         if prov is None:
             return 400, {"error": "unknown provider"}
+        if success_url and not _safe_https_url(success_url):
+            return 400, {"error": "success_url must be a valid https URL"}
+        if cancel_url and not _safe_https_url(cancel_url):
+            return 400, {"error": "cancel_url must be a valid https URL"}
+        success_url=_safe_https_url(success_url); cancel_url=_safe_https_url(cancel_url)
         try:
             result = prov.create_checkout(workspace_id, plan,
                                           success_url, cancel_url)
@@ -659,10 +732,14 @@ class SaaSService:
         for src in (p, entity):
             for key in ("amount_paise", "amount_total", "amount"):
                 if src.get(key) is not None:
-                    try:
-                        amount_paise = int(src[key])
-                    except (TypeError, ValueError):
-                        amount_paise = -1
+                    v=src[key]
+                    if isinstance(v,bool) or (isinstance(v,float) and not v.is_integer()):
+                        amount_paise=-1
+                    else:
+                        try:
+                            amount_paise = int(v)
+                        except (TypeError, ValueError):
+                            amount_paise = -1
                     break
             if amount_paise is not None:
                 break
@@ -703,19 +780,27 @@ class SaaSService:
         if currency != "INR":
             return 400, {"error": "currency must be INR"}
         expected = gst_breakdown(plan)
+        if is_success and amount_paise is None and amount_inr is None:
+            return 400, {"error": "amount required for paid event"}
+        if is_success and not provider_ref:
+            return 400, {"error": "provider reference required"}
         if amount_paise is not None \
                 and amount_paise != expected["amount_paise"]:
             return 400, {"error": "amount mismatch"}
         if amount_inr is not None:
             try:
+                if isinstance(amount_inr,bool) or not math.isfinite(float(amount_inr)):
+                    return 400, {"error": "amount mismatch"}
                 if abs(float(amount_inr) - expected["amount_inr"]) > 0.01 \
                         and abs(float(amount_inr)
                                 - expected["amount_ex_gst_inr"]) > 0.01:
                     return 400, {"error": "amount mismatch"}
             except (TypeError, ValueError):
                 return 400, {"error": "amount mismatch"}
-        key = (payload.get("idempotency_key") or payload.get("id")
-               or _hash(body.decode("utf-8", "ignore")))
+        raw_key = str(payload.get("idempotency_key") or payload.get("id")
+               or _hash(body.decode("utf-8", "ignore")))[:200]
+        # Scope to provider+workspace so ids cannot collide across tenants.
+        key = f"{provider}:{workspace_id}:{raw_key}"
         with self.lock:
             if self._one("SELECT id FROM billing_events "
                          "WHERE idempotency_key=?", (key,)):
@@ -802,6 +887,13 @@ class SaaSService:
         if err:
             return err
         if settings is not None:
+            if not isinstance(settings,dict) or len(json.dumps(settings,default=str))>4096:
+                return 400, {"error": "settings must be a small object"}
+            settings={k:v for k,v in settings.items()
+                      if k in ("training_opt_out","retention_days","email_notifications","analytics_opt_in")
+                      and isinstance(v,(bool,int))}
+            if "retention_days" in settings:
+                settings["retention_days"]=_bounded_int(settings["retention_days"],90,1,3650)
             with self.lock:
                 self.db.execute(
                     "INSERT OR REPLACE INTO privacy_settings VALUES(?,?)",
@@ -825,6 +917,14 @@ class SaaSService:
         owned = [r["id"] for r in self._all(
             "SELECT id FROM workspaces WHERE owner_id=?", (uid,))]
         scope = sorted(set(ws_ids) | set(owned))
+        # Financial records only for workspaces the user owns or admins;
+        # a plain member must not export another tenant's billing.
+        finance_scope=[wid for wid in scope if wid in owned or
+                       ROLES.get(self._member_role(wid,uid) or "",0)>=ROLES["admin"]]
+        def finance(sql):
+            out=[]
+            for wid in finance_scope: out+=self._all(sql,(wid,))
+            return out
         def scoped(sql):
             out = []
             for wid in scope:
@@ -843,13 +943,13 @@ class SaaSService:
             "workspaces": self.list_workspaces(token)[1]["workspaces"],
             "memberships": self._all(
                 "SELECT * FROM memberships WHERE user_id=?", (uid,)),
-            "subscriptions": scoped(
+            "subscriptions": finance(
                 "SELECT * FROM subscriptions WHERE workspace_id=?"),
             "usage_events": scoped(
                 "SELECT * FROM usage_events WHERE workspace_id=?"),
-            "billing_events": scoped(
+            "billing_events": finance(
                 "SELECT * FROM billing_events WHERE workspace_id=?"),
-            "orders": scoped(
+            "orders": finance(
                 "SELECT * FROM orders WHERE workspace_id=?"),
             "invites": self._all(
                 "SELECT id,workspace_id,email,role,expires_at,accepted_at "
@@ -873,7 +973,7 @@ class SaaSService:
             for wid in owned:
                 # Orders/invoices retained anonymised for tax law.
                 self.db.execute(
-                    "UPDATE orders SET workspace_id='deleted',user_id='' "
+                    "UPDATE orders SET workspace_id='deleted',user_id='',provider_ref='' "
                     "WHERE workspace_id=?", (wid,))
                 for table in ("usage_events", "billing_events",
                               "tenant_config", "invites", "memberships",
@@ -900,8 +1000,8 @@ class SaaSService:
             self.db.execute(
                 "DELETE FROM privacy_settings WHERE user_id=?", (uid,))
             self.db.execute("DELETE FROM invites WHERE email=?", (email,))
-            for table in ("api_events","error_events","analytics_events"):
-                self.db.execute(f"UPDATE {table} SET user_id='',workspace_id='' WHERE user_id=?", (uid,))
+            for table in ("api_events","error_events"):
+                self.db.execute(f"UPDATE {table} SET user_id='',workspace_id='',client_id='' WHERE user_id=?", (uid,))
             self.db.execute("UPDATE cookie_consents SET user_id='',client_id='' WHERE user_id=?", (uid,))
             self.db.execute("UPDATE admin_audit SET target='deleted' WHERE target=?", (uid,))
             self.db.execute("DELETE FROM auth_tokens WHERE user_id=?", (uid,))
@@ -971,7 +1071,7 @@ class SaaSService:
         if rest == ["overview"] and method == "GET":
             return self.admin.overview(user)
         if rest == ["metrics"] and method == "GET":
-            return 200, self.admin.metrics(int(q("window_hours") or 24))
+            return 200, self.admin.metrics(_bounded_int(q("window_hours"),24,1,720))
         if rest == ["errors"] and method == "GET":
             return self.admin.list_errors(user, q=q("q"), date=q("date"),
                                           state=q("state"))
@@ -991,11 +1091,11 @@ class SaaSService:
             if method in ("POST", "PATCH"):
                 return self.admin.update_ticket(user, rest[1], p, admin=True)
         if rest == ["analytics"] and method == "GET":
-            return self.admin.analytics(user, int(q("days") or 30))
+            return self.admin.analytics(user, _bounded_int(q("days"),30,1,365))
         if rest == ["reconciliation"] and method == "GET":
             return self.admin.billing_reconciliation(user)
         if rest == ["retention-purge"] and method == "POST":
-            return self.admin.retention_purge(user, p.get("days",90))
+            return self.admin.retention_purge(user, _bounded_int(p.get("days"),90,1,3650))
         if rest == ["alerts"] and method == "GET":
             return self.admin.alerts(user)
         if rest == ["audit"] and method == "GET":

@@ -62,8 +62,10 @@ class SaaSTests(unittest.TestCase):
         wid = self.svc.list_workspaces(token)[1]["workspaces"][0]["id"]
         # no live keys -> checkout fail-closed
         self.assertEqual(self.svc.checkout(token, wid, "starter")[0], 503)
+        from backend.saas import gst_breakdown
         payload = {"workspace_id": wid, "plan": "starter",
-                   "event": "payment.captured",
+                   "event": "payment.captured", "provider_ref": "pay_1",
+                   "amount_paise": gst_breakdown("starter")["amount_paise"],
                    "idempotency_key": "evt1"}
         body = json.dumps(payload).encode()
         import hashlib
