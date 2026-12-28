@@ -6,7 +6,7 @@ import sys
 ROOT = pathlib.Path(__file__).parent.parent
 css = (ROOT / "assets" / "app.css").read_text(encoding="utf-8")
 checks = {
-    "overflow-x-clip": "overflow-x:clip" in css,
+    "no-page-overflow-clipping": "overflow-x:clip" not in css and "body{overflow-x:hidden" not in css,
     "nav-scrolls": "overflow-x:auto" in css and "min-width:0" in css,
     "media-max-width": "img,svg,video,canvas{max-width:100%}" in css,
     "grid-min-width-0": ".grid>*" in css,

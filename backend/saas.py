@@ -73,7 +73,7 @@ MIGRATIONS = [
       current_period_end REAL);
     CREATE TABLE IF NOT EXISTS billing_events(
       id TEXT PRIMARY KEY, workspace_id TEXT, provider TEXT, event TEXT,
-      amount_inr INTEGER, idempotency_key TEXT UNIQUE, created_at REAL);
+      amount_inr REAL, idempotency_key TEXT UNIQUE, created_at REAL);
     CREATE TABLE IF NOT EXISTS privacy_settings(
       user_id TEXT PRIMARY KEY, settings_json TEXT DEFAULT '{}');
     CREATE TABLE IF NOT EXISTS schema_migrations(
@@ -285,6 +285,8 @@ class BillingProvider:
         return None
     def verify_webhook(self, body: bytes, signature: str) -> bool:
         return False
+    def verify_refund(self, refund_ref, payment_ref, amount_paise) -> bool:
+        return False
 
 def _http_json(url, headers, data, timeout=15):
     # SAST S310 baselined (qa/sast-baseline.json) with justification:
@@ -295,7 +297,7 @@ def _http_json(url, headers, data, timeout=15):
     # never follows redirects. No user-controlled scheme can reach
     # urllib here.
     _assert_outbound_url(url)
-    req = urllib.request.Request(url, data=data, method="POST", headers=headers)
+    req = urllib.request.Request(url, data=data, method="GET" if data is None else "POST", headers=headers)
     try:
         with _urlopen_no_redirect(req, timeout) as r:
             return r.status, json.loads(r.read().decode() or "{}")
@@ -329,6 +331,21 @@ class RazorpayProvider(BillingProvider):
         return {"provider": self.name, "workspace_id": workspace_id, "plan": plan,
                 "order_id": data["id"], "key_id": self.key_id, "currency": "INR",
                 "status": "created", **amt}
+    def verify_refund(self, refund_ref, payment_ref, amount_paise):
+        if not (self.key_id and self.key_secret
+                and re.fullmatch(r"rfnd_[A-Za-z0-9]+", refund_ref or "")
+                and re.fullmatch(r"pay_[A-Za-z0-9]+", payment_ref or "")):
+            return False
+        auth = base64.b64encode(f"{self.key_id}:{self.key_secret}".encode()).decode()
+        url = f"https://api.razorpay.com/v1/payments/{payment_ref}/refunds/{refund_ref}"
+        status, data = (self._transport or _http_json)(url, {"Authorization": f"Basic {auth}"}, None)
+        return (status == 200 and isinstance(data, dict)
+                and data.get("id") == refund_ref
+                and data.get("payment_id") == payment_ref
+                and data.get("status") == "processed"
+                and data.get("currency") == "INR"
+                and data.get("amount") == amount_paise)
+
     def verify_webhook(self, body, signature):
         if not self.webhook_secret:
             return False
@@ -364,6 +381,27 @@ class StripeProvider(BillingProvider):
         return {"provider": self.name, "workspace_id": workspace_id, "plan": plan,
                 "session_id": data.get("id", ""), "checkout_url": data["url"],
                 "currency": "INR", "status": "created", **amt}
+    def verify_refund(self, refund_ref, payment_ref, amount_paise):
+        if not (self.secret_key and re.fullmatch(r"re_[A-Za-z0-9]+", refund_ref or "")
+                and re.fullmatch(r"(?:pi|ch|cs)_[A-Za-z0-9_]+", payment_ref or "")):
+            return False
+        transport = self._transport or _http_json
+        headers = {"Authorization": f"Bearer {self.secret_key}"}
+        if payment_ref.startswith("cs_"):
+            status, session = transport(f"https://api.stripe.com/v1/checkout/sessions/{payment_ref}", headers, None)
+            if status != 200 or not isinstance(session, dict) or session.get("id") != payment_ref:
+                return False
+            payment_ref = session.get("payment_intent")
+            if not isinstance(payment_ref, str) or not re.fullmatch(r"pi_[A-Za-z0-9]+", payment_ref):
+                return False
+        status, data = transport(f"https://api.stripe.com/v1/refunds/{refund_ref}", headers, None)
+        return (status == 200 and isinstance(data, dict)
+                and data.get("id") == refund_ref
+                and payment_ref in (data.get("payment_intent"), data.get("charge"))
+                and data.get("status") == "succeeded"
+                and data.get("currency") == "inr"
+                and data.get("amount") == amount_paise)
+
     def verify_webhook(self, body, signature):
         if not self.webhook_secret or not signature:
             return False
@@ -398,6 +436,9 @@ class SaaSService:
         pg_url = db_path if str(db_path).startswith(("postgres://","postgresql://")) else os.environ.get("DATABASE_URL","")
         if os.environ.get("AI_TWIN_REQUIRE_POSTGRES") == "1" and not pg_url.startswith(("postgres://","postgresql://")):
             raise RuntimeError("Postgres required (AI_TWIN_REQUIRE_POSTGRES=1) but no Postgres DATABASE_URL configured")
+        self._pg_tenant_role = os.environ.get("AI_TWIN_PG_TENANT_ROLE", "").strip()
+        if os.environ.get("AI_TWIN_REQUIRE_POSTGRES") == "1" and not self._pg_tenant_role:
+            raise RuntimeError("AI_TWIN_PG_TENANT_ROLE required for production PostgreSQL")
         if pg_url.startswith(("postgres://","postgresql://")):
             try:
                 from .postgres import PostgresConnection
@@ -405,6 +446,8 @@ class SaaSService:
                 from postgres import PostgresConnection
             self.database_engine = "postgres"
             self.db = PostgresConnection(pg_url)
+            if self._pg_tenant_role:
+                self.db.validate_tenant_role(self._pg_tenant_role)
         else:
             self.database_engine = "sqlite"
             self.db = sqlite3.connect(db_path, check_same_thread=False)
@@ -430,24 +473,31 @@ class SaaSService:
                     "INSERT OR IGNORE INTO schema_migrations VALUES(?,?)",
                     (version, time.time()))
             self.db.commit()
-        with self.lock:
-            # Historical backfill: orders created before idempotency keys
-            # get a deterministic legacy key so reconciliation/replay
-            # checks cover them (never NULL-key duplicates).
-            try:
-                self.db.execute("UPDATE orders SET idempotency_key='legacy:'||id WHERE idempotency_key IS NULL OR idempotency_key=''")
+        if self.database_engine == "postgres":
+            with self.lock:
+                col = self._one("SELECT data_type FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='billing_events' AND column_name='amount_inr'")
+                if col and col["data_type"] == "integer":
+                    self.db.execute("ALTER TABLE billing_events ALTER COLUMN amount_inr TYPE DOUBLE PRECISION")
                 self.db.commit()
-            except Exception:
-                self.db.rollback()
         self.admin = AdminConsole(self.db, self.lock,
                                   admin_emails=admin_emails,
                                   health_provider=health_provider)
+        # Backfill all historical missing keys without changing any existing
+        # key. Fail closed on a collision instead of silently skipping it.
         with self.lock:
             try:
                 self.db.execute("UPDATE orders SET idempotency_key='legacy:'||id WHERE idempotency_key IS NULL OR idempotency_key=''")
+                self.db.execute("UPDATE billing_events SET idempotency_key='legacy:'||id WHERE idempotency_key IS NULL OR idempotency_key=''")
+                self.db.execute("UPDATE usage_events SET idempotency_key='legacy:'||id WHERE idempotency_key IS NULL OR idempotency_key=''")
                 self.db.commit()
             except Exception:
                 self.db.rollback()
+                raise
+
+        if self.database_engine == "postgres" and self._pg_tenant_role:
+            with self.lock:
+                self.db.executescript(POSTGRES_RLS_DDL)
+                self.db.commit()
 
     # -- helpers ------------------------------------------------------
     def _one(self, sql, args=()):
@@ -801,10 +851,9 @@ class SaaSService:
             return 400, {"error": "minutes must be numeric"}
         if not math.isfinite(minutes) or minutes <= 0 or minutes > 10000:
             return 400, {"error": "minutes out of range"}
-        raw_key = str(idempotency_key or uuid.uuid4().hex)[:200]
-        # Scope idempotency to the workspace: the same client key in
-        # another tenant is a different event, never a dedupe/leak.
-        key = f"{workspace_id}:{raw_key}"
+        # Keep existing short-key format; hash overlong keys instead of
+        # truncating distinct requests to the same idempotency key.
+        key = _idem_key(workspace_id, idempotency_key, limit=len(workspace_id)+201)
         with self.lock:
             existing = self._one(
                 "SELECT id FROM usage_events WHERE idempotency_key=?", (key,))
@@ -987,6 +1036,8 @@ class SaaSService:
         expected = gst_breakdown(plan)
         if is_success and amount_paise is None and amount_inr is None:
             return 400, {"error": "amount required for paid event"}
+        if is_refund and amount_paise is None:
+            return 400, {"error": "refund amount in paise required"}
         if (is_success or is_refund) and not provider_ref:
             return 400, {"error": "provider reference required"}
         if amount_paise is not None:
@@ -1012,6 +1063,8 @@ class SaaSService:
         order = None
         refund_amount = None
         period_end = time.time() + 30 * 86400
+        activated = False
+        requires_review = False
         with self.lock:
             existing = self._one("SELECT * FROM billing_events WHERE idempotency_key=?", (key,))
             if existing:
@@ -1111,9 +1164,22 @@ class SaaSService:
                             and sub["current_period_end"]
                             and float(sub["current_period_end"]) > time.time()):
                         period_end = float(sub["current_period_end"]) + 30 * 86400
-                    self.db.execute("UPDATE workspaces SET plan=? WHERE id=?", (plan, workspace_id))
-                    self.db.execute("INSERT OR REPLACE INTO subscriptions VALUES(?,?,'active',?,?,?)",
-                        (workspace_id, plan, provider, provider_ref, period_end))
+                    newer = self._one(
+                        "SELECT provider_ref FROM checkout_orders WHERE workspace_id=? "
+                        "AND status IN ('paid','partially_refunded') AND created_at>? "
+                        "AND plan!=? LIMIT 1", (workspace_id, checkout["created_at"] or 0, plan))
+                    if newer:
+                        # Real payment received for an obsolete checkout.
+                        # Keep it refundable and visible in billing history,
+                        # but never overwrite the newer purchased plan.
+                        requires_review = True
+                        if sub and sub["current_period_end"]:
+                            period_end = float(sub["current_period_end"])
+                    else:
+                        self.db.execute("UPDATE workspaces SET plan=? WHERE id=?", (plan, workspace_id))
+                        self.db.execute("INSERT OR REPLACE INTO subscriptions VALUES(?,?,'active',?,?,?)",
+                            (workspace_id, plan, provider, provider_ref, period_end))
+                        activated = True
                     self.db.execute("UPDATE checkout_orders SET status='paid',paid_at=? WHERE provider_ref=?",
                         (time.time(), match_ref))
                 elif is_refund:
@@ -1134,7 +1200,7 @@ class SaaSService:
                         self.db.execute("UPDATE orders SET status=? WHERE id=?",
                                         (order_status, admin_order["id"]))
                     if full_refund:
-                        newer=self._one("SELECT provider_ref FROM checkout_orders WHERE workspace_id=? AND status='paid' AND provider_ref!=? AND created_at>? LIMIT 1",(workspace_id,match_ref,checkout["created_at"] or 0))
+                        newer=self._one("SELECT provider_ref FROM checkout_orders WHERE workspace_id=? AND status IN ('paid','partially_refunded') AND provider_ref!=? AND created_at>? LIMIT 1",(workspace_id,match_ref,checkout["created_at"] or 0))
                         if not newer:
                             self.db.execute("UPDATE workspaces SET plan='trial' WHERE id=?", (workspace_id,))
                             self.db.execute("UPDATE subscriptions SET status='refunded' WHERE workspace_id=?", (workspace_id,))
@@ -1179,7 +1245,8 @@ class SaaSService:
                 renewal=time.strftime("%d %b %Y", time.gmtime(period_end)))
         current = self._one("SELECT plan FROM workspaces WHERE id=?", (workspace_id,))
         return 200, {"ok": True, "event": event,
-                     "activated": bool(is_success),
+                     "activated": activated,
+                     "requires_review": requires_review,
                      "plan": current["plan"] if current else plan,
                      "order": order}
 
@@ -1238,6 +1305,15 @@ class SaaSService:
                 others=self._one("SELECT COALESCE(SUM(amount_paise),0) s FROM refund_requests WHERE order_id=? AND id!=? AND status IN ('requested','approved','processed')",(row["order_id"],refund_id))
                 if int(row["amount_paise"])>paid0-int(others["s"] if others else 0):
                     return 409, {"error":"refund exceeds remaining paid amount"}
+                if action=="process":
+                    provider = self.billing.get(order0["provider"])
+                    try:
+                        confirmed = bool(provider and provider.verify_refund(
+                            pref, order0["provider_ref"], int(row["amount_paise"])))
+                    except Exception:
+                        confirmed = False
+                    if not confirmed:
+                        return 409, {"error":"provider refund could not be independently verified"}
             try:
                 self.db.execute("BEGIN IMMEDIATE")
                 self.db.execute("UPDATE refund_requests SET status=?,updated_at=?,failure_reason=?,provider_ref=CASE WHEN ?='' THEN provider_ref ELSE ? END WHERE id=?",(nxt,time.time(),str(failure_reason or "")[:300] if nxt=="failed" else "",str(provider_ref or "")[:200],str(provider_ref or "")[:200],refund_id))
@@ -1270,7 +1346,7 @@ class SaaSService:
                                          checkout["provider_ref"]))
                     if full:
                         # Only downgrade if no newer paid order/subscription exists.
-                        newer=self._one("SELECT id FROM orders WHERE workspace_id=? AND status='paid' AND created_at>? LIMIT 1",(row["workspace_id"],order["created_at"] if order else 0))
+                        newer=self._one("SELECT id FROM orders WHERE workspace_id=? AND status IN ('paid','partially_refunded') AND created_at>? LIMIT 1",(row["workspace_id"],order["created_at"] if order else 0))
                         if not newer:
                             self.db.execute("UPDATE workspaces SET plan='trial' WHERE id=?",(row["workspace_id"],))
                             self.db.execute("UPDATE subscriptions SET status='refunded' WHERE workspace_id=?",(row["workspace_id"],))
@@ -1286,6 +1362,11 @@ class SaaSService:
         with self.lock:
             cur=self.db.execute("UPDATE bookings SET status='expired',updated_at=? WHERE status='held' AND expires_at<=?",(now,now))
             self.db.commit(); return cur.rowcount
+    def _booking_token(self, booking_id):
+        # Domain-separated HMAC: repeat an authenticated reserve request
+        # without persisting a plaintext booking credential.
+        return hmac.new(self._otp_secret, ("booking-token:" + booking_id).encode(), hashlib.sha256).hexdigest()
+
     def create_booking(self, token, workspace_id, slot_start, slot_end=None,
                        ttl_seconds=900, idempotency_key=None):
         user, err=self._require(token, workspace_id, "member")
@@ -1300,13 +1381,25 @@ class SaaSService:
         if not math.isfinite(start) or not math.isfinite(end) or end<=start or end-start>86400 or start<now-300 or start>now+366*86400:
             return 400,{"error":"invalid slot window"}
         ttl=_bounded_int(ttl_seconds,900,60,86400)
-        key=f"{workspace_id}:{str(idempotency_key or uuid.uuid4().hex)[:160]}"
+        key=_idem_key(workspace_id, idempotency_key, limit=200)
         self._release_expired_bookings(now)
         with self.lock:
             existing=self._one("SELECT * FROM bookings WHERE idempotency_key=?",(key,))
             if existing:
-                if existing["user_id"]!=user["id"]: return 409,{"error":"idempotency key conflict"}
-                return 200,{"ok":True,"deduplicated":True,"booking":{k:existing[k] for k in existing.keys() if k!="token_hash"}}
+                if (existing["user_id"]!=user["id"] or float(existing["slot_start"])!=start
+                        or float(existing["slot_end"])!=end):
+                    return 409,{"error":"idempotency key conflict"}
+                result={"ok":True,"deduplicated":True,"booking":{k:existing[k] for k in existing.keys() if k!="token_hash"}}
+                if existing["status"]=="held":
+                    raw=self._booking_token(existing["id"])
+                    if not hmac.compare_digest(existing["token_hash"] or "", _hash(raw)):
+                        # Legacy random token or rotated secret: only the
+                        # authenticated booking owner with the original key
+                        # can recover it, and the old credential is revoked.
+                        self.db.execute("UPDATE bookings SET token_hash=? WHERE id=? AND status='held'",(_hash(raw),existing["id"]))
+                        self.db.commit()
+                    result["booking_token"]=raw
+                return 200,result
             # Duplicate-session guard: same user/workspace overlapping active slot.
             dup=self._one("SELECT id FROM bookings WHERE workspace_id=? AND user_id=? AND status IN ('held','confirmed') AND slot_start<? AND slot_end>?",(workspace_id,user["id"],end,start))
             if dup: return 409,{"error":"duplicate active booking for this slot","booking_id":dup["id"]}
@@ -1317,7 +1410,7 @@ class SaaSService:
             # Global overlap: one twin, one slot — any workspace/user.
             clash=self._one("SELECT id FROM bookings WHERE status IN ('held','confirmed') AND slot_start<? AND slot_end>?",(end,start))
             if clash: return 409,{"error":"slot already reserved"}
-            bid=uuid.uuid4().hex; raw=secrets.token_urlsafe(24)
+            bid=uuid.uuid4().hex; raw=self._booking_token(bid)
             try:
                 self.db.execute("INSERT INTO bookings VALUES(?,?,?,?,?,'held',?,?,?,?,?)",
                     (bid,workspace_id,user["id"],start,end,_hash(raw),now+ttl,key,now,now))
@@ -1396,9 +1489,9 @@ class SaaSService:
             oid=uuid.uuid4().hex
             self.db.execute("INSERT INTO outbox_events(id,kind,payload_json,status,attempts,next_attempt_at,last_error,idempotency_key,created_at,updated_at) VALUES(?,?,?,'pending',0,?,'',?,?,?)",(oid,kind,json.dumps(payload),now,key,now,now)); self.db.commit()
         return 201,{"ok":True,"outbox_id":oid}
-    def process_outbox(self, handler, max_attempts=5, limit=50):
-        """Deliver due events; atomic claim (no duplicate processing),
-        exponential backoff, DLQ after max_attempts, sanitised errors."""
+    def process_outbox(self, handler, max_attempts=5, limit=50, *, idempotent_handler=False):
+        """Deliver due events. Only explicitly idempotent handlers may
+        automatically retry an ambiguous stale claim after a worker crash."""
         now=time.time(); done=failed=dead=0
         max_attempts=_bounded_int(max_attempts,5,1,20)
         claim=uuid.uuid4().hex
@@ -1409,8 +1502,14 @@ class SaaSService:
             # A stale claim means the worker died mid-delivery: that
             # attempt counts, else a crash-looping handler redelivers
             # forever and never reaches the DLQ.
-            dead+=self._one("SELECT COUNT(*) c FROM outbox_events WHERE status='processing' AND claimed_at<? AND attempts+1>=?",(now-stale,max_attempts))["c"]
-            self.db.execute("UPDATE outbox_events SET attempts=attempts+1,status=CASE WHEN attempts+1>=? THEN 'dead' ELSE 'pending' END,claim_token='',claimed_at=NULL,last_error=CASE WHEN attempts+1>=? THEN 'worker died mid-delivery' ELSE last_error END WHERE status='processing' AND claimed_at<?",(max_attempts,max_attempts,now-stale))
+            if idempotent_handler:
+                dead+=self._one("SELECT COUNT(*) c FROM outbox_events WHERE status='processing' AND claimed_at<? AND attempts+1>=?",(now-stale,max_attempts))["c"]
+                self.db.execute("UPDATE outbox_events SET attempts=attempts+1,status=CASE WHEN attempts+1>=? THEN 'dead' ELSE 'pending' END,claim_token='',claimed_at=NULL,last_error=CASE WHEN attempts+1>=? THEN 'worker died mid-delivery' ELSE last_error END WHERE status='processing' AND claimed_at<?",(max_attempts,max_attempts,now-stale))
+            else:
+                # Delivery may already have happened. Do not blindly retry
+                # a non-idempotent side effect. Reconcile before manual retry.
+                cur=self.db.execute("UPDATE outbox_events SET attempts=attempts+1,status='dead',claim_token='',claimed_at=NULL,last_error='delivery outcome unknown; reconcile before retry' WHERE status='processing' AND claimed_at<?",(now-stale,))
+                dead+=cur.rowcount
             ids=[r[0] for r in self.db.execute("SELECT id FROM outbox_events WHERE status IN ('pending','failed') AND next_attempt_at<=? ORDER BY created_at LIMIT ?",(now,_bounded_int(limit,50,1,500)))]
             for oid in ids:
                 # Guarded claim: concurrent worker that already claimed wins;
@@ -1419,6 +1518,13 @@ class SaaSService:
             self.db.commit()
         rows=self._all("SELECT * FROM outbox_events WHERE claim_token=? AND status='processing'",(claim,))
         for row in rows:
+            # Refresh only the currently owned claim before starting a
+            # side effect; a stale/invalidated batch row is never delivered.
+            with self.lock:
+                cur=self.db.execute("UPDATE outbox_events SET claimed_at=? WHERE id=? AND claim_token=? AND status='processing'",(time.time(),row["id"],claim))
+                self.db.commit()
+                if cur.rowcount != 1:
+                    continue
             try:
                 handler(row["kind"], json.loads(row["payload_json"] or "{}"))
             except Exception as exc:
@@ -1434,10 +1540,13 @@ class SaaSService:
                     self.db.execute("UPDATE outbox_events SET status='delivered',attempts=attempts+1,claim_token='',updated_at=? WHERE id=? AND claim_token=?",(time.time(),row["id"],claim)); self.db.commit()
                 done+=1
         return {"delivered":done,"failed":failed,"dead":dead}
-    def admin_outbox(self, user, action="", outbox_id=""):
+    def admin_outbox(self, user, action="", outbox_id="", reconciled=False):
         self.admin._audit(user,"outbox."+(action or "list"),outbox_id)
         if action=="retry" and outbox_id:
             with self.lock:
+                row=self._one("SELECT last_error FROM outbox_events WHERE id=?", (outbox_id,))
+                if row and "delivery outcome unknown" in (row["last_error"] or "") and reconciled is not True:
+                    return 409, {"error":"confirm provider non-delivery before retrying; reconciled=true required"}
                 cur=self.db.execute("UPDATE outbox_events SET status='pending',attempts=0,next_attempt_at=?,last_error='',claim_token='',claimed_at=NULL,updated_at=? WHERE id=? AND status IN ('dead','failed')",(time.time(),time.time(),outbox_id)); self.db.commit()
             return (200,{"ok":True,"retried":cur.rowcount}) if cur.rowcount else (404,{"error":"dead/failed outbox event not found"})
         return 200,{"outbox":self._all("SELECT id,kind,status,attempts,next_attempt_at,last_error,created_at,updated_at FROM outbox_events ORDER BY created_at DESC LIMIT 200"),
@@ -1696,7 +1805,7 @@ class SaaSService:
         if rest == ["outbox"] and method == "GET":
             return self.admin_outbox(user)
         if len(rest)==3 and rest[0]=="outbox" and rest[2]=="retry" and method=="POST":
-            return self.admin_outbox(user,"retry",rest[1])
+            return self.admin_outbox(user,"retry",rest[1], reconciled=p.get("reconciled") is True)
         if rest == ["feedback"] and method == "GET":
             self.admin._audit(user,"feedback.list")
             return 200, {"feedback": self._all("SELECT * FROM feedback ORDER BY created_at DESC LIMIT 200")}
@@ -1742,6 +1851,19 @@ class SaaSService:
     def handle(self, method, parts, payload, token="", headers=None,
                raw_body=b""):
         """parts after /v1/saas"""
+        if self.database_engine == "postgres" and self._pg_tenant_role:
+            with self.lock:
+                # Global authentication, admin, webhook and the global
+                # reservation conflict check require the service identity.
+                # Workspace-specific reads/writes use the tenant role.
+                if (len(parts) >= 3 and parts[0] == "workspaces"
+                        and not (parts[2:] == ["bookings"] and method == "POST")):
+                    with self.db.tenant_scope(self._pg_tenant_role, parts[1]):
+                        return self._handle_request(method, parts, payload, token, headers, raw_body)
+                return self._handle_request(method, parts, payload, token, headers, raw_body)
+        return self._handle_request(method, parts, payload, token, headers, raw_body)
+
+    def _handle_request(self, method, parts, payload, token="", headers=None, raw_body=b""):
         p = payload or {}
         if parts == ["auth", "otp"] and method == "POST":
             return self.request_otp(p.get("email"), (headers or {}).get("x-remote-addr",""))

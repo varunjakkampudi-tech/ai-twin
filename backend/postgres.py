@@ -18,6 +18,7 @@ so ``';'``, ``'?'`` and ``DO $$ ...; ... $$`` survive intact.
 """
 from __future__ import annotations
 import re
+from contextlib import contextmanager
 
 # INSERT OR REPLACE needs a conflict target + update set, which are
 # table-specific. Positional VALUES rely on DDL column order (the
@@ -164,7 +165,12 @@ def translate(sql: str) -> str:
         mode, table, collist = m.group(1).lower(), m.group(2).lower(), m.group(3)
         # Rebuild from the table name (dropping any schema qualifier
         # and the closing quote of a quoted identifier).
-        s = "INSERT INTO " + table + s[m.end(2):].lstrip().lstrip('"')
+        tail = s[m.end(2):]
+        if tail.startswith('"'):
+            tail = tail[1:]
+        # Preserve the token boundary; stripping whitespace without
+        # restoring it produced invalid e.g. schema_migrationsVALUES.
+        s = "INSERT INTO " + table + " " + tail.lstrip()
         # Drop a trailing statement terminator before appending.
         s = re.sub(r";\s*$", "", s)
         if mode == "ignore":
@@ -241,6 +247,45 @@ class PostgresConnection:
             self._conn.rollback()
             raise
         return _Cursor(cur)
+    def validate_tenant_role(self, role):
+        """Global operations deliberately use a separate service identity;
+        tenant requests switch to a non-login, non-bypass role."""
+        row = self.execute(
+            "SELECT rolname, rolsuper, rolbypassrls, rolcanlogin, "
+            "pg_has_role(current_user, oid, 'MEMBER') AS member "
+            "FROM pg_roles WHERE rolname=?", (role,)).fetchone()
+        service = self.execute(
+            "SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname=current_user").fetchone()
+        self.commit()
+        if (not row or not service or row["rolname"] == service["rolname"]
+                or row["rolsuper"] or row["rolbypassrls"] or row["rolcanlogin"]
+                or not row["member"] or not (service["rolsuper"] or service["rolbypassrls"])):
+            raise RuntimeError("invalid PostgreSQL tenant/service role configuration")
+        if service["rolsuper"]:
+            raise RuntimeError("PostgreSQL application service must not be a superuser")
+
+    @contextmanager
+    def tenant_scope(self, role, workspace_id):
+        from psycopg import sql
+        # Caller holds the service lock for the whole request. Session
+        # scope survives the application's existing internal commits.
+        self.rollback()
+        try:
+            self._conn.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(role)))
+            self.execute("SELECT set_config('app.workspace_id', ?, false)", (workspace_id,))
+            self.commit()
+            yield
+        finally:
+            # Never return a connection with a previous tenant's role/GUC.
+            try:
+                self.rollback()
+                self.execute("RESET ROLE")
+                self.execute("SELECT set_config('app.workspace_id', '', false)")
+                self.commit()
+            except Exception:
+                self.close()
+                raise
+
     def commit(self): self._conn.commit()
     def rollback(self): self._conn.rollback()
     def close(self): self._conn.close()

@@ -4,9 +4,10 @@ Companion to `COMPETITOR-REVERSE-ENGINEERING.md` (2026-12-27) and
 `COMPETITOR-DEEPER-2026-12-28.md`. This round targeted the complaints
 customers repeat about Tavus/HeyGen/Dupl/Otter/Fireflies and shipped
 five offline, zero-credit features in `agent/src/meeting_toolkit.py`
-(pure stdlib, deterministic, no provider SDK, not yet wired into the
-live pipeline — wiring points below). Tests:
-`agent/tests/test_meeting_toolkit.py` (24 tests).
+(pure stdlib, deterministic, no provider SDK). Since main `c26ebff`,
+the studio exposes action-item CSV, plain-text summary and usage forecast
+alerts; remaining helpers are not integrated into the product.
+Tests: `agent/tests/test_meeting_toolkit.py`.
 
 ## Fresh complaint evidence (web, 2026-12-28)
 
@@ -53,8 +54,8 @@ turns, 42-char/2-line caption wrap), `action_items_to_ics`
 updates instead of duplicating; undated/done items excluded), and
 `summary_to_text` (WhatsApp/email-safe plain text with disclosure +
 consent state at the top, so a forwarded summary stays honest).
-Studio today exports only .md/JSON; these are the formats clients
-and CRMs actually ask for.
+Studio exports Markdown/JSON, action-item CSV and plain-text summary.
+SRT/VTT/ICS are helper-only.
 
 ### 2. Action-item reminders
 `reminder_schedule(action_items, today=..., lead_days=2)` buckets
@@ -82,8 +83,9 @@ objects or stored dicts: every scope (meeting/notes/recording)
 listed as granted / revoked / never-granted, with timestamps,
 method, policy version, revocation instructions, no-training
 statement, and subject as SHA-256 hash only (raw identifiers never
-appear). A SHA-256 fingerprint over the canonical body makes later
-edits detectable (`verify_consent_receipt`).
+appear). A SHA-256 fingerprint detects accidental changes (`verify_consent_receipt`);
+it is not a signature and cannot prove authenticity against deliberate
+replacement.
 `consent_receipt_to_text(..., language="en"|"te"|"hi")` renders the
 plain-language receipt with a Telugu/Hindi disclosure line. This is
 the sendable proof rivals don't give: Dupl delegates consent, Otter
@@ -100,24 +102,23 @@ ok/watch/warning/critical/exhausted with a recommended action, and
 an honest `confidence` (low under 3 days elapsed or zero usage —
 no exhaustion date promised). Method is stated in the result.
 
-## Wiring points (parent decides; none touched here)
+## Wiring status and remaining work
 
 - Notes finish (`agent/src/notes.py` consumers): attach CSV/ICS/text
   exports + consent receipt next to the existing JSON/Markdown.
-- Studio `#/notes`: download buttons for CSV/ICS/SRT/VTT using the
-  same shapes (frontend stream; keep formats identical).
+- Studio `#/notes`: CSV/plain-text exports are wired; ICS/SRT/VTT remain
+  helper-only.
 - Pipeline STT setup: `default_glossary().keyterms(extra=STT_KEYTERMS)`
   plus per-client glossary from tenant config when that exists.
-- SaaS usage summary (`backend/saas.py` `usage_summary`): feed
-  included/used/period into `forecast_usage` for the dashboard
-  alert; daily history from `usage_events` grouped by day.
+- Studio usage forecast (`assets/app.js` `usageForecast`) consumes the
+  SaaS usage summary; daily history is not yet wired.
 - Reminder job: daily `reminder_schedule` over open items →
   owner-approved send through existing notification channels.
 
 ## Honest limits
 
-- Isolated module: no live-pipeline, backend or studio wiring in
-  this change, so no user sees these until a wiring stream lands.
+- The Python toolkit remains independently tested. Only the three
+  studio features identified above are user-facing at this commit.
 - Glossary correction is only as good as taught mishearings; it
   does not improve raw STT accuracy by itself (keyterm boosting
   helps at recognition time, unmeasured here).

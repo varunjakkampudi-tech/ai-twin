@@ -60,6 +60,11 @@ class TranslateReplaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             translate("INSERT OR REPLACE INTO tenant_config(config_json) VALUES(?)")
 
+    def test_insert_translation_preserves_values_token_boundary(self):
+        self.assertEqual(translate("INSERT OR IGNORE INTO schema_migrations VALUES(?,?)"),
+                         "INSERT INTO schema_migrations VALUES(%s,%s) ON CONFLICT DO NOTHING")
+        self.assertTrue(translate("INSERT OR REPLACE INTO subscriptions VALUES(?,?,?,?,?,?)").startswith("INSERT INTO subscriptions VALUES("))
+
     def test_ignore_any_table_and_plain_schema_migrations(self):
         self.assertIn("ON CONFLICT DO NOTHING", translate(
             "insert or ignore into users values(?,?,?,?,?)"))

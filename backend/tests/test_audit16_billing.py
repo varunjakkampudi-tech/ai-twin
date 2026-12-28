@@ -180,7 +180,12 @@ class Billing16(unittest.TestCase):
         rid = out["refund"]["id"]
         self.assertEqual(self.svc.decide_refund(admin, rid, "approve")[0], 200)
         self.assertEqual(self.svc.decide_refund(
-            admin, rid, "process", provider_ref="rf_manual1")[0], 200)
+            admin, rid, "process", provider_ref="rf_manual1")[0], 409)
+        from unittest.mock import patch
+        with patch.object(self.svc.billing["razorpay"], "verify_refund", return_value=True) as verify:
+            self.assertEqual(self.svc.decide_refund(
+                admin, rid, "process", provider_ref="rf_manual1")[0], 200)
+            verify.assert_called_once_with("rf_manual1", order["provider_ref"], AMT // 2)
         self.assertEqual(self.checkout_status(), "partially_refunded")
         # Provider webhook confirming the same refund: deduplicated.
         st, out = self.refund_hook(AMT // 2, "r1", pref="rf_manual1")
@@ -324,14 +329,15 @@ class Outbox16(unittest.TestCase):
                             "WHERE id=?", (r["outbox_id"],))
         self.assertEqual((row["status"], row["attempts"]), ("dead", 5))
 
-    def test_stale_claim_under_max_redelivers(self):
+    def test_stale_claim_under_max_redelivers_only_with_idempotent_handler(self):
         _, r = self.svc.enqueue_outbox("mail", {}, idempotency_key="stale2")
         with self.svc.lock:
             self.svc.db.execute(
                 "UPDATE outbox_events SET status='processing',claimed_at=?,"
                 "attempts=1 WHERE id=?", (time.time() - 9999, r["outbox_id"]))
             self.svc.db.commit()
-        out = self.svc.process_outbox(lambda k, p: None, max_attempts=5)
+        out = self.svc.process_outbox(lambda k, p: None, max_attempts=5,
+                                      idempotent_handler=True)
         self.assertEqual(out["delivered"], 1)
         row = self.svc._one("SELECT status,attempts FROM outbox_events "
                             "WHERE id=?", (r["outbox_id"],))
