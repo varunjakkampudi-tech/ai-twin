@@ -4,8 +4,11 @@ Implemented in `backend/saas.py`, routed under `/v1/saas/*`:
 
 - Passwordless email OTP (hashed codes, 10-min expiry, 5 attempts),
   hashed session tokens (7-day expiry, revocation on logout/delete).
-  Resend is an interface (`EmailSender`); no live key = no send,
-  fail-closed, codes never logged.
+  OTP mail goes through the real Resend API (`EmailSender` in
+  `backend/saas.py`) when `RESEND_API_KEY` + verified
+  `RESEND_FROM_EMAIL` are set in the host env; blank either = no
+  send, fail-closed, codes never logged. `/health` reports
+  `email_configured` (boolean only).
 - Workspaces/teams with owner/admin/operator/member RBAC, email
   invites (hashed, 7-day expiry, account-bound acceptance),
   tenant isolation on every workspace route.
@@ -35,6 +38,7 @@ RESEND-RAZORPAY-SETUP, LEGAL-DPDP + legal/, INVITATION-PILOT,
 OPS-TIMERS-INSTALL, LOAD-TESTING, COST-RECONCILIATION.
 Load gate passes (default + 32 tenants x100 ops, 16 workers).
 
-Remaining for public launch: live Resend/Razorpay keys + OIDC IdP
+Remaining for public launch: verified Resend sending domain +
+Razorpay keys + OIDC IdP
 through payment gate, Postgres deployment on server, legal approval,
 invitation pilot execution, Meet validation, clone final step.
