@@ -233,7 +233,7 @@ class SessionNotes:
         if text and text not in self.next_steps:
             self.next_steps.append(text)
 
-    def extract_from_turn(self, text):
+    def extract_from_turn(self, text, speaker="client"):
         """Capture requirements/next steps/follow-ups from a normal turn.
 
         Called for LLM (conversational) turns. Stores the client's own
@@ -255,6 +255,25 @@ class SessionNotes:
         if _FOLLOW_UP_INTENT.search(stripped):
             self.add_follow_up(stripped)
             captured.append("follow_up")
+        # Competitor fix (Otter/Read: no owners/dates): structured
+        # action items with explicit owner or "unassigned", never guessed.
+        try:
+            from datetime import date
+            try:
+                from .competitor_features import extract_action_items, extract_decisions, extract_open_questions
+            except ImportError:
+                from competitor_features import extract_action_items, extract_decisions, extract_open_questions
+            utt = [{"speaker": speaker, "text": stripped}]
+            for item in extract_action_items(utt, reference=date.today(), known_names=self.attendees):
+                if not any(a["task"] == item.task for a in self.action_items):
+                    self.add_action(item.task, owner=item.owner, due=item.due or "")
+                    captured.append("action_item")
+            for d in extract_decisions(utt):
+                self.add_next_step(d)
+            for q in extract_open_questions(utt):
+                self.add_follow_up(q)
+        except Exception:
+            pass
         return captured
 
     def finish(self, latency_summary=None, minutes_used=0.0):
