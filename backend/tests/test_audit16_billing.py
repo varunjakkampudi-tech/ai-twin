@@ -324,14 +324,15 @@ class Outbox16(unittest.TestCase):
                             "WHERE id=?", (r["outbox_id"],))
         self.assertEqual((row["status"], row["attempts"]), ("dead", 5))
 
-    def test_stale_claim_under_max_redelivers(self):
+    def test_stale_claim_under_max_redelivers_only_with_idempotent_handler(self):
         _, r = self.svc.enqueue_outbox("mail", {}, idempotency_key="stale2")
         with self.svc.lock:
             self.svc.db.execute(
                 "UPDATE outbox_events SET status='processing',claimed_at=?,"
                 "attempts=1 WHERE id=?", (time.time() - 9999, r["outbox_id"]))
             self.svc.db.commit()
-        out = self.svc.process_outbox(lambda k, p: None, max_attempts=5)
+        out = self.svc.process_outbox(lambda k, p: None, max_attempts=5,
+                                      idempotent_handler=True)
         self.assertEqual(out["delivered"], 1)
         row = self.svc._one("SELECT status,attempts FROM outbox_events "
                             "WHERE id=?", (r["outbox_id"],))
