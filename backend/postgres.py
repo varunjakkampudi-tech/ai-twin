@@ -165,7 +165,12 @@ def translate(sql: str) -> str:
         mode, table, collist = m.group(1).lower(), m.group(2).lower(), m.group(3)
         # Rebuild from the table name (dropping any schema qualifier
         # and the closing quote of a quoted identifier).
-        s = "INSERT INTO " + table + s[m.end(2):].lstrip().lstrip('"')
+        tail = s[m.end(2):]
+        if tail.startswith('"'):
+            tail = tail[1:]
+        # Preserve the token boundary; stripping whitespace without
+        # restoring it produced invalid e.g. schema_migrationsVALUES.
+        s = "INSERT INTO " + table + " " + tail.lstrip()
         # Drop a trailing statement terminator before appending.
         s = re.sub(r";\s*$", "", s)
         if mode == "ignore":
