@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 
 log = logging.getLogger("ai-twin-agent")
 
@@ -47,6 +48,8 @@ _TRANSIENT_WORDS = ("connection reset", "connection closed",
 def _status_code(exc) -> int | None:
     for attr in ("status_code", "status", "http_status", "code"):
         value = getattr(exc, attr, None)
+        if isinstance(value, bool):
+            continue
         if isinstance(value, int) and 100 <= value <= 599:
             return value
         if isinstance(value, str) and value.isdigit():
@@ -120,6 +123,8 @@ async def retry_with_reconnect(operation, *, label="provider",
     for attempt in range(1, attempts + 1):
         try:
             return await operation()
+        except asyncio.CancelledError:
+            raise  # cancellation is never a provider failure to retry
         except Exception as exc:
             kind = classify_provider_error(exc)
             if attempt >= attempts or not retry_same_provider(kind):
@@ -127,7 +132,7 @@ async def retry_with_reconnect(operation, *, label="provider",
                             "retrying same provider",
                             label, kind, attempt, attempts)
                 raise
-            delay = base_delay_s * (2 ** (attempt - 1))
+            delay = min(5.0, base_delay_s * (2 ** (attempt - 1))) * (0.5 + random.random())  # jitter, capped
             log.warning("%s failed (%s, attempt %d/%d); reconnecting "
                         "in %.2fs", label, kind, attempt, attempts, delay)
             await sleep(delay)

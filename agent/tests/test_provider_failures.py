@@ -92,7 +92,9 @@ class RetryReconnectTests(unittest.TestCase):
             base_delay_s=0.1, sleeper=sleeper))
         self.assertEqual(result, "connected")
         self.assertEqual(len(attempts), 3)
-        self.assertEqual(delays, [0.1, 0.2])  # exponential backoff
+        self.assertEqual(len(delays), 2)  # exponential backoff + jitter
+        self.assertTrue(0.05 <= delays[0] <= 0.15)
+        self.assertTrue(0.1 <= delays[1] <= 0.3)
 
     def test_quota_and_rejection_never_retried(self):
         for exc in (ProviderError(status_code=429),

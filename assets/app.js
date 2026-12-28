@@ -2345,8 +2345,8 @@ function bindAccount() {
           } else if (btn.dataset.act === 'checkout') {
             const r = await saasApi(`/workspaces/${wid}/checkout`,
               {method: 'POST', body: {plan: btn.dataset.plan, provider: 'razorpay'}});
-            detail.innerHTML = r.checkout_url
-              ? `<p><a class="btn small" href="${esc(r.checkout_url)}">Continue to secure checkout</a></p>`
+            detail.innerHTML = (r.checkout_url && /^https:\/\//.test(r.checkout_url))
+              ? `<p><a class="btn small" rel="noopener noreferrer" href="${esc(r.checkout_url)}">Continue to secure checkout</a></p>`
               : `<p>Checkout created (order ${esc(r.order_id || '')}). Complete payment in the provider window.</p>`;
           }
         } catch (err) { detail.innerHTML = `<p>${esc(err.message)}</p>`; }
@@ -2631,7 +2631,7 @@ function cookieBanner() {
   if (localStorage.getItem('cookie-consent')) return;
   const bar = document.createElement('aside');
   bar.id = 'cookie-banner'; bar.className = 'card';
-  bar.setAttribute('aria-label', 'Cookie consent');
+  bar.setAttribute('role', 'region'); bar.setAttribute('aria-label', 'Cookie consent');
   bar.innerHTML = `<p>We use necessary cookies for sign-in and security.
     Analytics only with your consent. <a href="#/cookies">Cookie policy</a></p>
     <button class="btn small" id="banner-accept" type="button">Accept all</button>
@@ -2713,6 +2713,8 @@ function render() {
   bindTakeoverPanel();
   updateTakeoverPanel();
   window.scrollTo({ top: 0 });
+  if (render._seen) { try { main.focus({preventScroll:true}); } catch {} }
+  render._seen = true;
 }
 
 /* Skip link: move focus to <main> without touching the hash, so the
