@@ -53,12 +53,15 @@ class FollowupTests(unittest.TestCase):
     def test_h17_unknown_delivery_quarantined(self):
         f = self.fixture()
         s = f.svc
-        s.enqueue_outbox("mail", {}, "key")
+        _, enqueued = s.enqueue_outbox("mail", {}, "key")
         s.db.execute("UPDATE outbox_events SET status='processing',claimed_at=?,attempts=1", (time.time() - 9999,))
         s.db.commit()
         seen = []
         result = s.process_outbox(lambda k, p: seen.append(k))
         self.assertEqual((result["dead"], result["delivered"], seen), (1, 0, []))
+        admin = {"email": "admin@example.com"}
+        self.assertEqual(s.admin_outbox(admin, "retry", enqueued["outbox_id"])[0], 409)
+        self.assertEqual(s.admin_outbox(admin, "retry", enqueued["outbox_id"], reconciled=True)[0], 200)
 
     def test_h18_obsolete_late_payment_does_not_overwrite_plan(self):
         f = self.fixture()
