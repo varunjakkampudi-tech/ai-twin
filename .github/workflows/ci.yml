@@ -93,6 +93,7 @@ jobs:
         run: |
           python3 -m pip install playwright
           python3 -m playwright install --with-deps chromium
+          npm  ci
       - name: Playwright end-to-end and axe accessibility gate
         env:
           AI_TWIN_REQUIRE_BROWSER_E2E: "1"
