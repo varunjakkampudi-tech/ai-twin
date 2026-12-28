@@ -52,7 +52,12 @@ Full design, safety boundaries and verification steps:
 | `#/script` | Script editor and professional templates |
 | `#/knowledge` | Approved answers the twin may use |
 | `#/render` | Render queue and history |
+| `#/notifications` | Takeover, consent, completion and usage alerts |
+| `#/account` | Sign-in, workspaces, billing, export and account deletion |
 | `#/settings` | Consent, provenance, export/import and deletion |
+| `#/admin` | Owner-only admin console (hidden until signed in) |
+| `#/support` | Support requests |
+| `#/terms` / `#/privacy` / `#/cookies` | Legal pages |
 
 ## Run locally
 
@@ -87,8 +92,8 @@ See [agent/README.md](agent/README.md) and
 ## Test
 
 ```bash
-python3 scripts/validate.py            # studio/policy checks, expect 36/36
-python3 qa/static-a11y.py              # static a11y checks, expect 45/45
+python3 scripts/validate.py            # studio/policy checks, expect 38/38
+python3 qa/static-a11y.py              # static a11y checks, expect 47/47
 node qa/lib-check.mjs                  # expect 11/11
 node qa/control-check.mjs              # takeover/emergency ack, expect 16/16
 npm ci --ignore-scripts && npm run lint  # ESLint (tooling only)

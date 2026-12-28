@@ -28,6 +28,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import logging
 import os
 import re
 import secrets
@@ -36,6 +37,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode, urlparse
 
+log = logging.getLogger("ai-twin-backend")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 MODELLED_COGS_INR_PER_MINUTE = Decimal("5.60")
@@ -363,7 +365,11 @@ class TenantKeyVault:
             try:
                 key = decoder(raw)
                 break
-            except Exception:
+            except Exception as exc:
+                # Try the next encoding; the length check below is
+                # the fail-closed gate. Never log the key material.
+                log.debug("master key decode attempt failed: %s",
+                          type(exc).__name__)
                 continue
         if key is None or len(key) != 32:
             raise ConfigurationError(

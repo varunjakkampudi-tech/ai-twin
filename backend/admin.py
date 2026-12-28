@@ -14,12 +14,14 @@ import hashlib
 import html
 import io
 import json
+import logging
 import os
 import re
 import time
 import uuid
 from datetime import datetime, timezone
 
+log = logging.getLogger("ai-twin-backend")
 DEFAULT_ADMIN_EMAILS = ("varun.jakkampudi14@gmail.com", "hello@viswatra.com")
 ERROR_RATE_TARGET_PCT = 0.5
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -188,8 +190,9 @@ class AdminConsole:
                     "api", f"{method} {route} -> {status} {error}".strip(),
                     route=route, status=status, user_id=user_id,
                     workspace_id=workspace_id, client_id=client_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            # Telemetry must never break the request it describes.
+            log.warning("admin record_api failed: %s", type(exc).__name__)
 
     def record_error(self, kind, message, route="", status=0, user_id="",
                      workspace_id="", client_id=""):
@@ -299,13 +302,17 @@ class AdminConsole:
         health.setdefault("status", "ok")
         health["uptime_seconds"] = int(time.time() - self.started_at)
         counts = {}
-        for label, table in (("users", "users"), ("workspaces", "workspaces"),
-                             ("orders", "orders"),
-                             ("tickets", "support_tickets")):
+        # Explicit literal SQL per table: no string-built queries
+        # anywhere, even from hardcoded names (SAST S608).
+        for label, query in (
+                ("users", "SELECT COUNT(*) c FROM users "
+                          "WHERE deleted_at IS NULL"),
+                ("workspaces", "SELECT COUNT(*) c FROM workspaces "
+                               "WHERE deleted_at IS NULL"),
+                ("orders", "SELECT COUNT(*) c FROM orders"),
+                ("tickets", "SELECT COUNT(*) c FROM support_tickets")):
             try:
-                where=" WHERE deleted_at IS NULL" if table in ("users","workspaces") else ""
-                counts[label] = (self._one(
-                    f"SELECT COUNT(*) c FROM {table}{where}") or {}).get("c", 0)
+                counts[label] = (self._one(query) or {}).get("c", 0)
             except Exception:
                 counts[label] = 0
         revenue = (self._one(
@@ -663,8 +670,20 @@ class AdminConsole:
         days=_int(days,90,1,3650); cutoff=time.time()-days*86400
         counts={}
         with self.lock:
-            for table,col in (("api_events","ts"),("error_events","ts"),("analytics_events","ts"),("cookie_consents","ts"),("otp_codes","expires_at"),("feedback","created_at")):
-                counts[table]=self.db.execute(f"DELETE FROM {table} WHERE {col}<?",(cutoff,)).rowcount
+            for table, query in (
+                    ("api_events", "DELETE FROM api_events WHERE ts<?"),
+                    ("error_events",
+                     "DELETE FROM error_events WHERE ts<?"),
+                    ("analytics_events",
+                     "DELETE FROM analytics_events WHERE ts<?"),
+                    ("cookie_consents",
+                     "DELETE FROM cookie_consents WHERE ts<?"),
+                    ("otp_codes",
+                     "DELETE FROM otp_codes WHERE expires_at<?"),
+                    ("feedback",
+                     "DELETE FROM feedback WHERE created_at<?")):
+                counts[table] = self.db.execute(
+                    query, (cutoff,)).rowcount
             # Expired holds release their slot; terminal bookings and
             # delivered outbox rows past retention are deleted. Dead
             # letters are kept for operator action, never auto-purged.
@@ -821,11 +840,22 @@ class AdminConsole:
         self._audit(user, "system")
         import platform as _platform
         tables = {}
-        for t in ("users", "workspaces", "api_events", "error_events",
-                  "support_tickets", "orders", "analytics_events", "bookings", "outbox_events", "feedback"):
+        for t, query in (
+                ("users", "SELECT COUNT(*) c FROM users"),
+                ("workspaces", "SELECT COUNT(*) c FROM workspaces"),
+                ("api_events", "SELECT COUNT(*) c FROM api_events"),
+                ("error_events", "SELECT COUNT(*) c FROM error_events"),
+                ("support_tickets",
+                 "SELECT COUNT(*) c FROM support_tickets"),
+                ("orders", "SELECT COUNT(*) c FROM orders"),
+                ("analytics_events",
+                 "SELECT COUNT(*) c FROM analytics_events"),
+                ("bookings", "SELECT COUNT(*) c FROM bookings"),
+                ("outbox_events",
+                 "SELECT COUNT(*) c FROM outbox_events"),
+                ("feedback", "SELECT COUNT(*) c FROM feedback")):
             try:
-                tables[t] = (self._one(f"SELECT COUNT(*) c FROM {t}")
-                             or {}).get("c", 0)
+                tables[t] = (self._one(query) or {}).get("c", 0)
             except Exception:
                 tables[t] = 0
         sha=os.environ.get("AI_TWIN_DEPLOY_SHA","").strip().lower()

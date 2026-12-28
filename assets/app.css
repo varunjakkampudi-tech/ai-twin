@@ -269,3 +269,8 @@ pre{overflow-x:auto;max-width:100%}
 .grid>* ,.split>*,.hero>*,.live-grid>*{min-width:0}
 main,section,article{min-width:0;overflow-wrap:anywhere}
 @media(max-width:1380px){nav a{padding:8px 5px;font-size:13.5px}.brand{font-size:16px}}
+/* Audit-final: flex/grid children and long unbroken strings (URLs, ids,
+   emails) must shrink/wrap instead of forcing horizontal scroll. */
+.card,.actions>*,.toolbar>*,.row>*,.ask-row>*{min-width:0}
+a,button,.btn{max-width:100%;overflow-wrap:anywhere}
+input,select,textarea{min-width:0}

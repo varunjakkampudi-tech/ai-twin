@@ -109,7 +109,11 @@ def main(argv):
                 return 1
             bad = []
             for name, info in files.items():
-                if (name.startswith("backend/") or "/backend/" in name) and "/tests/" not in name and not name.endswith(("__main__.py","__init__.py")):
+                is_backend = (name.startswith("backend/")
+                              or "/backend/" in name)
+                if (is_backend and "/tests/" not in name
+                        and not name.endswith(
+                            ("__main__.py", "__init__.py"))):
                     pct = info.get("summary", {}).get("percent_covered", 0)
                     if pct < per_file_floor:
                         bad.append(f"{name} {pct:.1f}%")

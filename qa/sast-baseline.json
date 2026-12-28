@@ -3,20 +3,8 @@
   "agent/scripts/smoke_test.py:S110": 1,
   "agent/src/backend_sync.py:S110": 1,
   "agent/src/backend_sync.py:S310": 1,
-  "agent/src/notes.py:S110": 1,
-  "agent/src/provider_resilience.py:S311": 1,
-  "backend/admin.py:S110": 1,
-  "backend/admin.py:S608": 3,
-  "backend/app.py:S110": 4,
-  "backend/app.py:S112": 2,
-  "backend/platform.py:S112": 1,
   "backend/saas.py:S310": 1,
-  "backend/saas.py:S608": 2,
   "ops/_ops_common.py:S310": 2,
   "ops/health_check.py:S110": 1,
-  "ops/health_check.py:S310": 2,
-  "qa/browser-e2e.py:S310": 1,
-  "qa/env-leak-check.py:S607": 1,
-  "qa/secret-scan.py:S607": 1,
-  "scripts/load_test.py:S311": 1
+  "ops/health_check.py:S310": 2
 }
