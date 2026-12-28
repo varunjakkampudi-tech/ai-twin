@@ -59,6 +59,16 @@ read_env_file() {
   while IFS='=' read -r key value || [ -n "$key" ]; do
     case "$key" in
       POSTGRES_DB|POSTGRES_USER|POSTGRES_PASSWORD|POSTGRES_PORT)
+        # Environment wins over the file. Normalise like Compose
+        # does: strip a trailing CR (CRLF-edited .env) and one pair
+        # of surrounding quotes, so the values checked here match
+        # the values the container actually started with.
+        value="${value%$'\r'}"
+        case "$value" in
+          '""'|"''") value="" ;;
+          \"?*\") value="${value:1:${#value}-2}" ;;
+          \'?*\') value="${value:1:${#value}-2}" ;;
+        esac
         if [ -z "${!key:-}" ]; then
           printf -v "$key" '%s' "$value"
         fi

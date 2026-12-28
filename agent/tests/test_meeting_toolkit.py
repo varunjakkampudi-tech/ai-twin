@@ -317,5 +317,93 @@ class TestForecast(unittest.TestCase):
             self.forecast(overage_rate_inr_per_minute=-5)
 
 
+class TestWiringHardening(unittest.TestCase):
+    """Competitor-P1 wiring regressions: no silent data loss/leaks."""
+
+    def test_long_caption_split_never_truncated(self):
+        text = " ".join(f"word{i}" for i in range(60))
+        srt = transcript_to_srt(
+            [{"speaker": "Client", "text": text, "start_s": 0, "end_s": 30}])
+        for i in range(60):
+            self.assertIn(f"word{i}", srt)
+        self.assertNotIn("…", srt)
+        cues = caption_cues(
+            [{"speaker": "Client", "text": text, "start_s": 0, "end_s": 30}])
+        self.assertGreater(len(cues), 1)
+        joined = " ".join(c["text"] for c in cues)
+        for i in range(60):
+            self.assertIn(f"word{i}", joined)
+        starts = [c["start_s"] for c in cues]
+        self.assertEqual(starts, sorted(starts))
+
+    def test_vtt_speaker_escaped_and_arrow_neutralised(self):
+        vtt = transcript_to_vtt([{
+            "speaker": "Eve> <script>", "text": "a --> b",
+            "start_s": 0, "end_s": 2}])
+        self.assertNotIn("<script>", vtt)
+        self.assertIn("&lt;script&gt;", vtt)
+        self.assertEqual(vtt.count("-->"), 1)  # timing line only
+        srt = transcript_to_srt([{
+            "speaker": "Eve", "text": "a --> b", "start_s": 0, "end_s": 2}])
+        self.assertEqual(srt.count("-->"), 1)
+
+    def test_glossary_replacement_escapes_and_keyterm_limit(self):
+        glossary = Glossary([GlossaryTerm(r"C:\path\g<0>", ["see path"])])
+        fixed, _ = glossary.correct("see path now")
+        self.assertEqual(fixed, r"C:\path\g<0> now")
+        self.assertEqual(glossary.keyterms(limit=0), [])
+
+    def test_receipt_raw_subject_hashed_expired_and_latest_wins(self):
+        issued = datetime(2026, 12, 28, tzinfo=timezone.utc)
+        receipt = build_consent_receipt([
+            {"subject": "client@example.com", "scope": "meeting",
+             "granted_at": "2026-12-01T00:00:00+00:00",
+             "expires_at": "2026-12-10T00:00:00+00:00",
+             "revoked_at": "", "method": "ui"},
+            {"subject": "client@example.com", "scope": "notes",
+             "granted_at": "2026-12-01T00:00:00+00:00",
+             "expires_at": "2027-01-01T00:00:00+00:00",
+             "revoked_at": "2026-12-05T00:00:00+00:00", "method": "ui"},
+            {"subject": "client@example.com", "scope": "notes",
+             "granted_at": "2026-12-20T00:00:00+00:00",
+             "expires_at": "2027-01-20T00:00:00+00:00",
+             "revoked_at": "", "method": "ui"},
+        ], issued_at=issued)
+        self.assertNotIn("client@example.com", str(receipt))
+        self.assertEqual(
+            len(receipt["scopes"]["meeting"]["subject_hash"]), 64)
+        self.assertFalse(receipt["scopes"]["meeting"]["granted"])  # expired
+        self.assertTrue(receipt["scopes"]["notes"]["granted"])  # re-grant
+        self.assertIn("EXPIRED", consent_receipt_to_text(receipt))
+        self.assertTrue(verify_consent_receipt(receipt))
+
+    def test_forecast_low_data_no_exhaustion_and_bad_daily(self):
+        result = forecast_usage(
+            included_minutes=300, used_minutes=290,
+            period_start=date(2026, 12, 1), period_end=date(2026, 12, 31),
+            today=date(2026, 12, 2), daily_minutes=[290])
+        self.assertEqual(result["confidence"], "low")
+        self.assertIsNone(result["projected_exhaustion_on"])
+        with self.assertRaises(ValueError):
+            forecast_usage(
+                included_minutes=300, used_minutes=10,
+                period_start=date(2026, 12, 1),
+                period_end=date(2026, 12, 31), today=TODAY,
+                daily_minutes=[5, -1])
+
+    def test_summary_done_checkbox_and_duplicate_ics_uids(self):
+        text = summary_to_text({"action_items": [
+            {"task": "Sent", "status": "done"},
+            {"task": "Pending", "status": "open"}]})
+        self.assertIn("- [x] Sent", text)
+        self.assertIn("- [ ] Pending", text)
+        stamp = datetime(2026, 12, 28, tzinfo=timezone.utc)
+        item = {"task": "Same", "owner": "Priya", "due": "2027-01-05"}
+        ics = action_items_to_ics([item, dict(item)], generated_at=stamp)
+        uids = [ln for ln in ics.split("\r\n") if ln.startswith("UID:")]
+        self.assertEqual(len(uids), 2)
+        self.assertNotEqual(uids[0], uids[1])
+
+
 if __name__ == "__main__":
     unittest.main()

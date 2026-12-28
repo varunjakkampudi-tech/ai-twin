@@ -13,6 +13,11 @@ checks = {
     "flex-children-min-width-0": ".actions>*" in css,
     "long-strings-wrap": "a,button,.btn{max-width:100%;overflow-wrap:anywhere}" in css,
     "form-controls-shrink": "input,select,textarea{min-width:0}" in css,
+    "booking-panel-wraps": ".booking-item{min-width:0;overflow-wrap:anywhere}" in css
+    and ".booking-recovery" in css,
+    "latency-tracks-shrink": "minmax(0,190px)" in css
+    and "minmax(0,1fr)" in css,
+    "toolbar-grow-capped": "min-width:min(220px,100%)" in css,
 }
 for name, ok in checks.items():
     print(f"{'PASS' if ok else 'FAIL'}  {name}")

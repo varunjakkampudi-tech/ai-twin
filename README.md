@@ -18,6 +18,10 @@ Meet — with a persistent AI disclosure banner in every session.
 - No pricing commitments in meetings — requirements are recorded for a
   written follow-up
 - Dependency-free web studio; Python agent with key-free unit tests
+- Slot booking with idempotency-safe retry and booking-token recovery;
+  action-item CSV and plain-text summary exports; usage forecast alerts.
+  Every token (backend, SaaS, booking) is memory-only in the studio —
+  never web storage — so a reload asks for sign-in/token again
 
 ## Architecture
 
@@ -48,12 +52,12 @@ Full design, safety boundaries and verification steps:
 | `#/studio` | Dashboard, consent status and recent meetings |
 | `#/meeting` | Meeting preparation and disclosure message |
 | `#/live` | Live session, approved answers and notes capture |
-| `#/notes` | Notes, requirements, action items and export |
+| `#/notes` | Notes, requirements, action items and export (.md/JSON/CSV/.txt) |
 | `#/script` | Script editor and professional templates |
 | `#/knowledge` | Approved answers the twin may use |
 | `#/render` | Render queue and history |
 | `#/notifications` | Takeover, consent, completion and usage alerts |
-| `#/account` | Sign-in, workspaces, billing, export and account deletion |
+| `#/account` | Sign-in, workspaces, slot booking, usage forecast, billing, export and account deletion |
 | `#/settings` | Consent, provenance, export/import and deletion |
 | `#/admin` | Owner-only admin console (hidden until signed in) |
 | `#/support` | Support requests |
@@ -96,6 +100,7 @@ python3 scripts/validate.py            # studio/policy checks, expect 38/38
 python3 qa/static-a11y.py              # static a11y checks, expect 47/47
 node qa/lib-check.mjs                  # expect 11/11
 node qa/control-check.mjs              # takeover/emergency ack, expect 16/16
+node qa/app-check.mjs                  # tokens/booking/exports/forecast, expect 18/18
 npm ci --ignore-scripts && npm run lint  # ESLint (tooling only)
 python3 scripts/generate_sbom.py --check # SBOM freshness (docs/SBOM.md)
 python3 -m unittest discover -s ops/tests        # ops dry-run tests
