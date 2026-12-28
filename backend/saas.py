@@ -1286,6 +1286,11 @@ class SaaSService:
         with self.lock:
             cur=self.db.execute("UPDATE bookings SET status='expired',updated_at=? WHERE status='held' AND expires_at<=?",(now,now))
             self.db.commit(); return cur.rowcount
+    def _booking_token(self, booking_id):
+        # Domain-separated HMAC: repeat an authenticated reserve request
+        # without persisting a plaintext booking credential.
+        return hmac.new(self._otp_secret, ("booking-token:" + booking_id).encode(), hashlib.sha256).hexdigest()
+
     def create_booking(self, token, workspace_id, slot_start, slot_end=None,
                        ttl_seconds=900, idempotency_key=None):
         user, err=self._require(token, workspace_id, "member")
@@ -1300,13 +1305,25 @@ class SaaSService:
         if not math.isfinite(start) or not math.isfinite(end) or end<=start or end-start>86400 or start<now-300 or start>now+366*86400:
             return 400,{"error":"invalid slot window"}
         ttl=_bounded_int(ttl_seconds,900,60,86400)
-        key=f"{workspace_id}:{str(idempotency_key or uuid.uuid4().hex)[:160]}"
+        key=_idem_key(workspace_id, idempotency_key, limit=200)
         self._release_expired_bookings(now)
         with self.lock:
             existing=self._one("SELECT * FROM bookings WHERE idempotency_key=?",(key,))
             if existing:
-                if existing["user_id"]!=user["id"]: return 409,{"error":"idempotency key conflict"}
-                return 200,{"ok":True,"deduplicated":True,"booking":{k:existing[k] for k in existing.keys() if k!="token_hash"}}
+                if (existing["user_id"]!=user["id"] or float(existing["slot_start"])!=start
+                        or float(existing["slot_end"])!=end):
+                    return 409,{"error":"idempotency key conflict"}
+                result={"ok":True,"deduplicated":True,"booking":{k:existing[k] for k in existing.keys() if k!="token_hash"}}
+                if existing["status"]=="held":
+                    raw=self._booking_token(existing["id"])
+                    if not hmac.compare_digest(existing["token_hash"] or "", _hash(raw)):
+                        # Legacy random token or rotated secret: only the
+                        # authenticated booking owner with the original key
+                        # can recover it, and the old credential is revoked.
+                        self.db.execute("UPDATE bookings SET token_hash=? WHERE id=? AND status='held'",(_hash(raw),existing["id"]))
+                        self.db.commit()
+                    result["booking_token"]=raw
+                return 200,result
             # Duplicate-session guard: same user/workspace overlapping active slot.
             dup=self._one("SELECT id FROM bookings WHERE workspace_id=? AND user_id=? AND status IN ('held','confirmed') AND slot_start<? AND slot_end>?",(workspace_id,user["id"],end,start))
             if dup: return 409,{"error":"duplicate active booking for this slot","booking_id":dup["id"]}
@@ -1317,7 +1334,7 @@ class SaaSService:
             # Global overlap: one twin, one slot — any workspace/user.
             clash=self._one("SELECT id FROM bookings WHERE status IN ('held','confirmed') AND slot_start<? AND slot_end>?",(end,start))
             if clash: return 409,{"error":"slot already reserved"}
-            bid=uuid.uuid4().hex; raw=secrets.token_urlsafe(24)
+            bid=uuid.uuid4().hex; raw=self._booking_token(bid)
             try:
                 self.db.execute("INSERT INTO bookings VALUES(?,?,?,?,?,'held',?,?,?,?,?)",
                     (bid,workspace_id,user["id"],start,end,_hash(raw),now+ttl,key,now,now))
