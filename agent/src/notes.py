@@ -18,12 +18,15 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+
+log = logging.getLogger("ai-twin-agent")
 
 ENCRYPTION_ALG = "AES-256-GCM"
 DEFAULT_RETENTION_DAYS = 30
@@ -272,8 +275,12 @@ class SessionNotes:
                 self.add_next_step(d)
             for q in extract_open_questions(utt):
                 self.add_follow_up(q)
-        except Exception:
-            pass
+        except Exception as exc:
+            # Extraction is best-effort; the turn itself is already
+            # captured above. Log the failure type only -- never the
+            # utterance, which is client content.
+            log.warning("notes extraction failed: %s",
+                        type(exc).__name__)
         return captured
 
     def finish(self, latency_summary=None, minutes_used=0.0):

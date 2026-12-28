@@ -1,9 +1,19 @@
 #!/usr/bin/env python3
 """Env-leak gate: no .env tracked, no secret values in UI/Pages files,
 no env names with assigned values outside .env.example templates."""
-import pathlib, re, subprocess, sys
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+
 ROOT = pathlib.Path(__file__).parent.parent
-tracked = subprocess.check_output(["git", "ls-files"], cwd=ROOT, text=True).splitlines()
+git = shutil.which("git")
+if git is None:
+    print("FAIL env-leak check: git not found on PATH")
+    sys.exit(1)
+tracked = subprocess.check_output(
+    [git, "ls-files"], cwd=ROOT, text=True).splitlines()
 bad = []
 for name in tracked:
     base = pathlib.PurePath(name).name
@@ -11,8 +21,13 @@ for name in tracked:
         bad.append(f"tracked env file: {name}")
     if name.endswith((".pem", ".key", ".p12")):
         bad.append(f"tracked key file: {name}")
-SECRET = re.compile(r"(re_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
-ASSIGNED = re.compile(r"^(RESEND_API_KEY|BACKEND_API_TOKEN|BACKEND_AGENT_TOKEN|LIVEKIT_API_SECRET|REDIS_URL|.*_SECRET|.*_PASSWORD)\s*=\s*\S+", re.M)
+SECRET = re.compile(
+    r"(re_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{16,}"
+    r"|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
+ASSIGNED = re.compile(
+    r"^(RESEND_API_KEY|BACKEND_API_TOKEN|BACKEND_AGENT_TOKEN"
+    r"|LIVEKIT_API_SECRET|REDIS_URL|.*_SECRET|.*_PASSWORD)"
+    r"\s*=\s*\S+", re.M)
 for name in tracked:
     path = ROOT / name
     if not path.is_file() or path.suffix in (".png", ".jpg", ".lock"):

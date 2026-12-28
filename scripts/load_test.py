@@ -27,16 +27,17 @@ threshold failed, 2 = invalid arguments/configuration.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import pathlib
-import random
 import sys
 import time
 from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -86,20 +87,23 @@ class LoadConfig:
         for name, (value, low, high) in bounds.items():
             if not low <= value <= high:
                 raise ValueError(f"{name} must be between {low} and {high}")
-        for name, value in (("minutes_per_event", self.minutes_per_event),
-                            ("duplicate_minutes", self.duplicate_minutes),
-                            ("cap_minutes", self.cap_minutes)):
-            if value <= 0 or abs(value * 100 - round(value * 100)) > 1e-9:
-                raise ValueError(f"{name} must be a positive multiple of 0.01")
+        for minutes_name, minutes in (
+                ("minutes_per_event", self.minutes_per_event),
+                ("duplicate_minutes", self.duplicate_minutes),
+                ("cap_minutes", self.cap_minutes)):
+            if minutes <= 0 or abs(minutes * 100 - round(minutes * 100)) > 1e-9:
+                raise ValueError(
+                    f"{minutes_name} must be a positive multiple of 0.01")
         if self.cap_minutes > TRIAL_MINUTES:
             raise ValueError("cap_minutes must not exceed the trial plan cap")
         if not 0.0 <= self.max_error_rate <= 1.0:
             raise ValueError("max_error_rate must be between 0 and 1")
-        for name, value in (("max_p50_ms", self.max_p50_ms),
-                            ("max_p95_ms", self.max_p95_ms),
-                            ("min_throughput_ops", self.min_throughput_ops)):
-            if value is not None and value <= 0:
-                raise ValueError(f"{name} must be positive")
+        for limit_name, limit in (("max_p50_ms", self.max_p50_ms),
+                                  ("max_p95_ms", self.max_p95_ms),
+                                  ("min_throughput_ops",
+                                   self.min_throughput_ops)):
+            if limit is not None and limit <= 0:
+                raise ValueError(f"{limit_name} must be positive")
         # The load + duplicate phases must fit inside the trial cap with
         # headroom, otherwise 402s would pollute the error rate.
         worst_usage_ops = max(
@@ -224,8 +228,13 @@ def _timed(phase: str, op: str, tenant: int, expected: set[int],
 
 def _run(tasks: list[Callable[[], TaskResult]], workers: int,
          seed: int) -> PhaseResults:
-    order = list(tasks)
-    random.Random(seed).shuffle(order)  # deterministic submission order
+    # Deterministic submission order for a given seed, derived from a
+    # hash of (seed, index) -- no pseudo-random generator needed for a
+    # workload shuffle, and none is used (SAST S311).
+    order = [task for _, task in sorted(
+        enumerate(tasks),
+        key=lambda pair: hashlib.sha256(
+            f"{seed}:{pair[0]}".encode()).hexdigest())]
     start = time.perf_counter()
     results: list[TaskResult] = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -323,6 +332,42 @@ def _expected_cap_successes(config: LoadConfig) -> int:
     return successes
 
 
+def _usage_call(svc: SaaSService, tenant: Tenant, minutes: float,
+                key: str) -> tuple[int, dict[str, Any], bool]:
+    status, payload = svc.record_usage(
+        tenant.tokens[0], tenant.workspace_id, minutes,
+        idempotency_key=key)
+    return int(status), dict(payload), False
+
+
+def _load_task(svc: SaaSService, tenant: Tenant, op_index: int,
+               config: LoadConfig) -> Callable[[], TaskResult]:
+    op = OPS[(tenant.index + op_index) % len(OPS)]
+
+    def run() -> TaskResult:
+        return _timed("load", op, tenant.index, EXPECTED_STATUS[op],
+                      lambda: _load_call(svc, tenant, op, op_index, config))
+    return run
+
+
+def _isolation_task(svc: SaaSService, tenant: Tenant, other: Tenant,
+                    op: str,
+                    config: LoadConfig) -> Callable[[], TaskResult]:
+    def run() -> TaskResult:
+        return _timed("isolation", op, tenant.index, {403},
+                      lambda: _cross_call(svc, tenant, other, op, config))
+    return run
+
+
+def _usage_task(phase: str, svc: SaaSService, tenant: Tenant,
+                minutes: float, key: str,
+                expected: set[int]) -> Callable[[], TaskResult]:
+    def run() -> TaskResult:
+        return _timed(phase, "record_usage", tenant.index, expected,
+                      lambda: _usage_call(svc, tenant, minutes, key))
+    return run
+
+
 def run_load_test(config: LoadConfig) -> dict[str, Any]:
     """Run all phases against a fresh in-memory service; return report."""
     config.validate()
@@ -333,11 +378,7 @@ def run_load_test(config: LoadConfig) -> dict[str, Any]:
 
     # Phase 1: mixed concurrent load.
     load_tasks = [
-        (lambda t=tenant, o=op_index: _timed(
-            "load", OPS[(t.index + o) % len(OPS)], t.index,
-            EXPECTED_STATUS[OPS[(t.index + o) % len(OPS)]],
-            lambda: _load_call(svc, t, OPS[(t.index + o) % len(OPS)], o,
-                               config)))
+        _load_task(svc, tenant, op_index, config)
         for tenant in tenants for op_index in range(config.ops_per_tenant)]
     load = _run(load_tasks, config.workers, config.seed)
     per_op = {op: latency_stats([r.latency_ms for r in load.results
@@ -347,9 +388,9 @@ def run_load_test(config: LoadConfig) -> dict[str, Any]:
     cross_ops = ("members", "dispatch", "analytics", "put_config",
                  "record_usage")
     isolation_tasks = [
-        (lambda t=tenant, other=tenants[(tenant.index + 1) % len(tenants)],
-         op=op: _timed("isolation", op, t.index, {403},
-                        lambda: _cross_call(svc, t, other, op, config)))
+        _isolation_task(
+            svc, tenant, tenants[(tenant.index + 1) % len(tenants)],
+            op, config)
         for tenant in tenants for op in cross_ops]
     isolation = _run(isolation_tasks, config.workers, config.seed + 1)
 
@@ -372,11 +413,8 @@ def run_load_test(config: LoadConfig) -> dict[str, Any]:
         before = svc.usage_summary(tenant.workspace_id)["used_minutes"]
         key = f"dup-{config.seed}-{tenant.index}"
         tasks = [
-            (lambda t=tenant, k=key: _timed(
-                "duplicates", "record_usage", t.index, {200, 201},
-                lambda: (*svc.record_usage(
-                    t.tokens[0], t.workspace_id, config.duplicate_minutes,
-                    idempotency_key=k), False)))
+            _usage_task("duplicates", svc, tenant,
+                        config.duplicate_minutes, key, {200, 201})
             for _ in range(config.duplicate_attempts)]
         phase = _run(tasks, config.workers, config.seed + 2 + tenant.index)
         duplicate_results.extend(phase.results)
@@ -407,12 +445,9 @@ def run_load_test(config: LoadConfig) -> dict[str, Any]:
     expected_successes = _expected_cap_successes(config)
     for tenant in cap_tenants:
         tasks = [
-            (lambda t=tenant, a=attempt: _timed(
-                "cap", "record_usage", t.index, {201, 402},
-                lambda: (*svc.record_usage(
-                    t.tokens[0], t.workspace_id, config.cap_minutes,
-                    idempotency_key=f"cap-{config.seed}-{t.index}-{a}"),
-                    False)))
+            _usage_task("cap", svc, tenant, config.cap_minutes,
+                        f"cap-{config.seed}-{tenant.index}-{attempt}",
+                        {201, 402})
             for attempt in range(config.cap_attempts)]
         phase = _run(tasks, config.workers, config.seed + 3 + tenant.index)
         cap_results.extend(phase.results)

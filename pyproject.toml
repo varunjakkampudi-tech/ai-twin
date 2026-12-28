@@ -18,3 +18,22 @@ python_version = "3.12"
 warn_unused_ignores = true
 warn_redundant_casts = true
 no_implicit_optional = true
+
+# scripts/load_test.py imports backend.saas to drive the real service.
+# Backend is not typechecked by this config (see header): it uses
+# package/flat dual imports (``from .admin`` with a ``from admin``
+# fallback for direct-module runs) and an optional psycopg driver, so
+# following into it reports backend-internal import errors that belong
+# to the backend stream's own adoption, not to scripts/qa. Skip
+# following it; load_test annotates the values it takes from it.
+[[tool.mypy.overrides]]
+module = "backend.*"
+follow_imports = "skip"
+
+# qa/playwright-e2e.py imports playwright, which CI installs in a
+# later step for the browser gate only -- the isolated lint venv
+# deliberately does not carry it. The import is guarded at runtime
+# (fail-closed when AI_TWIN_REQUIRE_BROWSER_E2E=1).
+[[tool.mypy.overrides]]
+module = "playwright.*"
+ignore_missing_imports = true

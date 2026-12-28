@@ -10,6 +10,9 @@ checks = {
     "nav-scrolls": "overflow-x:auto" in css and "min-width:0" in css,
     "media-max-width": "img,svg,video,canvas{max-width:100%}" in css,
     "grid-min-width-0": ".grid>*" in css,
+    "flex-children-min-width-0": ".actions>*" in css,
+    "long-strings-wrap": "a,button,.btn{max-width:100%;overflow-wrap:anywhere}" in css,
+    "form-controls-shrink": "input,select,textarea{min-width:0}" in css,
 }
 for name, ok in checks.items():
     print(f"{'PASS' if ok else 'FAIL'}  {name}")

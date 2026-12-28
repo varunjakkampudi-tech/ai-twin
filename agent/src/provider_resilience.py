@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import random
+import secrets
 
 log = logging.getLogger("ai-twin-agent")
 
@@ -132,7 +132,10 @@ async def retry_with_reconnect(operation, *, label="provider",
                             "retrying same provider",
                             label, kind, attempt, attempts)
                 raise
-            delay = min(5.0, base_delay_s * (2 ** (attempt - 1))) * (0.5 + random.random())  # jitter, capped
+            # Jitter from the system RNG: no pseudo-random generator
+            # anywhere near provider reconnect timing (SAST S311).
+            delay = (min(5.0, base_delay_s * (2 ** (attempt - 1)))
+                     * (0.5 + secrets.SystemRandom().random()))
             log.warning("%s failed (%s, attempt %d/%d); reconnecting "
                         "in %.2fs", label, kind, attempt, attempts, delay)
             await sleep(delay)
