@@ -6,6 +6,12 @@
 <title>Viswatra AI Twin — Disclosed AI Avatar</title>
 <meta name="description" content="A disclosed AI avatar for scheduled meetings, studio content and training. Never for impersonation or interviews.">
 <meta name="theme-color" content="#071a3d">
+<!-- GitHub Pages cannot set response headers; these meta policies are
+     the static-host equivalent. Backend responses carry full headers
+     (backend/security.py). connect-src allows only the backend the
+     user configures in Settings (https, or localhost for dev). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'; form-action 'self'">
+<meta name="referrer" content="no-referrer">
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="assets/app.css">
 </head>
@@ -52,6 +58,7 @@
   </div>
 </aside>
 <div id="toast" role="status" aria-live="polite"></div>
+<script src="assets/error-monitor.js"></script>
 <script src="assets/lib.js"></script>
 <script src="assets/content.js"></script>
 <script src="assets/control.js"></script>
