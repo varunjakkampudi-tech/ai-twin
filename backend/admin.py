@@ -136,15 +136,20 @@ class AdminConsole:
         self.started_at = started_at or time.time()
         with self.lock:
             self.db.executescript(DDL)
-            cols=[r[1] for r in self.db.execute("PRAGMA table_info(orders)")]
+            cols=self._columns("orders")
             if "idempotency_key" not in cols:
                 self.db.execute("ALTER TABLE orders ADD COLUMN idempotency_key TEXT")
             self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_idem ON orders(idempotency_key) WHERE idempotency_key IS NOT NULL")
-            fcols=[r[1] for r in self.db.execute("PRAGMA table_info(feature_flags)")]
+            fcols=self._columns("feature_flags")
             if "rollout_pct" not in fcols: self.db.execute("ALTER TABLE feature_flags ADD COLUMN rollout_pct INTEGER DEFAULT 100")
             if "description" not in fcols: self.db.execute("ALTER TABLE feature_flags ADD COLUMN description TEXT DEFAULT ''")
             self.db.commit()
 
+    def _columns(self, table):
+        if getattr(self.db, "engine", "sqlite") == "postgres":
+            return [r["column_name"] for r in self.db.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_name=?", (table,)).fetchall()]
+        return [r[1] for r in self.db.execute(f"PRAGMA table_info({table})")]
     # -- helpers ------------------------------------------------------
     def _all(self, sql, args=()):
         with self.lock:
@@ -806,7 +811,7 @@ class AdminConsole:
             self._audit(user, "flags.update", name)
             with self.lock:
                 self.db.execute(
-                    "INSERT OR REPLACE INTO feature_flags VALUES(?,?,?,?,?)",
+                    "INSERT INTO feature_flags VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET enabled=excluded.enabled,rollout_pct=excluded.rollout_pct,description=excluded.description,updated_at=excluded.updated_at",
                     (name, 1 if payload.get("enabled") else 0, time.time(), rollout, scrub(payload.get("description",""),200)))
                 self.db.commit()
             return 200, {"name": name, "enabled": payload["enabled"], "rollout_pct": rollout}

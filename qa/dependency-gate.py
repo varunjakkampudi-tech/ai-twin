@@ -18,8 +18,13 @@ def main() -> int:
     fails = []
     ci = (ROOT / ".github/workflows/ci.yml").read_text()
     for cve, expiry in IGNORES.items():
-        if cve in ci and today > datetime.date.fromisoformat(expiry):
+        exp = datetime.date.fromisoformat(expiry)
+        if today > exp:
             fails.append(f"pip-audit ignore {cve} expired {expiry} — re-review")
+        elif (exp - today).days > 120:
+            fails.append(f"pip-audit ignore {cve} expiry {expiry} exceeds 120-day max window")
+        if cve not in ci:
+            fails.append(f"pip-audit ignore {cve} stale: not present in ci.yml")
     if "npm audit" not in ci:
         fails.append("CI missing npm audit gate")
     if "secret-scan.py --history" not in ci:

@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:4d9f52ea-29e6-84d6-d00f-8e28f22ed72a",
+  "serialNumber": "urn:uuid:bc750d79-21cd-f7f7-10f1-a1493e628957",
   "version": 1,
   "metadata": {
     "component": {
@@ -283,6 +283,22 @@
         {
           "name": "ai-twin:source",
           "value": "package-lock.json"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "axe-core",
+      "version": "4.10.3",
+      "purl": "pkg:npm/axe-core@4.10.3",
+      "properties": [
+        {
+          "name": "ai-twin:scope",
+          "value": "devDependencies"
+        },
+        {
+          "name": "ai-twin:source",
+          "value": "package.json"
         }
       ]
     },
@@ -987,6 +1003,30 @@
       "name": "livekit-api",
       "version": "1.2.3",
       "purl": "pkg:pypi/livekit-api@1.2.3",
+      "properties": [
+        {
+          "name": "ai-twin:source",
+          "value": "backend/requirements.txt"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "psycopg-binary",
+      "version": "3.2.9",
+      "purl": "pkg:pypi/psycopg-binary@3.2.9",
+      "properties": [
+        {
+          "name": "ai-twin:source",
+          "value": "backend/requirements.txt"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "psycopg",
+      "version": "3.2.9",
+      "purl": "pkg:pypi/psycopg@3.2.9",
       "properties": [
         {
           "name": "ai-twin:source",
