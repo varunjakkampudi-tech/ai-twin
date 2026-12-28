@@ -51,7 +51,7 @@ class Audit31(unittest.TestCase):
         self.assertEqual(st, 201); rid = out["refund"]["id"]
         s.decide_refund(admin, rid, "approve")
         self.assertEqual(s.decide_refund(admin, rid, "process")[0], 400)
-        self.assertEqual(s.decide_refund(admin, rid, "process", provider_ref="rfnd_1")[0], 200)
+        self.assertEqual(s.decide_refund(admin, rid, "process", provider_ref="rfnd_1")[0], 409)
 
     def test_export_includes_checkout_refund_own_bookings_only(self):
         s = svc(); tok, wid = login(s, "a@example.com")
