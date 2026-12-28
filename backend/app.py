@@ -70,6 +70,7 @@ import hmac
 import json
 import os
 import re
+import secrets as _secrets
 import sys
 import threading
 import time
@@ -77,6 +78,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -84,14 +86,18 @@ from urllib.parse import urlparse
 try:  # package import (backend.app) and direct-module import both work
     from .audit import AuditTrail
     from .openapi import build_openapi_spec
-    from .security import (AGENT_ROLE, ROLES, SECURITY_HEADERS, Principal,
-                           agent_can, required_role,
+    from .security import (AGENT_ROLE, AGENT_SCOPES, OPERATOR_SCOPES,
+                           PARTICIPANT_ROLE, ROLES, SECURITY_HEADERS,
+                           Principal, agent_can, participant_can,
+                           required_role, required_scope,
                            sign_agent_request, verify_agent_signature)
 except ImportError:  # pragma: no cover
     from audit import AuditTrail
     from openapi import build_openapi_spec
-    from security import (AGENT_ROLE, ROLES, SECURITY_HEADERS, Principal,
-                          agent_can, required_role,
+    from security import (AGENT_ROLE, AGENT_SCOPES, OPERATOR_SCOPES,
+                          PARTICIPANT_ROLE, ROLES, SECURITY_HEADERS,
+                          Principal, agent_can, participant_can,
+                          required_role, required_scope,
                           sign_agent_request, verify_agent_signature)
 
 MAX_BODY_BYTES = 64 * 1024
@@ -108,6 +114,12 @@ _OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 _ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _EVENT_TYPE_RE = re.compile(r"^[a-z][a-z0-9_.\-]{0,63}$")
 _KINDS = ("sessions", "events", "notes", "knowledge", "consents")
+# Extra encrypted record kinds: issued-token store (hashes only, never
+# plaintext), per-tenant config, append-only cost ledger, participant
+# consent grants. Not part of export/retention (_KINDS) by design:
+# token hashes and tenant config must not ride along in an export.
+_STORE_KINDS = _KINDS + ("issued_tokens", "tenant_config",
+                         "cost_ledger", "participant_consents")
 CONSENT_SCOPES = ("meeting", "notes")
 REQUIRED_SESSION_SCOPES = frozenset(CONSENT_SCOPES)
 SESSION_STATUSES = ("created", "consented", "active", "paused",
@@ -125,10 +137,25 @@ SESSION_TRANSITIONS = {
 }
 DISCLOSURE_EVENT_TYPE = "disclosure_playback_confirmed"
 CONSENT_REVOKED_EVENT_TYPE = "consent_revoked"
+CONSENT_EXPIRED_EVENT_TYPE = "consent_expired"
 CONSENT_REVOCATION_ACK_EVENT_TYPE = "consent_revocation_ack"
-# Event types only the agent credential may post (never owner/RBAC roles).
+CONTROL_ACK_EVENT_TYPE = "control_ack"
+TAKEOVER_ACK_EVENT_TYPE = "takeover_ack"
+# Event types only the agent credential may post (never owner/RBAC
+# roles). Ack events additionally must carry the exact command_id of
+# the pending command they acknowledge (see _create_event).
 AGENT_ONLY_EVENT_TYPES = frozenset(
-    {DISCLOSURE_EVENT_TYPE, CONSENT_REVOCATION_ACK_EVENT_TYPE})
+    {DISCLOSURE_EVENT_TYPE, CONSENT_REVOCATION_ACK_EVENT_TYPE,
+     CONTROL_ACK_EVENT_TYPE, TAKEOVER_ACK_EVENT_TYPE})
+# Backend-emitted command events; nobody may forge them via /events.
+BACKEND_ONLY_EVENT_TYPES = frozenset(
+    {CONSENT_REVOKED_EVENT_TYPE, CONSENT_EXPIRED_EVENT_TYPE,
+     "takeover_requested", "resume_requested",
+     "emergency_stop_requested"})
+# Issued-token TTL bounds (operator/agent tokens are always expiring).
+MIN_ISSUED_TOKEN_TTL_SECONDS = 60
+MAX_ISSUED_TOKEN_TTL_SECONDS = 24 * 3600
+DEFAULT_ISSUED_TOKEN_TTL_SECONDS = 3600
 # Session states a consent revocation terminates.
 LIVE_SESSION_STATUSES = frozenset(
     {"created", "consented", "active", "paused"})
@@ -251,13 +278,45 @@ def route_template(raw_path: str) -> str:
                 return "/v1/sessions"
             if len(parts) == 3:
                 return "/v1/sessions/{id}"
-            if len(parts) == 4 and parts[3] in ("events", "transition"):
+            if len(parts) == 4 and parts[3] in (
+                    "events", "transition", "control", "consent-status",
+                    "consent-check", "participant-consent"):
                 return f"/v1/sessions/{{id}}/{parts[3]}"
+            if len(parts) == 5 and parts[3] == "participant-consent" \
+                    and parts[4] == "revoke":
+                return "/v1/sessions/{id}/participant-consent/revoke"
         elif resource in ("notes", "knowledge", "consents"):
             if len(parts) == 2:
                 return f"/v1/{resource}"
             if len(parts) == 3:
                 return f"/v1/{resource}/{{id}}"
+            if resource == "consents" and len(parts) == 4 \
+                    and parts[3] in ("revoke", "revocation"):
+                return f"/v1/consents/{{id}}/{parts[3]}"
+            if resource == "consents" and len(parts) == 5 \
+                    and parts[3:] == ["revocation", "verify"]:
+                return "/v1/consents/{id}/revocation/verify"
+        elif resource in ("operator-tokens", "agent-tokens"):
+            if len(parts) == 2:
+                return f"/v1/{resource}"
+            if len(parts) == 3:
+                return f"/v1/{resource}/{{id}}"
+            if len(parts) == 4 and parts[3] == "revoke":
+                return f"/v1/{resource}/{{id}}/revoke"
+        elif resource == "tenant":
+            if parts[2:] == ["config"]:
+                return "/v1/tenant/config"
+            if parts[2:] == ["cost-ledger"]:
+                return "/v1/tenant/cost-ledger"
+            if parts[2:] == ["cost-ledger", "summary"]:
+                return "/v1/tenant/cost-ledger/summary"
+        elif resource == "tenant-config" and len(parts) == 2:
+            return "/v1/tenant-config"
+        elif resource == "cost-ledger":
+            if len(parts) == 2:
+                return "/v1/cost-ledger"
+            if parts[2:] == ["summary"]:
+                return "/v1/cost-ledger/summary"
         elif resource in ("export", "metrics", "audit", "openapi.json",
                           "brief", "prebrief",
                           "meeting-link") and len(parts) == 2:
@@ -339,13 +398,51 @@ class BackendConfig:
     agent_tokens: dict = field(default_factory=dict, repr=False)
     # owner_id -> HMAC signing secret for signed agent requests.
     agent_secrets: dict = field(default_factory=dict, repr=False)
+    # Normalised scope specs derived in __post_init__ (session/tenant
+    # scope, scopes, expiry) for agent tokens / signing secrets.
+    agent_token_specs: dict = field(default_factory=dict, repr=False)
+    agent_secret_specs: dict = field(default_factory=dict, repr=False)
 
     def __post_init__(self):
         self.cors_origins = parse_cors_origins(self.cors_origins)
+
+        def _scope_spec(spec, allowed_scopes, what):
+            """Validate optional session_id/scopes/expires_at/tenant."""
+            out = {"session_id": None, "scopes": (), "expires_at": None}
+            if not isinstance(spec, dict):
+                return out
+            session_id = spec.get("session_id")
+            if session_id is not None:
+                if not isinstance(session_id, str) \
+                        or not _ID_RE.match(session_id):
+                    raise ConfigError(f"invalid {what} session_id")
+                out["session_id"] = session_id
+            scopes = spec.get("scopes") or ()
+            if isinstance(scopes, str):
+                scopes = (scopes,)
+            if not isinstance(scopes, (list, tuple)) or any(
+                    s not in allowed_scopes for s in scopes):
+                raise ConfigError(
+                    f"invalid {what} scopes (allowed {allowed_scopes})")
+            out["scopes"] = tuple(dict.fromkeys(scopes))
+            expires_at = spec.get("expires_at")
+            if expires_at is not None:
+                parsed = _parse_datetime(expires_at)
+                if parsed is None:
+                    raise ConfigError(
+                        f"invalid {what} expires_at (ISO-8601)")
+                out["expires_at"] = _iso(parsed)
+            return out
+
         normalized = {}
         for token, spec in (self.principals or {}).items():
             if isinstance(spec, dict):
-                owner, role = spec.get("owner"), spec.get("role")
+                owner = spec.get("owner") or spec.get("tenant")
+                role = spec.get("role")
+                if spec.get("owner") and spec.get("tenant") \
+                        and spec["owner"] != spec["tenant"]:
+                    raise ConfigError(
+                        "principal owner and tenant must agree")
             elif isinstance(spec, (tuple, list)) and len(spec) == 2:
                 owner, role = spec
             else:
@@ -359,19 +456,48 @@ class BackendConfig:
             if role not in ROLES:
                 raise ConfigError(
                     f"invalid principal role: {role!r} (one of {ROLES})")
-            normalized[token] = {"owner": owner, "role": role}
+            normalized[token] = {
+                "owner": owner, "role": role,
+                **_scope_spec(spec, OPERATOR_SCOPES, "principal")}
         self.principals = normalized
-        for token, owner in (self.agent_tokens or {}).items():
+        # Agent tokens: token -> owner_id, or token -> {owner|tenant,
+        # session_id, scopes, expires_at} for a session/tenant-scoped,
+        # expiring agent credential. agent_tokens stays token->owner.
+        agent_tokens, agent_token_specs = {}, {}
+        for token, spec in (self.agent_tokens or {}).items():
             if not isinstance(token, str) or not token:
                 raise ConfigError("agent token must be a non-empty string")
+            if isinstance(spec, dict):
+                owner = spec.get("owner") or spec.get("tenant")
+                if spec.get("owner") and spec.get("tenant") \
+                        and spec["owner"] != spec["tenant"]:
+                    raise ConfigError("agent owner and tenant must agree")
+            else:
+                owner = spec
             if not isinstance(owner, str) or not _OWNER_RE.match(owner):
                 raise ConfigError(f"invalid agent owner id: {owner!r}")
-        for owner, secret in (self.agent_secrets or {}).items():
+            agent_tokens[token] = owner
+            agent_token_specs[token] = {
+                "owner": owner,
+                **_scope_spec(spec, AGENT_SCOPES, "agent token")}
+        self.agent_tokens = agent_tokens
+        self.agent_token_specs = agent_token_specs
+        # Agent signing secrets: owner -> secret, or owner ->
+        # {secret, session_id, scopes, expires_at}.
+        agent_secrets, agent_secret_specs = {}, {}
+        for owner, spec in (self.agent_secrets or {}).items():
+            secret = spec.get("secret") if isinstance(spec, dict) else spec
             if not _OWNER_RE.match(str(owner)) \
                     or not isinstance(secret, str) or len(secret) < 16:
                 raise ConfigError(
                     "agent_secrets must map owner id -> secret "
                     "(>= 16 chars)")
+            agent_secrets[owner] = secret
+            agent_secret_specs[owner] = {
+                "owner": owner,
+                **_scope_spec(spec, AGENT_SCOPES, "agent secret")}
+        self.agent_secrets = agent_secrets
+        self.agent_secret_specs = agent_secret_specs
         if set(self.tokens) & set(self.principals):
             raise ConfigError(
                 "a token cannot be both a legacy owner token and an "
@@ -606,7 +732,7 @@ class EncryptedStore:
         return self.data_dir / digest
 
     def _path(self, owner: str, kind: str, record_id: str) -> Path:
-        if kind not in _KINDS or not _ID_RE.match(record_id):
+        if kind not in _STORE_KINDS or not _ID_RE.match(record_id):
             raise ValueError("invalid record reference")
         return self._owner_dir(owner) / kind / f"{record_id}.json.enc"
 
@@ -871,14 +997,86 @@ class BackendApp:
         return 204, self.cors_headers(origin)
 
     # -- auth / guards -----------------------------------------------------
+    @staticmethod
+    def _expired(expires_at) -> bool:
+        if not expires_at:
+            return False
+        parsed = _parse_datetime(expires_at)
+        return parsed is None or parsed <= _utcnow()
+
+    def _authenticate_issued(self, presented: str) -> Principal | None:
+        """Scoped expiring issued token (operator/agent) from the store.
+
+        Format ``opt_<tenant>.<token_id>.<secret>`` (``agt_`` for
+        agent). Only the SHA-256 of the secret is stored; expiry and
+        revocation are checked on every request, so revoking in the
+        store takes effect immediately.
+        """
+        if self.store is None:
+            return None
+        match = re.fullmatch(
+            r"(opt|agt)_([A-Za-z0-9][A-Za-z0-9_.\-]{0,63})"
+            r"\.([0-9a-f]{32})\.([A-Za-z0-9_\-]{16,128})", presented)
+        if not match:
+            return None
+        prefix, tenant, token_id, secret = match.groups()
+        record = self.store.get(tenant, "issued_tokens", token_id)
+        if record is None or record.get("revoked_at") \
+                or self._expired(record.get("expires_at")):
+            return None
+        expected_role = "operator" if prefix == "opt" else AGENT_ROLE
+        if record.get("role") != expected_role \
+                or record.get("tenant") != tenant:
+            return None
+        digest = hashlib.sha256(secret.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(digest, str(record.get("token_hash"))):
+            return None
+        return Principal(
+            tenant, expected_role,
+            session_id=record.get("session_id"),
+            scopes=tuple(record.get("scopes") or ()),
+            token_id=token_id, expires_at=record.get("expires_at"))
+
+    def _authenticate_participant(self, presented: str) -> Principal | None:
+        """Session-bound participant consent credential.
+
+        Format ``pct_<tenant>.<session_id>.<secret>``; only the
+        secret's SHA-256 is kept on the session record. Bound to one
+        tenant + one session; expires with the session's consent
+        credential expiry when set.
+        """
+        if self.store is None:
+            return None
+        match = re.fullmatch(
+            r"pct_([A-Za-z0-9][A-Za-z0-9_.\-]{0,63})"
+            r"\.([0-9a-f]{32})\.([A-Za-z0-9_\-]{16,128})", presented)
+        if not match:
+            return None
+        tenant, session_id, secret = match.groups()
+        session = self.store.get(tenant, "sessions", session_id)
+        if session is None or self._expired(
+                session.get("participant_credential_expires_at")):
+            return None
+        digest = hashlib.sha256(secret.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(
+                digest,
+                str(session.get("participant_credential_hash") or "")):
+            return None
+        return Principal(tenant, PARTICIPANT_ROLE, session_id=session_id)
+
     def _authenticate(self, headers: dict, *, method: str = "",
                       path: str = "", body: bytes = b"") -> Principal | None:
         """Resolve the caller to a Principal, or None (401).
 
         Human bearer tokens: legacy ``tokens`` -> owner role,
-        ``principals`` -> explicit RBAC role. Agent credential: its own
-        bearer token, or an HMAC signature (X-Agent-Signature /
-        X-Agent-Timestamp). All comparisons run without early exit.
+        ``principals`` -> explicit RBAC role (optionally session/
+        scope/expiry narrowed). Issued scoped expiring operator/agent
+        tokens and the participant consent credential resolve against
+        the encrypted store (hash + expiry + revocation checked every
+        request). Agent credential: its own bearer token (optionally
+        session/tenant-scoped and expiring), or an HMAC signature
+        (X-Agent-Signature / X-Agent-Timestamp). Static comparisons
+        run without early exit.
         """
         header = headers.get("authorization") or headers.get("Authorization") or ""
         if isinstance(header, bytes):  # raw-socket callers; http.server
@@ -897,18 +1095,38 @@ class BackendApp:
                         principal = Principal(token_owner, "owner")
                 for token, spec in self.config.principals.items():
                     if hmac.compare_digest(presented_bytes,
-                                           str(token).encode("utf-8")):
-                        principal = Principal(spec["owner"], spec["role"])
+                                           str(token).encode("utf-8")) \
+                            and not self._expired(spec.get("expires_at")):
+                        principal = Principal(
+                            spec["owner"], spec["role"],
+                            session_id=spec.get("session_id"),
+                            scopes=tuple(spec.get("scopes") or ()),
+                            expires_at=spec.get("expires_at"))
                 for token, token_owner in self.config.agent_tokens.items():
                     if hmac.compare_digest(presented_bytes,
                                            str(token).encode("utf-8")):
-                        principal = Principal(token_owner, AGENT_ROLE)
+                        spec = self.config.agent_token_specs.get(token, {})
+                        if not self._expired(spec.get("expires_at")):
+                            principal = Principal(
+                                token_owner, AGENT_ROLE,
+                                session_id=spec.get("session_id"),
+                                scopes=tuple(spec.get("scopes") or ()),
+                                expires_at=spec.get("expires_at"))
+                if principal is None:
+                    principal = self._authenticate_issued(presented) \
+                        or self._authenticate_participant(presented)
         if principal is None and self.config.agent_secrets:
             signed_owner = verify_agent_signature(
                 self.config.agent_secrets, headers, method=method,
                 path=path, body=body)
             if signed_owner is not None:
-                principal = Principal(signed_owner, AGENT_ROLE)
+                spec = self.config.agent_secret_specs.get(signed_owner, {})
+                if not self._expired(spec.get("expires_at")):
+                    principal = Principal(
+                        signed_owner, AGENT_ROLE,
+                        session_id=spec.get("session_id"),
+                        scopes=tuple(spec.get("scopes") or ()),
+                        expires_at=spec.get("expires_at"))
         return principal
 
     def _rate_limited(self, owner: str) -> bool:
@@ -995,11 +1213,47 @@ class BackendApp:
             if not agent_can(method, parts):
                 return 403, {"error": "agent credential cannot access "
                                       "this resource"}
+        elif principal.is_participant:
+            if not participant_can(method, parts, principal.session_id):
+                return 403, {"error": "participant credential cannot "
+                                      "access this resource"}
         else:
             minimum = required_role(method, parts)
             if minimum is not None and not principal.has_role(minimum):
                 return 403, {"error": f"requires {minimum} role or above",
                              "role": principal.role}
+        # Issued-token scopes (static principals carry none).
+        if not principal.has_scope(required_scope(method, parts)):
+            return 403, {"error": "token scope does not allow this "
+                                  "operation",
+                         "required_scope": required_scope(method, parts)}
+        # Session binding: a session-scoped credential (issued
+        # operator token, agent credential, participant) may only
+        # touch its own session of its own tenant.
+        if principal.session_id:
+            route_session = parts[2] if len(parts) >= 3 \
+                and parts[:2] == ["v1", "sessions"] else None
+            body_session = payload.get("session_id") \
+                if isinstance(payload, dict) else None
+            if route_session is not None \
+                    and route_session != principal.session_id:
+                return 403, {"error": "credential is scoped to a "
+                                      "different session"}
+            if route_session is None and body_session is not None \
+                    and body_session != principal.session_id:
+                return 403, {"error": "credential is scoped to a "
+                                      "different session"}
+            if route_session is None and body_session is None \
+                    and principal.is_agent \
+                    and parts[:2] == ["v1", "notes"]:
+                return 403, {"error": "session-scoped agent credential "
+                                      "must name its session_id"}
+            # No list/tenant-wide reads for a session-scoped token:
+            # only its session's routes, or a body naming its session.
+            if route_session is None and body_session is None \
+                    and not principal.is_participant:
+                return 403, {"error": "credential is scoped to one "
+                                      "session"}
         if self.store is None:
             return self._route(method, parts, principal, payload)
         if method == "GET":
@@ -1011,7 +1265,11 @@ class BackendApp:
             with self.store.transaction():
                 status, result = self._route(method, parts, principal,
                                              payload)
-                if status >= 400:
+                # _commit: consent-expiry enforcement must persist
+                # even though the triggering request is rejected.
+                commit = isinstance(result, dict) \
+                    and result.pop("_commit", False)
+                if status >= 400 and not commit:
                     raise _RollbackRequest(status, result)
                 return status, result
         except _RollbackRequest as rollback:
@@ -1053,9 +1311,20 @@ class BackendApp:
             if len(parts) == 2 and method == "POST":
                 return self._create_session(principal, payload)
             if len(parts) == 2 and method == "GET":
-                return self._list(owner, "sessions")
+                blocked = self._require_store()
+                if blocked:
+                    return blocked
+                return 200, {"sessions": [
+                    self._public_session(s)
+                    for s in self.store.list(owner, "sessions")]}
             if len(parts) == 3 and method == "GET":
-                return self._get(owner, "sessions", parts[2])
+                blocked = self._require_store()
+                if blocked:
+                    return blocked
+                record = self.store.get(owner, "sessions", parts[2])
+                if record is None:
+                    return 404, {"error": "not found"}
+                return 200, self._public_session(record)
             if len(parts) == 3 and method == "DELETE":
                 return self._delete_session(principal, parts[2])
             if len(parts) == 4 and parts[3] == "events" and method == "POST":
@@ -1068,6 +1337,20 @@ class BackendApp:
             if len(parts) == 4 and parts[3] == "control" \
                     and method == "POST":
                 return self._control_session(principal, parts[2], payload)
+            if len(parts) == 4 and parts[3] == "consent-status" \
+                    and method == "GET":
+                return self._consent_status(principal, parts[2])
+            if len(parts) == 4 and parts[3] == "consent-check" \
+                    and method == "POST":
+                return self._consent_check(principal, parts[2])
+            if len(parts) == 4 and parts[3] == "participant-consent" \
+                    and method == "POST":
+                return self._participant_consent(principal, parts[2],
+                                                  payload)
+            if len(parts) == 5 and parts[3] == "participant-consent" \
+                    and parts[4] == "revoke" and method == "POST":
+                return self._participant_consent_revoke(
+                    principal, parts[2], payload)
             return 405, {"error": "method not allowed"}
 
         if resource == "consents":
@@ -1079,6 +1362,59 @@ class BackendApp:
                 return self._get(owner, "consents", parts[2])
             if len(parts) == 3 and method == "DELETE":
                 return self._revoke_consent(principal, parts[2])
+            if len(parts) == 4 and parts[3] == "revoke" \
+                    and method == "POST":
+                return self._revoke_consent(principal, parts[2], payload)
+            if len(parts) == 4 and parts[3] == "revocation" \
+                    and method == "GET":
+                return self._revocation_receipt(principal, parts[2])
+            if len(parts) == 5 and parts[3:] == ["revocation", "verify"] \
+                    and method == "POST":
+                return self._verify_revocation(principal, parts[2],
+                                                payload)
+            return 405, {"error": "method not allowed"}
+
+        if resource in ("operator-tokens", "agent-tokens"):
+            role = "operator" if resource == "operator-tokens" \
+                else AGENT_ROLE
+            if len(parts) == 2 and method == "POST":
+                return self._issue_token(principal, role, payload)
+            if len(parts) == 2 and method == "GET":
+                return self._list_tokens(principal, role)
+            if len(parts) == 3 and method == "DELETE":
+                return self._revoke_token(principal, role, parts[2])
+            if len(parts) == 4 and parts[3] == "revoke" \
+                    and method == "POST":
+                return self._revoke_token(principal, role, parts[2])
+            return 405, {"error": "method not allowed"}
+
+        if resource == "tenant" or resource == "tenant-config":
+            if (resource == "tenant" and parts[2:] == ["config"]) or \
+                    (resource == "tenant-config" and len(parts) == 2):
+                if method == "GET":
+                    return self._get_tenant_config(principal)
+                if method in ("PUT", "PATCH", "POST"):
+                    return self._put_tenant_config(principal, payload)
+                return 405, {"error": "method not allowed"}
+            if resource == "tenant" and parts[2:] == ["cost-ledger"]:
+                if method == "POST":
+                    return self._create_cost_entry(principal, payload)
+                if method == "GET":
+                    return self._list_cost_ledger(principal)
+                return 405, {"error": "method not allowed"}
+            if resource == "tenant" \
+                    and parts[2:] == ["cost-ledger", "summary"] \
+                    and method == "GET":
+                return self._cost_ledger_summary(principal)
+            return 404, {"error": "not found"}
+
+        if resource == "cost-ledger":
+            if len(parts) == 2 and method == "POST":
+                return self._create_cost_entry(principal, payload)
+            if len(parts) == 2 and method == "GET":
+                return self._list_cost_ledger(principal)
+            if parts[2:] == ["summary"] and method == "GET":
+                return self._cost_ledger_summary(principal)
             return 405, {"error": "method not allowed"}
 
         if resource == "export" and len(parts) == 2:
@@ -1136,6 +1472,59 @@ class BackendApp:
         return 404, {"error": "not found"}
 
     # -- handlers ----------------------------------------------------------
+    @staticmethod
+    def _public_session(record: dict) -> dict:
+        """Session record without credential material."""
+        return {k: v for k, v in record.items()
+                if k != "participant_credential_hash"}
+
+    @staticmethod
+    def _sync_ack(session: dict) -> dict:
+        """Keep the legacy aggregate in step with the split states.
+
+        Takeover (control) and consent-revocation acknowledgements are
+        independent: acking one must never clear the other.
+        ``agent_ack_required`` remains as their OR for older clients.
+        """
+        session["takeover_ack_required"] = bool(
+            session.get("takeover_ack_required"))
+        session["revocation_ack_required"] = bool(
+            session.get("revocation_ack_required"))
+        session["control_ack_required"] = \
+            session["takeover_ack_required"]
+        session["agent_ack_required"] = (
+            session["takeover_ack_required"]
+            or session["revocation_ack_required"])
+        return session
+
+    @classmethod
+    def _ack_fields(cls, session: dict) -> dict:
+        cls._sync_ack(session)
+        return {
+            "agent_ack_required": session["agent_ack_required"],
+            "takeover_ack_required": session["takeover_ack_required"],
+            "control_ack_required": session["takeover_ack_required"],
+            "revocation_ack_required":
+                session["revocation_ack_required"],
+            "pending_control_command_id":
+                session.get("pending_control_command_id"),
+            "pending_revocation_command_id":
+                session.get("pending_revocation_command_id"),
+        }
+
+    def _revocation_proof(self, owner: str, consent: dict) -> str:
+        """HMAC proof over the revocation receipt (verifiable later
+        via POST /v1/consents/{id}/revocation/verify; the key never
+        leaves the backend)."""
+        key = self.config.encryption_key or b""
+        canonical = "|".join([
+            owner, str(consent.get("id")), str(consent.get("subject")),
+            str(consent.get("status")), str(consent.get("revoked_at")),
+            str(consent.get("revocation_id") or "")])
+        return hmac.new(
+            hashlib.sha256(b"revocation-proof:" + key).digest(),
+            canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
     def _create_consent(self, principal: Principal, payload: dict):
         owner = principal.owner
         """Record a verified consent grant for a subject.
@@ -1195,17 +1584,22 @@ class BackendApp:
         # POST /v1/sessions without renaming fields.
         return 201, {**record, "consent_id": record["id"]}
 
-    def _revoke_consent(self, principal: Principal, consent_id: str):
+    def _revoke_consent(self, principal: Principal, consent_id: str,
+                        payload: dict | None = None,
+                        force_session_id: str | None = None):
         """Unified revocation (P0), one transaction.
 
         Revoking a grant terminates every linked live session
         (created/consented/active/paused) unless another active,
-        unexpired grant still covers the subject with meeting+notes.
-        Each terminated session gets a ``consent_revoked`` event with
-        ``requires_agent_ack`` and ``agent_ack_required`` set on the
-        session; only the agent credential can post the
-        ``consent_revocation_ack`` that clears it. Re-revoke is
-        idempotent and emits no duplicate events.
+        unexpired grant still covers the subject with meeting+notes
+        (a participant revoking their own session always terminates
+        that session). Each terminated session gets a unique
+        ``command_id`` in its ``consent_revoked`` event and
+        ``revocation_ack_required`` set — independently of any
+        pending takeover ack; only the agent credential can post the
+        ``consent_revocation_ack`` carrying that exact command_id.
+        Re-revoke is idempotent, emits no duplicate events, and
+        returns the same verifiable receipt.
         """
         owner = principal.owner
         blocked = self._require_store()
@@ -1217,46 +1611,57 @@ class BackendApp:
         affected = []
         if record.get("status") != "revoked":
             now = _iso(_utcnow())
+            reason = str((payload or {}).get("reason") or "")[:200]
             record = self.store.put(owner, "consents", {
                 **record, "status": "revoked", "revoked_at": now,
+                "revocation_id": uuid.uuid4().hex,
+                "revoked_by_role": principal.role,
+                "revocation_reason": reason or None,
                 "version": int(record.get("version") or 1) + 1})
             subject = record.get("subject")
             still_covered = self._active_consent(owner, subject) is not None
-            if not still_covered:
-                for session in self.store.list(owner, "sessions"):
-                    linked = session.get("consent_id") == consent_id or (
-                        not session.get("consent_id")
-                        and session.get("consent_subject") == subject)
-                    current = session.get("status") or "created"
-                    if not linked or current not in LIVE_SESSION_STATUSES:
-                        continue
-                    updated = {**session, "status": "terminated",
-                               "termination_reason": "consent_revoked",
-                               "consent_revoked_at": now,
-                               "agent_ack_required": True,
-                               "updated_at": now,
-                               "version": int(session.get("version")
-                                              or 1) + 1}
-                    self.store.put(owner, "sessions", updated)
-                    self.store.put(owner, "events", {
-                        "session_id": session["id"],
-                        "type": CONSENT_REVOKED_EVENT_TYPE,
-                        "payload": {
-                            "consent_id": consent_id,
-                            "consent_subject": subject,
-                            "previous_status": current,
-                            "action": "terminated",
-                            "requires_agent_ack": True,
-                            "ack_event_type":
-                                CONSENT_REVOCATION_ACK_EVENT_TYPE,
-                        }})
-                    affected.append({"session_id": session["id"],
-                                     "previous_status": current,
-                                     "status": "terminated"})
+            for session in self.store.list(owner, "sessions"):
+                linked = session.get("consent_id") == consent_id or (
+                    not session.get("consent_id")
+                    and session.get("consent_subject") == subject)
+                current = session.get("status") or "created"
+                if not linked or current not in LIVE_SESSION_STATUSES:
+                    continue
+                if still_covered and session["id"] != force_session_id:
+                    continue
+                command_id = uuid.uuid4().hex
+                updated = self._sync_ack({
+                    **session, "status": "terminated",
+                    "termination_reason": "consent_revoked",
+                    "consent_revoked_at": now,
+                    "revocation_ack_required": True,
+                    "pending_revocation_command_id": command_id,
+                    "updated_at": now,
+                    "version": int(session.get("version") or 1) + 1})
+                self.store.put(owner, "sessions", updated)
+                self.store.put(owner, "events", {
+                    "session_id": session["id"],
+                    "type": CONSENT_REVOKED_EVENT_TYPE,
+                    "command_id": command_id,
+                    "payload": {
+                        "consent_id": consent_id,
+                        "consent_subject": subject,
+                        "previous_status": current,
+                        "action": "terminated",
+                        "command_id": command_id,
+                        "requires_agent_ack": True,
+                        "ack_event_type":
+                            CONSENT_REVOCATION_ACK_EVENT_TYPE,
+                    }})
+                affected.append({"session_id": session["id"],
+                                 "previous_status": current,
+                                 "status": "terminated",
+                                 "command_id": command_id})
             self._audit(principal, "consent.revoked", "consents",
                         consent_id,
                         {"sessions_terminated": len(affected),
                          "still_covered": still_covered})
+        receipt = self._revocation_receipt_body(owner, record)
         return 200, {"revoked": True, "id": record["id"],
                      "consent_id": record["id"],
                      "subject": record.get("subject"),
@@ -1264,7 +1669,51 @@ class BackendApp:
                      "status": "revoked",
                      "revoked_at": record.get("revoked_at"),
                      "affected_sessions": affected,
-                     "agent_ack_required": bool(affected)}
+                     "agent_ack_required": bool(affected),
+                     "revocation_ack_required": bool(affected),
+                     "receipt": receipt, **receipt}
+
+    def _revocation_receipt_body(self, owner: str, record: dict) -> dict:
+        return {
+            "revocation_id": record.get("revocation_id"),
+            "consent_id": record.get("id"),
+            "subject": record.get("subject"),
+            "status": record.get("status"),
+            "revoked_at": record.get("revoked_at"),
+            "revoked_by_role": record.get("revoked_by_role"),
+            "proof": (self._revocation_proof(owner, record)
+                      if record.get("status") == "revoked" else None),
+        }
+
+    def _revocation_receipt(self, principal: Principal, consent_id: str):
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        record = self.store.get(principal.owner, "consents", consent_id)
+        if record is None:
+            return 404, {"error": "not found"}
+        body = self._revocation_receipt_body(principal.owner, record)
+        return 200, {**body, "revoked": record.get("status") == "revoked",
+                     "receipt": body}
+
+    def _verify_revocation(self, principal: Principal, consent_id: str,
+                           payload: dict):
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        record = self.store.get(principal.owner, "consents", consent_id)
+        if record is None:
+            return 404, {"error": "not found"}
+        receipt = payload.get("receipt") \
+            if isinstance(payload.get("receipt"), dict) else payload
+        expected = self._revocation_receipt_body(principal.owner, record)
+        valid = record.get("status") == "revoked" and all(
+            hmac.compare_digest(str(receipt.get(field) or ""),
+                                str(expected.get(field) or ""))
+            for field in ("revocation_id", "consent_id", "subject",
+                          "status", "revoked_at", "proof"))
+        return 200, {"valid": bool(valid), "revoked": bool(valid),
+                     "consent_id": consent_id}
 
     def _consent_is_active(self, record, required=REQUIRED_SESSION_SCOPES):
         """Active, unexpired, and covering every required scope."""
@@ -1310,6 +1759,265 @@ class BackendApp:
                     or record.get("subject") != subject.strip():
                 return None
         return record
+
+    def _session_consent_state(self, owner: str, session: dict):
+        """Authoritative consent state for one session.
+
+        Returns ``(state, consent_record_or_None)`` where state is
+        active|expired|revoked|insufficient_scope|missing. The
+        session's bound consent_id is authoritative; a different
+        grant for the same subject only counts when it is active
+        (mirroring revocation's still-covered rule), never to revive
+        an expired bound grant silently — expiry of the bound grant
+        with no other active grant is ``expired``.
+        """
+        consent_id = session.get("consent_id")
+        record = self.store.get(owner, "consents", consent_id) \
+            if isinstance(consent_id, str) else None
+        if record is not None and self._consent_is_active(record):
+            return "active", record
+        covering = self._active_consent(
+            owner, session.get("consent_subject"))
+        if covering is not None:
+            return "active", covering
+        if record is None:
+            return "missing", None
+        if record.get("status") == "revoked":
+            return "revoked", record
+        if not REQUIRED_SESSION_SCOPES.issubset(
+                set(record.get("scopes") or [])):
+            return "insufficient_scope", record
+        if record.get("expires_at") is not None and self._expired(
+                record.get("expires_at")):
+            return "expired", record
+        return "missing", record
+
+    def _enforce_session_consent(self, principal: Principal,
+                                 session: dict):
+        """Terminate a live session whose consent is no longer active.
+
+        Emits consent_expired/consent_revoked with a unique command_id
+        and sets revocation_ack_required (takeover ack untouched).
+        Returns (state, session, command_id_or_None); a no-op for
+        active consent or already-terminal sessions.
+        """
+        owner = principal.owner
+        state, record = self._session_consent_state(owner, session)
+        current = session.get("status") or "created"
+        if state == "active" or current not in LIVE_SESSION_STATUSES:
+            return state, session, None
+        now = _iso(_utcnow())
+        command_id = uuid.uuid4().hex
+        event_type = CONSENT_EXPIRED_EVENT_TYPE if state == "expired" \
+            else CONSENT_REVOKED_EVENT_TYPE
+        updated = self._sync_ack({
+            **session, "status": "terminated",
+            "termination_reason": f"consent_{state}",
+            "consent_revoked_at": now,
+            "revocation_ack_required": True,
+            "pending_revocation_command_id": command_id,
+            "updated_at": now,
+            "version": int(session.get("version") or 1) + 1})
+        saved = self.store.put(owner, "sessions", updated)
+        self.store.put(owner, "events", {
+            "session_id": session["id"], "type": event_type,
+            "command_id": command_id,
+            "payload": {
+                "consent_id": (record or {}).get("id")
+                or session.get("consent_id"),
+                "consent_subject": session.get("consent_subject"),
+                "previous_status": current, "action": "terminated",
+                "consent_state": state, "command_id": command_id,
+                "requires_agent_ack": True,
+                "ack_event_type": CONSENT_REVOCATION_ACK_EVENT_TYPE,
+            }})
+        self._audit(principal, f"consent.{state}_enforced", "sessions",
+                    session["id"], {"from": current})
+        return state, saved, command_id
+
+    def _consent_status_body(self, principal: Principal,
+                             session: dict, state=None, record=None,
+                             command_id=None) -> dict:
+        if state is None:
+            state, record = self._session_consent_state(
+                principal.owner, session)
+        return {
+            "session_id": session["id"],
+            "session_status": session.get("status"),
+            "consent_id": (record or {}).get("id")
+            or session.get("consent_id"),
+            "consent_subject": session.get("consent_subject"),
+            "consent_status": state,
+            "active": state == "active",
+            "expired": state == "expired",
+            "revoked": state == "revoked",
+            "scopes": (record or {}).get("scopes"),
+            "expires_at": (record or {}).get("expires_at"),
+            "checked_at": _iso(_utcnow()),
+            "command_id": command_id,
+            **self._ack_fields(dict(session)),
+        }
+
+    def _consent_status(self, principal: Principal, session_id: str):
+        """GET consent-status: authoritative, read-only."""
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        session = self.store.get(principal.owner, "sessions", session_id)
+        if session is None:
+            return 404, {"error": "session not found"}
+        return 200, self._consent_status_body(principal, session)
+
+    def _consent_check(self, principal: Principal, session_id: str):
+        """POST consent-check: authoritative check + enforcement.
+
+        Expired/revoked/missing consent terminates a live session and
+        emits the ack-bound command event; active consent is a no-op.
+        """
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        session = self.store.get(principal.owner, "sessions", session_id)
+        if session is None:
+            return 404, {"error": "session not found"}
+        state, session, command_id = self._enforce_session_consent(
+            principal, session)
+        _, record = self._session_consent_state(principal.owner, session)
+        body = self._consent_status_body(
+            principal, session, state=state, record=record,
+            command_id=command_id)
+        body["enforced"] = command_id is not None
+        return 200, body
+
+    def _participant_consent(self, principal: Principal,
+                             session_id: str, payload: dict):
+        """POST participant-consent: the participant grants consent.
+
+        Authenticated either by the session-bound participant
+        credential (verifiable: hash-checked against the session) or
+        by an operator+ recording a verified grant. Creates a real
+        consent grant bound to this session and makes it the
+        session's authoritative consent. ``action: revoke`` delegates
+        to the revoke handler.
+        """
+        if str(payload.get("action") or "grant").lower() == "revoke":
+            return self._participant_consent_revoke(
+                principal, session_id, payload)
+        owner = principal.owner
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        session = self.store.get(owner, "sessions", session_id)
+        if session is None:
+            return 404, {"error": "session not found"}
+        if (session.get("status") or "created") in (
+                "completed", "terminated"):
+            return 409, {"error": "session is "
+                                  f"{session.get('status')}"}
+        subject = payload.get("subject") \
+            or payload.get("consent_subject") \
+            or session.get("consent_subject")
+        if not isinstance(subject, str) or not subject.strip() \
+                or len(subject.strip()) > 200:
+            return 400, {"error": "subject is required (max 200 chars)"}
+        if principal.is_participant \
+                and subject.strip() != session.get("consent_subject"):
+            return 403, {"error": "participant credential is bound to "
+                                  "the session consent subject"}
+        scopes = payload.get("scopes", list(CONSENT_SCOPES))
+        if not isinstance(scopes, list) or not scopes or any(
+                not isinstance(s, str) or s not in CONSENT_SCOPES
+                for s in scopes):
+            return 400, {"error": "scopes must be a non-empty subset of "
+                                  f"{list(CONSENT_SCOPES)}"}
+        scopes = list(dict.fromkeys(scopes))
+        expires_at = payload.get("expires_at")
+        if expires_at is not None:
+            parsed = _parse_datetime(expires_at)
+            if parsed is None or parsed <= _utcnow():
+                return 400, {"error": "expires_at must be a future "
+                                      "ISO-8601 datetime"}
+            expires_at = _iso(parsed)
+        now = _iso(_utcnow())
+        method = "participant_credential" if principal.is_participant \
+            else "operator_recorded"
+        consent = self.store.put(owner, "consents", {
+            "subject": subject.strip(),
+            "consent_subject": subject.strip(),
+            "scopes": scopes, "status": "active", "verified": True,
+            "granted_at": now, "expires_at": expires_at,
+            "revoked_at": None, "version": 1,
+            "source": "participant", "session_id": session_id,
+            "verification_method": method,
+        })
+        self.store.put(owner, "participant_consents", {
+            "session_id": session_id, "consent_id": consent["id"],
+            "subject": subject.strip(), "scopes": scopes,
+            "status": "active", "granted_at": now,
+            "expires_at": expires_at, "verification_method": method,
+        })
+        session = self.store.put(owner, "sessions", {
+            **session, "consent_id": consent["id"],
+            "consent_subject": subject.strip(),
+            "participant_consent_status": "granted",
+            "participant_consent_at": now,
+            "updated_at": now,
+            "version": int(session.get("version") or 1) + 1})
+        self._audit(principal, "participant_consent.granted",
+                    "consents", consent["id"],
+                    {"method": method, "scopes": ",".join(scopes)})
+        return 201, {
+            "consent_id": consent["id"], "id": consent["id"],
+            "session_id": session_id, "subject": subject.strip(),
+            "consent_subject": subject.strip(), "scopes": scopes,
+            "status": "active", "granted_at": now,
+            "expires_at": expires_at, "verification_method": method,
+            "session_status": session.get("status"),
+        }
+
+    def _participant_consent_revoke(self, principal: Principal,
+                                    session_id: str, payload: dict):
+        """POST participant-consent/revoke: verifiable revocation.
+
+        The participant credential (or operator+) revokes the
+        session's bound consent; the session terminates even if
+        another grant covers the subject, and the response carries
+        the HMAC-verifiable receipt.
+        """
+        owner = principal.owner
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        session = self.store.get(owner, "sessions", session_id)
+        if session is None:
+            return 404, {"error": "session not found"}
+        consent_id = payload.get("consent_id") \
+            or session.get("consent_id")
+        if not isinstance(consent_id, str) \
+                or not _ID_RE.match(consent_id):
+            return 404, {"error": "consent not found"}
+        consent = self.store.get(owner, "consents", consent_id)
+        if consent is None or (
+                consent.get("session_id") not in (None, session_id)
+                and session.get("consent_id") != consent_id):
+            return 404, {"error": "consent not found"}
+        status, body = self._revoke_consent(
+            principal, consent_id, payload,
+            force_session_id=session_id)
+        if status == 200:
+            session = self.store.get(owner, "sessions", session_id)
+            if session is not None:
+                self.store.put(owner, "sessions", {
+                    **session,
+                    "participant_consent_status": "revoked",
+                    "updated_at": _iso(_utcnow()),
+                    "version": int(session.get("version") or 1) + 1})
+            body = {**body, "session_id": session_id,
+                    "verification_method":
+                        "participant_credential"
+                        if principal.is_participant
+                        else "operator_recorded"}
+        return status, body
 
     def _create_session(self, principal: Principal, payload: dict):
         owner = principal.owner
@@ -1357,6 +2065,12 @@ class BackendApp:
         ttl = self.config.token_ttl_seconds
         token = self._mint(room=room, identity=identity, name=display_name,
                            metadata=metadata, ttl_seconds=ttl)
+        # Session-bound participant consent credential: returned once,
+        # only its hash is stored. Lets the participant grant/revoke
+        # consent verifiably for exactly this tenant+session.
+        participant_secret = _secrets.token_urlsafe(32)
+        participant_credential = (
+            f"pct_{owner}.{session_id}.{participant_secret}")
         record = self.store.put(owner, "sessions", {
             "id": session_id, "room": room, "identity": identity,
             "display_name": display_name, "purpose": purpose,
@@ -1369,6 +2083,16 @@ class BackendApp:
             "status": "created",
             "version": 1,
             "agent_ack_required": False,
+            "takeover_ack_required": False,
+            "control_ack_required": False,
+            "revocation_ack_required": False,
+            "pending_control_command_id": None,
+            "pending_revocation_command_id": None,
+            "participant_consent_status": "pending",
+            "participant_credential_hash": hashlib.sha256(
+                participant_secret.encode("utf-8")).hexdigest(),
+            "participant_credential_expires_at": _iso(
+                _utcnow() + timedelta(days=7)),
         })
         self._audit(principal, "session.created", "sessions",
                     session_id, {"status": "created"})
@@ -1382,9 +2106,13 @@ class BackendApp:
             "disclosure_given": False,
             "livekit_url": self.config.livekit_url,
             "participant_token": token,
+            "participant_consent_token": participant_credential,
+            "participant_consent_expires_at":
+                record["participant_credential_expires_at"],
             "expires_in_seconds": ttl,
             "disclosure": DISCLOSURE_TEXT,
             "created_at": record["created_at"],
+            **self._ack_fields(dict(record)),
         }
 
     def _transition_session(self, principal: Principal,
@@ -1414,6 +2142,19 @@ class BackendApp:
             return 409, {"error": f"cannot transition from {current} "
                                   f"to {target}",
                          "status": current}
+        # Authoritative consent check: expired/revoked consent can
+        # never (re)activate; enforcement terminates the session and
+        # persists even though this request is rejected (_commit).
+        if target == "active":
+            state, session, command_id = self._enforce_session_consent(
+                principal, session)
+            if state != "active":
+                return 409, {
+                    "error": f"consent is {state}; session terminated",
+                    "status": session.get("status"),
+                    "consent_status": state, "command_id": command_id,
+                    **self._ack_fields(dict(session)), "_commit": True}
+            current = session.get("status") or current
         # P0 disclosure invariant: never active without disclosure,
         # from consented or from paused alike.
         if target == "active" and not session.get("disclosure_given"):
@@ -1438,10 +2179,14 @@ class BackendApp:
                          payload: dict):
         """POST /v1/sessions/{id}/control — takeover/resume/emergency_stop.
 
-        Records the command event + lifecycle transition atomically.
-        acknowledged=True means backend recorded it; agent_acknowledged
-        stays False until the agent posts its ack event — never claim
-        the agent stopped before that.
+        Operator-only (security.required_role). Every command gets a
+        unique ``command_id``; the agent's ``control_ack`` must carry
+        exactly that id. ``takeover_ack_required`` is independent of
+        ``revocation_ack_required``. acknowledged=True means the
+        backend recorded it; agent_acknowledged stays False until the
+        bound ack arrives — never claim the agent stopped before
+        that. An ``idempotency_key`` replay returns the original
+        command instead of issuing a second one.
         """
         owner = principal.owner
         blocked = self._require_store()
@@ -1457,33 +2202,92 @@ class BackendApp:
                                       "terminated")}
         if action not in mapping:
             return 400, {"error": f"action must be one of {list(mapping)}"}
+        idempotency_key = payload.get("idempotency_key")
+        if idempotency_key is not None:
+            if not isinstance(idempotency_key, str) \
+                    or not idempotency_key.strip() \
+                    or len(idempotency_key) > 200:
+                return 400, {"error": "idempotency_key must be a "
+                                      "string (max 200 chars)"}
+            for existing in self.store.list(owner, "events"):
+                if existing.get("session_id") == session_id \
+                        and existing.get("idempotency_key") \
+                        == idempotency_key:
+                    if existing.get("type") != mapping[action][0]:
+                        return 409, {"error": "idempotency_key already "
+                                              "used for a different "
+                                              "command"}
+                    return 200, {
+                        "acknowledged": True, "action": action,
+                        "command_id": existing.get("command_id"),
+                        "state": session.get("status"),
+                        "status": session.get("status"),
+                        "agent_acknowledged": not session.get(
+                            "takeover_ack_required"),
+                        "session_id": session_id,
+                        "deduplicated": True,
+                        **self._ack_fields(dict(session))}
         event_type, target = mapping[action]
         current = session.get("status") or "created"
+        if action == "resume":
+            state, session, command_id = self._enforce_session_consent(
+                principal, session)
+            if state != "active":
+                return 409, {
+                    "error": f"consent is {state}; cannot resume",
+                    "status": session.get("status"),
+                    "consent_status": state, "command_id": command_id,
+                    "acknowledged": False,
+                    **self._ack_fields(dict(session)), "_commit": True}
+            current = session.get("status") or current
         if target == "active" and not session.get("disclosure_given"):
             return 409, {"error": "cannot resume before disclosure "
                                   "playback is confirmed",
                          "status": current, "acknowledged": False}
-        if current in ("completed", "terminated") and action != "emergency_stop":
+        if current in ("completed", "terminated") \
+                and action != "emergency_stop":
             return 409, {"error": f"session is {current}",
                          "status": current, "acknowledged": False}
-        self.store.put(owner, "events", {
-            "session_id": session_id, "type": event_type,
-            "payload": {"source": str(payload.get("source", "studio"))[:64]},
-            "actor_role": principal.role})
-        if target in SESSION_TRANSITIONS.get(current, frozenset()):
-            session = self.store.put(owner, "sessions", {
-                **session, "status": target,
-                "control_action": action,
-                "agent_ack_required": True,
-                "updated_at": _iso(_utcnow()),
-                "version": int(session.get("version") or 1) + 1})
-        self._audit(principal, f"control.{action}", "sessions", session_id,
+        command_id = uuid.uuid4().hex
+        event = {"session_id": session_id, "type": event_type,
+                 "command_id": command_id,
+                 "payload": {
+                     "source": str(payload.get("source", "studio"))[:64],
+                     "action": action, "command_id": command_id,
+                     "requires_agent_ack": True,
+                     "ack_event_type": CONTROL_ACK_EVENT_TYPE},
+                 "actor_role": principal.role}
+        if idempotency_key:
+            event["idempotency_key"] = idempotency_key
+        self.store.put(owner, "events", event)
+        # Control-driven status: takeover pauses from any live state,
+        # resume activates from paused, emergency_stop terminates
+        # from anywhere (incl. already terminated: the agent must
+        # still ack that it stopped).
+        new_status = current
+        if action == "takeover" and current in LIVE_SESSION_STATUSES:
+            new_status = "paused"
+        elif action == "resume" and current == "paused":
+            new_status = "active"
+        elif action == "emergency_stop" and current != "completed":
+            new_status = "terminated"
+        session = self.store.put(owner, "sessions", self._sync_ack({
+            **session, "status": new_status,
+            "control_action": action,
+            "takeover_ack_required": True,
+            "pending_control_command_id": command_id,
+            "updated_at": _iso(_utcnow()),
+            "version": int(session.get("version") or 1) + 1}))
+        self._audit(principal, f"control.{action}", "sessions",
+                    session_id,
                     {"from": current, "to": session.get("status")})
         return 200, {"acknowledged": True, "action": action,
+                     "command_id": command_id,
                      "state": session.get("status"),
                      "status": session.get("status"),
                      "agent_acknowledged": False,
-                     "session_id": session_id}
+                     "session_id": session_id,
+                     **self._ack_fields(dict(session))}
 
     def _delete_session(self, principal: Principal, session_id: str):
         """Delete a session and cascade to its events and linked notes."""
@@ -1513,10 +2317,11 @@ class BackendApp:
         if blocked:
             return blocked
         self._audit(principal, "export")
-        return 200, {
-            "exported_at": _iso(_utcnow()),
-            **{kind: self.store.list(owner, kind) for kind in _KINDS},
-        }
+        exported = {kind: self.store.list(owner, kind)
+                    for kind in _KINDS}
+        exported["sessions"] = [self._public_session(s)
+                                for s in exported["sessions"]]
+        return 200, {"exported_at": _iso(_utcnow()), **exported}
 
     def _create_event(self, principal: Principal, session_id: str,
                       payload: dict):
@@ -1533,30 +2338,108 @@ class BackendApp:
         event_payload = payload.get("payload", {})
         if not isinstance(event_payload, dict):
             return 400, {"error": "payload must be a JSON object"}
-        # P0: disclosure confirmation and revocation ack are agent-only.
+        # P0: disclosure confirmation and ack events are agent-only.
         # Owner/admin/operator/member credentials are rejected outright,
         # and nothing is recorded for a rejected attempt.
         if event_type in AGENT_ONLY_EVENT_TYPES and not principal.is_agent:
             return 403, {"error": f"{event_type} requires the agent "
                                   "credential"}
-        if event_type == CONSENT_REVOKED_EVENT_TYPE:
-            return 403, {"error": "consent_revoked is emitted by the "
-                                  "backend on revocation, not posted"}
-        record = self.store.put(owner, "events", {
+        if event_type in BACKEND_ONLY_EVENT_TYPES:
+            return 403, {"error": f"{event_type} is emitted by the "
+                                  "backend, not posted"}
+        # Server-side event idempotency: a replayed key returns the
+        # original event with no duplicate side effects; the same key
+        # with a different type/payload is a conflict.
+        idempotency_key = payload.get("idempotency_key") \
+            or payload.get("client_event_id") \
+            or event_payload.get("idempotency_key")
+        if idempotency_key is not None:
+            if not isinstance(idempotency_key, str) \
+                    or not idempotency_key.strip() \
+                    or len(idempotency_key) > 200:
+                return 400, {"error": "idempotency_key must be a "
+                                      "string (max 200 chars)"}
+        payload_hash = hashlib.sha256(json.dumps(
+            event_payload, sort_keys=True,
+            separators=(",", ":")).encode("utf-8")).hexdigest()
+        if idempotency_key:
+            for existing in self.store.list(owner, "events"):
+                if existing.get("session_id") == session_id \
+                        and existing.get("idempotency_key") \
+                        == idempotency_key:
+                    if existing.get("type") != event_type \
+                            or existing.get("payload_hash") \
+                            not in (None, payload_hash):
+                        return 409, {"error": "idempotency_key already "
+                                              "used for a different "
+                                              "event"}
+                    return 200, {
+                        "id": existing["id"],
+                        "session_id": session_id, "type": event_type,
+                        "created_at": existing["created_at"],
+                        "status": session.get("status"),
+                        "deduplicated": True,
+                        **self._ack_fields(dict(session))}
+        command_id = payload.get("command_id") \
+            or event_payload.get("command_id")
+        ack_category = None
+        if event_type in (CONTROL_ACK_EVENT_TYPE,
+                          TAKEOVER_ACK_EVENT_TYPE):
+            ack_category = "control"
+        elif event_type == CONSENT_REVOCATION_ACK_EVENT_TYPE:
+            ack_category = "revocation"
+        if ack_category is not None:
+            # Ack events are bound to the unique command they ack:
+            # missing/mismatched command_id changes and records
+            # nothing. Re-acking the last acked command is an
+            # idempotent replay.
+            if not isinstance(command_id, str) or not command_id:
+                return 400, {"error": f"{event_type} requires the "
+                                      "command_id of the pending "
+                                      "command"}
+            pending = session.get(
+                f"pending_{ack_category}_command_id")
+            last_acked = session.get(
+                f"last_{ack_category}_acked_command_id")
+            if command_id != pending:
+                if command_id == last_acked and pending is None:
+                    return 200, {
+                        "session_id": session_id, "type": event_type,
+                        "command_id": command_id,
+                        "status": session.get("status"),
+                        "acknowledged": True, "deduplicated": True,
+                        **self._ack_fields(dict(session))}
+                return 409, {"error": "command_id does not match the "
+                                      f"pending {ack_category} command",
+                             "status": session.get("status"),
+                             **self._ack_fields(dict(session))}
+        consent_state = None
+        if event_type == DISCLOSURE_EVENT_TYPE:
+            # Authoritative expiry check before activation.
+            consent_state, session, _cmd = \
+                self._enforce_session_consent(principal, session)
+        event_record = {
             "session_id": session_id, "type": event_type,
-            "payload": event_payload,
+            "payload": event_payload, "payload_hash": payload_hash,
             "actor_role": principal.role,
-        })
+        }
+        if idempotency_key:
+            event_record["idempotency_key"] = idempotency_key
+        if command_id:
+            event_record["command_id"] = command_id
+        record = self.store.put(owner, "events", event_record)
         response = {"id": record["id"], "session_id": session_id,
-                    "type": event_type, "created_at": record["created_at"]}
+                    "type": event_type,
+                    "created_at": record["created_at"]}
         if event_type == DISCLOSURE_EVENT_TYPE:
             # Agent-confirmed playback: mark given and go active from
             # created/consented, atomically with the event above. An
             # already active/paused session keeps its status; a
             # terminal session is never resurrected (event still
-            # recorded). Other event types never touch session state.
+            # recorded). Expired/revoked consent never activates.
             current = session.get("status") or "created"
-            if current not in ("completed", "terminated"):
+            if current not in ("completed", "terminated") \
+                    and consent_state == "active":
                 now = _iso(_utcnow())
                 updated = {**session, "disclosure_given": True,
                            "disclosure_confirmed_at":
@@ -1572,24 +2455,324 @@ class BackendApp:
                             {"from": current,
                              "to": session.get("status")})
             response["status"] = session.get("status")
+            response["consent_status"] = consent_state
             response["disclosure_given"] = bool(
                 session.get("disclosure_given"))
             response["disclosure_confirmed_at"] = session.get(
                 "disclosure_confirmed_at")
-        elif event_type == CONSENT_REVOCATION_ACK_EVENT_TYPE:
-            if session.get("agent_ack_required"):
-                session = self.store.put(owner, "sessions", {
-                    **session, "agent_ack_required": False,
-                    "consent_revocation_acked_at": _iso(_utcnow()),
-                    "updated_at": _iso(_utcnow()),
-                    "version": int(session.get("version") or 1) + 1})
-                self._audit(principal, "consent.revocation_ack",
-                            "sessions", session_id)
+        elif ack_category is not None:
+            now = _iso(_utcnow())
+            updated = {**session,
+                       f"pending_{ack_category}_command_id": None,
+                       f"last_{ack_category}_acked_command_id":
+                           command_id,
+                       "updated_at": now,
+                       "version": int(session.get("version") or 1) + 1}
+            if ack_category == "control":
+                updated["takeover_ack_required"] = False
+                updated["control_acked_at"] = now
+                updated["takeover_acked_at"] = now
+            else:
+                updated["revocation_ack_required"] = False
+                updated["consent_revocation_acked_at"] = now
+            session = self.store.put(
+                owner, "sessions", self._sync_ack(updated))
+            self._audit(
+                principal,
+                "consent.revocation_ack" if ack_category == "revocation"
+                else "control.ack", "sessions", session_id)
             response["status"] = session.get("status")
-            response["agent_ack_required"] = bool(
-                session.get("agent_ack_required"))
+            response["command_id"] = command_id
             response["acknowledged"] = True
+            response.update(self._ack_fields(dict(session)))
         return 201, response
+
+    # -- issued tokens / tenant config / cost ledger ----------------------
+    def _issue_token(self, principal: Principal, role: str,
+                     payload: dict):
+        """Issue a scoped, expiring operator/agent token (admin+).
+
+        Plaintext is returned once; only its SHA-256 is stored, with
+        tenant, optional session binding, scopes, expiry and
+        revocation state checked on every request. Agent tokens must
+        name a session (session/tenant-scoped by construction).
+        """
+        owner = principal.owner
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        ttl = payload.get("ttl_seconds",
+                          DEFAULT_ISSUED_TOKEN_TTL_SECONDS)
+        if isinstance(ttl, bool) or not isinstance(ttl, int) \
+                or not MIN_ISSUED_TOKEN_TTL_SECONDS <= ttl \
+                <= MAX_ISSUED_TOKEN_TTL_SECONDS:
+            return 400, {"error": "ttl_seconds must be an integer "
+                                  f"{MIN_ISSUED_TOKEN_TTL_SECONDS}.."
+                                  f"{MAX_ISSUED_TOKEN_TTL_SECONDS}"}
+        session_id = payload.get("session_id")
+        if role == AGENT_ROLE and not session_id:
+            return 400, {"error": "agent tokens must be scoped to a "
+                                  "session_id"}
+        if session_id is not None:
+            if not isinstance(session_id, str) \
+                    or self.store.get(owner, "sessions",
+                                      session_id) is None:
+                return 404, {"error": "session not found"}
+        allowed = OPERATOR_SCOPES if role == "operator" else AGENT_SCOPES
+        scopes = payload.get("scopes")
+        if scopes is None:
+            scopes = (["control", "sessions:read", "events:write",
+                       "consent:read"] if role == "operator"
+                      else list(AGENT_SCOPES))
+        if not isinstance(scopes, list) or not scopes or any(
+                s not in allowed for s in scopes):
+            return 400, {"error": f"scopes must be a non-empty subset "
+                                  f"of {list(allowed)}"}
+        scopes = list(dict.fromkeys(scopes))
+        label = payload.get("label") or ""
+        if not isinstance(label, str) or len(label) > 100:
+            return 400, {"error": "label must be a string (max 100)"}
+        token_id = uuid.uuid4().hex
+        secret = _secrets.token_urlsafe(32)
+        prefix = "opt" if role == "operator" else "agt"
+        expires_at = _iso(_utcnow() + timedelta(seconds=ttl))
+        record = self.store.put(owner, "issued_tokens", {
+            "id": token_id, "tenant": owner, "role": role,
+            "session_id": session_id, "scopes": scopes,
+            "label": label, "expires_at": expires_at,
+            "revoked_at": None,
+            "token_hash": hashlib.sha256(
+                secret.encode("utf-8")).hexdigest(),
+            "issued_by_role": principal.role,
+        })
+        self._audit(principal, f"{role}_token.issued", "issued_tokens",
+                    token_id, {"scopes": ",".join(scopes),
+                               "ttl_seconds": ttl})
+        return 201, {
+            "token": f"{prefix}_{owner}.{token_id}.{secret}",
+            "token_id": token_id, "id": token_id, "role": role,
+            "tenant": owner, "session_id": session_id,
+            "scopes": scopes, "label": label,
+            "expires_at": expires_at, "expires_in_seconds": ttl,
+            "created_at": record["created_at"],
+        }
+
+    @staticmethod
+    def _public_token(record: dict) -> dict:
+        return {k: record.get(k) for k in (
+            "id", "tenant", "role", "session_id", "scopes", "label",
+            "expires_at", "revoked_at", "created_at", "issued_by_role")}
+
+    def _list_tokens(self, principal: Principal, role: str):
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        tokens = [self._public_token(r) for r in self.store.list(
+            principal.owner, "issued_tokens") if r.get("role") == role]
+        key = "operator_tokens" if role == "operator" else "agent_tokens"
+        return 200, {key: tokens, "tokens": tokens}
+
+    def _revoke_token(self, principal: Principal, role: str,
+                      token_id: str):
+        """Revoke an issued token; effective on the next request."""
+        owner = principal.owner
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        record = self.store.get(owner, "issued_tokens", token_id)
+        if record is None or record.get("role") != role:
+            return 404, {"error": "token not found"}
+        if not record.get("revoked_at"):
+            record = self.store.put(owner, "issued_tokens", {
+                **record, "revoked_at": _iso(_utcnow())})
+            self._audit(principal, f"{role}_token.revoked",
+                        "issued_tokens", token_id)
+        return 200, {"revoked": True, **self._public_token(record),
+                     "token_id": token_id}
+
+    def _tenant_config_record(self, owner: str) -> dict:
+        config_id = hashlib.sha256(owner.encode("utf-8")).hexdigest()[:32]
+        record = self.store.get(owner, "tenant_config", config_id)
+        defaults = {
+            "id": config_id, "tenant": owner, "tenant_id": owner,
+            "display_name": "", "disclosure_text": DISCLOSURE_TEXT,
+            "retention_days": self.config.retention_days,
+            "token_ttl_seconds": self.config.token_ttl_seconds,
+            "currency": "INR", "monthly_budget_inr": None,
+            "version": 0,
+        }
+        return {**defaults, **(record or {})}
+
+    def _get_tenant_config(self, principal: Principal):
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        return 200, {"config": self._tenant_config_record(principal.owner),
+                     **self._tenant_config_record(principal.owner)}
+
+    def _put_tenant_config(self, principal: Principal, payload: dict):
+        """Per-tenant config (admin+), whitelist-validated."""
+        owner = principal.owner
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        current = self._tenant_config_record(owner)
+        updates = {}
+        if "display_name" in payload:
+            value = payload["display_name"]
+            if not isinstance(value, str) or len(value) > 100:
+                return 400, {"error": "display_name max 100 chars"}
+            updates["display_name"] = value
+        if "disclosure_text" in payload:
+            value = payload["disclosure_text"]
+            if not isinstance(value, str) or not value.strip() \
+                    or len(value) > 500:
+                return 400, {"error": "disclosure_text required "
+                                      "(max 500 chars)"}
+            updates["disclosure_text"] = value
+        for field_name, low, high in (
+                ("retention_days", 1, 365),
+                ("token_ttl_seconds", 60, MAX_TOKEN_TTL_SECONDS)):
+            if field_name in payload:
+                value = payload[field_name]
+                if isinstance(value, bool) \
+                        or not isinstance(value, int) \
+                        or not low <= value <= high:
+                    return 400, {"error": f"{field_name} must be an "
+                                          f"integer {low}..{high}"}
+                updates[field_name] = value
+        if "monthly_budget_inr" in payload:
+            value = payload["monthly_budget_inr"]
+            if value is not None and (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or value < 0 or value != value
+                    or value in (float("inf"), float("-inf"))):
+                return 400, {"error": "monthly_budget_inr must be a "
+                                      "non-negative number or null"}
+            updates["monthly_budget_inr"] = value
+        if "currency" in payload:
+            if payload["currency"] != "INR":
+                return 400, {"error": "currency must be INR"}
+            updates["currency"] = "INR"
+        unknown = set(payload) - {
+            "display_name", "disclosure_text", "retention_days",
+            "token_ttl_seconds", "monthly_budget_inr", "currency"}
+        if unknown:
+            return 400, {"error": f"unknown config fields: "
+                                  f"{sorted(unknown)}"}
+        record = self.store.put(owner, "tenant_config", {
+            **current, **updates, "tenant": owner, "tenant_id": owner,
+            "updated_at": _iso(_utcnow()),
+            "version": int(current.get("version") or 0) + 1})
+        self._audit(principal, "tenant_config.updated",
+                    "tenant_config", record["id"],
+                    {"fields": ",".join(sorted(updates))})
+        return 200, {"config": record, **record}
+
+    def _create_cost_entry(self, principal: Principal, payload: dict):
+        """Append-only per-tenant cost ledger entry (operator+).
+
+        Amounts are stored as integer paise to avoid float drift.
+        """
+        owner = principal.owner
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        if "amount_paise" in payload:
+            paise = payload["amount_paise"]
+            if isinstance(paise, bool) or not isinstance(paise, int) \
+                    or paise < 0:
+                return 400, {"error": "amount_paise must be a "
+                                      "non-negative integer"}
+        elif "amount_inr" in payload or "amount" in payload:
+            amount = payload.get("amount_inr", payload.get("amount"))
+            if isinstance(amount, bool) \
+                    or not isinstance(amount, (int, float)) \
+                    or amount < 0 or amount != amount \
+                    or amount in (float("inf"), float("-inf")):
+                return 400, {"error": "amount_inr must be a "
+                                      "non-negative number"}
+            paise = int((Decimal(str(amount)) * 100).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP))
+        else:
+            return 400, {"error": "amount_inr or amount_paise is "
+                                  "required"}
+        category = payload.get("category") or "other"
+        if not isinstance(category, str) or not category.strip() \
+                or len(category) > 64:
+            return 400, {"error": "category max 64 chars"}
+        description = payload.get("description") or ""
+        if not isinstance(description, str) or len(description) > 500:
+            return 400, {"error": "description max 500 chars"}
+        session_id = payload.get("session_id")
+        if session_id is not None and (
+                not isinstance(session_id, str)
+                or self.store.get(owner, "sessions", session_id) is None):
+            return 404, {"error": "session not found"}
+        quantity = payload.get("quantity")
+        if quantity is not None and (
+                isinstance(quantity, bool)
+                or not isinstance(quantity, (int, float))
+                or quantity < 0):
+            return 400, {"error": "quantity must be non-negative"}
+        idempotency_key = payload.get("idempotency_key")
+        if idempotency_key is not None:
+            if not isinstance(idempotency_key, str) \
+                    or len(idempotency_key) > 200:
+                return 400, {"error": "idempotency_key max 200 chars"}
+            for existing in self.store.list(owner, "cost_ledger"):
+                if existing.get("idempotency_key") == idempotency_key:
+                    return 200, {**existing, "deduplicated": True}
+        record = self.store.put(owner, "cost_ledger", {
+            "tenant": owner, "category": category.strip(),
+            "description": description, "session_id": session_id,
+            "amount_paise": paise, "amount_inr": paise / 100,
+            "currency": "INR", "quantity": quantity,
+            "unit": str(payload.get("unit") or "")[:32] or None,
+            "idempotency_key": idempotency_key,
+            "recorded_by_role": principal.role,
+        })
+        self._audit(principal, "cost_ledger.created", "cost_ledger",
+                    record["id"], {"amount_paise": paise,
+                                   "category": category.strip()})
+        return 201, record
+
+    def _list_cost_ledger(self, principal: Principal):
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        entries = self.store.list(principal.owner, "cost_ledger")
+        return 200, {"entries": entries, "cost_ledger": entries,
+                     "total_paise": sum(e.get("amount_paise") or 0
+                                        for e in entries)}
+
+    def _cost_ledger_summary(self, principal: Principal):
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        entries = self.store.list(principal.owner, "cost_ledger")
+        by_category: dict = {}
+        for entry in entries:
+            bucket = by_category.setdefault(
+                entry.get("category") or "other",
+                {"entries": 0, "total_paise": 0})
+            bucket["entries"] += 1
+            bucket["total_paise"] += entry.get("amount_paise") or 0
+        for bucket in by_category.values():
+            bucket["total_inr"] = bucket["total_paise"] / 100
+        total_paise = sum(e.get("amount_paise") or 0 for e in entries)
+        budget = self._tenant_config_record(
+            principal.owner).get("monthly_budget_inr")
+        return 200, {
+            "tenant": principal.owner, "entries": len(entries),
+            "total_paise": total_paise, "total_inr": total_paise / 100,
+            "currency": "INR", "by_category": by_category,
+            "monthly_budget_inr": budget,
+            "remaining_budget_inr": (
+                None if budget is None
+                else round(budget - total_paise / 100, 2)),
+        }
 
     def _list_events(self, owner: str, session_id: str):
         blocked = self._require_store()

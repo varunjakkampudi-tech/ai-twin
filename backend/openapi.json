@@ -214,7 +214,7 @@
         "x-agent-credential": "allowed"
       },
       "post": {
-        "summary": "Post event. disclosure_playback_confirmed and consent_revocation_ack require the agent credential; owner credentials are rejected.",
+        "summary": "Post event. disclosure_playback_confirmed and consent_revocation_ack/control_ack require the agent credential and the exact pending command_id; idempotency_key replays return the original event.",
         "x-required-role": "operator",
         "responses": {
           "201": {
@@ -225,6 +225,182 @@
           }
         },
         "x-agent-credential": "required-for-disclosure/ack",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/control": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Takeover/resume/emergency_stop (operator-only). Returns a unique command_id; the agent must ack with control_ack carrying that exact id. takeover_ack_required is independent of revocation_ack_required.",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/consent-status": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "get": {
+        "summary": "Authoritative session consent state (active/expired/revoked), read-only",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "x-agent-credential": "allowed"
+      }
+    },
+    "/v1/sessions/{id}/consent-check": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Authoritative consent check with enforcement: expired/revoked consent terminates a live session and emits an ack-bound command event",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "x-agent-credential": "allowed",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/participant-consent": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Participant grants consent for this session (session-bound participant credential or operator+ recording a verified grant)",
+        "x-required-role": "operator",
+        "responses": {
+          "201": {
+            "description": "Granted"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/participant-consent/revoke": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Participant revokes consent; terminates the session, returns an HMAC-verifiable receipt",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
         "requestBody": {
           "required": true,
           "content": {
@@ -303,6 +479,358 @@
       "delete": {
         "summary": "Revoke consent; terminates linked live sessions (unless another active grant covers the subject) and emits consent_revoked events requiring agent ack",
         "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/consents/{id}/revoke": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Revoke consent (POST form of DELETE)",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/consents/{id}/revocation": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "get": {
+        "summary": "Verifiable revocation receipt",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/consents/{id}/revocation/verify": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Verify a revocation receipt proof",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/operator-tokens": {
+      "post": {
+        "summary": "Issue a scoped, expiring operator token (plaintext once; hash-only store)",
+        "x-required-role": "admin",
+        "responses": {
+          "201": {
+            "description": "Issued"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "List issued operator tokens (no secrets)",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/operator-tokens/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "delete": {
+        "summary": "Revoke an issued operator token",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/agent-tokens": {
+      "post": {
+        "summary": "Issue a session/tenant-scoped, expiring agent token (session_id required)",
+        "x-required-role": "admin",
+        "responses": {
+          "201": {
+            "description": "Issued"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "List issued agent tokens (no secrets)",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/agent-tokens/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "delete": {
+        "summary": "Revoke an issued agent token",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/tenant/config": {
+      "get": {
+        "summary": "Per-tenant config",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      },
+      "put": {
+        "summary": "Update per-tenant config",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Update per-tenant config (CORS-friendly)",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/cost-ledger": {
+      "post": {
+        "summary": "Append a per-tenant cost ledger entry (integer paise)",
+        "x-required-role": "operator",
+        "responses": {
+          "201": {
+            "description": "Recorded"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "List cost ledger entries",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/cost-ledger/summary": {
+      "get": {
+        "summary": "Cost ledger totals by category + budget",
+        "x-required-role": "admin",
         "responses": {
           "200": {
             "description": "OK"

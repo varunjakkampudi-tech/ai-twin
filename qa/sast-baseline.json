@@ -1,0 +1,11 @@
+{
+  "agent/scripts/provider_smoke.py:S310": 2,
+  "agent/scripts/smoke_test.py:S110": 1,
+  "agent/src/backend_sync.py:S110": 1,
+  "agent/src/backend_sync.py:S310": 1,
+  "backend/app.py:S110": 2,
+  "backend/app.py:S112": 2,
+  "ops/_ops_common.py:S310": 2,
+  "ops/health_check.py:S110": 1,
+  "ops/health_check.py:S310": 2
+}

@@ -37,10 +37,24 @@
   <span>Every output is labelled AI-generated. Consent is revocable.</span>
   <span>Local studio preview unless a backend is connected in Settings — meetings still need the agent / OBS bridge.</span>
 </footer>
+<aside id="takeover-panel" class="takeover-panel" aria-label="Session control" hidden>
+  <div class="takeover-panel-head">
+    <strong id="takeover-panel-title">Session control</strong>
+    <span class="pill" id="takeover-panel-phase">Not started</span>
+  </div>
+  <p class="takeover-panel-detail" id="takeover-panel-detail" role="status" aria-live="polite"></p>
+  <div class="takeover-panel-actions">
+    <button class="btn small gold" type="button" id="panel-takeover">Human takeover</button>
+    <button class="btn small ghost" type="button" id="panel-resume">Resume twin</button>
+    <button class="btn small danger" type="button" id="panel-emergency">Emergency stop</button>
+    <a class="btn small ghost" href="#/live" id="panel-open-live">Open live preview</a>
+  </div>
+</aside>
 <div id="toast" role="status" aria-live="polite"></div>
 <script src="assets/lib.js"></script>
 <script src="assets/content.js"></script>
 <script src="assets/control.js"></script>
+<script src="assets/live-status.js"></script>
 <script src="assets/import-validate.js"></script>
 <script src="assets/app.js"></script>
 </body>
