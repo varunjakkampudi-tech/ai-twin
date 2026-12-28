@@ -121,10 +121,10 @@ class TakeoverAuthorisationTests(unittest.TestCase):
 class MeetingLinkHostTests(unittest.TestCase):
     def test_lookalike_hosts_rejected(self):
         for url in (
-                "https://evil.example/meet.google.com/urg-nwyp-uez",
-                "https://meet.google.com.evil.example/urg-nwyp-uez",
+                "https://evil.example/meet.google.com/abc-defg-hij",
+                "https://meet.google.com.evil.example/abc-defg-hij",
                 "https://zoom.us.evil.example/j/12345678901",
-                "http://meet.google.com/urg-nwyp-uez"):
+                "http://meet.google.com/abc-defg-hij"):
             self.assertFalse(parse_meeting_link(url).valid, url)
 
     def test_real_links_and_passcode_redaction(self):

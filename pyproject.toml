@@ -1,0 +1,20 @@
+# Root tooling config only (lint/typecheck for the quality-owned Python:
+# scripts/ and qa/). The agent package keeps its own agent/pyproject.toml;
+# backend/ and ops/ adopt these tools in their own streams so CI never
+# goes red on code this config was not written for. Pinned tool versions
+# live in .github/workflows/ci.yml (isolated venv, like pip-audit).
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "EXE"]
+
+[tool.mypy]
+python_version = "3.12"
+# scripts/qa are small dependency-free tools; strictness is ratcheted
+# here rather than imposed on backend/agent code from this config.
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true

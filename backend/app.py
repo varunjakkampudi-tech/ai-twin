@@ -36,6 +36,22 @@ Security properties
   record covering both the ``meeting`` and ``notes`` scopes for the named
   consent subject; disclosure starts unconfirmed and is only marked given
   when a ``disclosure_playback_confirmed`` event arrives.
+- Disclosure invariant (audit 2026-12-28, P0): a session can never be
+  ``active`` without ``disclosure_given`` — enforced on transitions and
+  at the store write boundary — and disclosure confirmation (plus
+  consent-revocation acknowledgement) requires the separate agent
+  credential (``BACKEND_AGENT_TOKEN`` / ``BACKEND_AGENT_TOKENS_JSON`` or
+  an HMAC signature keyed by ``BACKEND_AGENT_SECRETS_JSON``). Owner,
+  admin, operator and member credentials are rejected for it. Consent
+  revocation terminates linked live sessions (unless another active
+  grant covers the subject) and emits a ``consent_revoked`` event the
+  agent must acknowledge. RBAC roles owner > admin > operator > member
+  (``BACKEND_PRINCIPALS_JSON``; legacy tokens are owner), metrics /
+  audit / export are admin-only, every mutation is one transaction
+  (rollback on error) recorded in a tamper-evident HMAC-chained audit
+  trail, and the OpenAPI spec is served at ``GET /v1/openapi.json``
+  (also ``backend/openapi.json``). See ``security.py``/``audit.py``/
+  ``openapi.py``.
 - Request bodies capped (64 KiB) with framing validated *before* any body
   read (invalid/negative ``Content-Length`` 400, oversized 413, chunked
   411), a socket timeout on every connection, simple per-owner
@@ -58,11 +74,25 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
+
+try:  # package import (backend.app) and direct-module import both work
+    from .audit import AuditTrail
+    from .openapi import build_openapi_spec
+    from .security import (AGENT_ROLE, ROLES, SECURITY_HEADERS, Principal,
+                           agent_can, required_role,
+                           sign_agent_request, verify_agent_signature)
+except ImportError:  # pragma: no cover
+    from audit import AuditTrail
+    from openapi import build_openapi_spec
+    from security import (AGENT_ROLE, ROLES, SECURITY_HEADERS, Principal,
+                          agent_can, required_role,
+                          sign_agent_request, verify_agent_signature)
 
 MAX_BODY_BYTES = 64 * 1024
 MAX_TEXT_CHARS = 20_000
@@ -94,6 +124,14 @@ SESSION_TRANSITIONS = {
     "terminated": frozenset(),
 }
 DISCLOSURE_EVENT_TYPE = "disclosure_playback_confirmed"
+CONSENT_REVOKED_EVENT_TYPE = "consent_revoked"
+CONSENT_REVOCATION_ACK_EVENT_TYPE = "consent_revocation_ack"
+# Event types only the agent credential may post (never owner/RBAC roles).
+AGENT_ONLY_EVENT_TYPES = frozenset(
+    {DISCLOSURE_EVENT_TYPE, CONSENT_REVOCATION_ACK_EVENT_TYPE})
+# Session states a consent revocation terminates.
+LIVE_SESSION_STATUSES = frozenset(
+    {"created", "consented", "active", "paused"})
 DEFAULT_CORS_ORIGINS = ("http://localhost:4173", "http://127.0.0.1:4173")
 CORS_ALLOW_METHODS = ("GET", "POST", "DELETE", "OPTIONS")
 CORS_ALLOW_HEADERS = ("Authorization", "Content-Type")
@@ -101,6 +139,15 @@ CORS_ALLOW_HEADERS = ("Authorization", "Content-Type")
 
 class ConfigError(RuntimeError):
     pass
+
+
+class _RollbackRequest(Exception):
+    """Internal: abort the write transaction, return this response."""
+
+    def __init__(self, status, result):
+        super().__init__(status)
+        self.status = status
+        self.result = result
 
 
 def normalize_origin(value) -> str | None:
@@ -211,7 +258,8 @@ def route_template(raw_path: str) -> str:
                 return f"/v1/{resource}"
             if len(parts) == 3:
                 return f"/v1/{resource}/{{id}}"
-        elif resource in ("export", "metrics", "brief", "prebrief",
+        elif resource in ("export", "metrics", "audit", "openapi.json",
+                          "brief", "prebrief",
                           "meeting-link") and len(parts) == 2:
             return f"/v1/{resource}"
         elif resource == "memory" and parts[2:] == ["search"]:
@@ -281,9 +329,61 @@ class BackendConfig:
     # Exact origins allowed cross-origin browser access (studio). Empty
     # tuple disables CORS; never a wildcard.
     cors_origins: tuple = DEFAULT_CORS_ORIGINS
+    # RBAC principals: token -> {"owner": id, "role": owner|admin|
+    # operator|member} (or (owner, role) tuple). Legacy ``tokens``
+    # entries are owner-role principals for the same owner scope.
+    principals: dict = field(default_factory=dict, repr=False)
+    # Separate agent service credential: token -> owner_id. Must never
+    # reuse an owner/RBAC token (enforced below) — disclosure
+    # confirmation must not be forgeable with the owner credential.
+    agent_tokens: dict = field(default_factory=dict, repr=False)
+    # owner_id -> HMAC signing secret for signed agent requests.
+    agent_secrets: dict = field(default_factory=dict, repr=False)
 
     def __post_init__(self):
         self.cors_origins = parse_cors_origins(self.cors_origins)
+        normalized = {}
+        for token, spec in (self.principals or {}).items():
+            if isinstance(spec, dict):
+                owner, role = spec.get("owner"), spec.get("role")
+            elif isinstance(spec, (tuple, list)) and len(spec) == 2:
+                owner, role = spec
+            else:
+                raise ConfigError(
+                    "principals values must be {owner, role} or "
+                    "(owner, role)")
+            if not isinstance(token, str) or not token:
+                raise ConfigError("principal token must be a non-empty string")
+            if not isinstance(owner, str) or not _OWNER_RE.match(owner):
+                raise ConfigError(f"invalid principal owner id: {owner!r}")
+            if role not in ROLES:
+                raise ConfigError(
+                    f"invalid principal role: {role!r} (one of {ROLES})")
+            normalized[token] = {"owner": owner, "role": role}
+        self.principals = normalized
+        for token, owner in (self.agent_tokens or {}).items():
+            if not isinstance(token, str) or not token:
+                raise ConfigError("agent token must be a non-empty string")
+            if not isinstance(owner, str) or not _OWNER_RE.match(owner):
+                raise ConfigError(f"invalid agent owner id: {owner!r}")
+        for owner, secret in (self.agent_secrets or {}).items():
+            if not _OWNER_RE.match(str(owner)) \
+                    or not isinstance(secret, str) or len(secret) < 16:
+                raise ConfigError(
+                    "agent_secrets must map owner id -> secret "
+                    "(>= 16 chars)")
+        if set(self.tokens) & set(self.principals):
+            raise ConfigError(
+                "a token cannot be both a legacy owner token and an "
+                "RBAC principal token")
+        human_tokens = set(self.tokens) | set(self.principals)
+        if human_tokens & set(self.agent_tokens or {}):
+            raise ConfigError(
+                "agent token must be separate from owner/RBAC tokens")
+        if human_tokens & set((self.agent_secrets or {}).values()):
+            raise ConfigError(
+                "agent signing secret must be separate from "
+                "owner/RBAC tokens")
         # Clamp even for direct construction (env path already does).
         self.token_ttl_seconds = max(
             60, min(int(self.token_ttl_seconds), MAX_TOKEN_TTL_SECONDS))
@@ -317,6 +417,50 @@ class BackendConfig:
                 raise ConfigError("invalid BACKEND_OWNER_ID")
             tokens.setdefault(single, owner)
 
+        def _json_map(name):
+            raw = (env.get(name) or "").strip()
+            if not raw:
+                return {}
+            try:
+                parsed = json.loads(raw)
+            except ValueError as exc:
+                raise ConfigError(f"{name} must be a JSON object") from exc
+            if not isinstance(parsed, dict) or not parsed:
+                raise ConfigError(f"{name} must be a non-empty JSON object")
+            return parsed
+
+        principals = {}
+        for token, spec in _json_map("BACKEND_PRINCIPALS_JSON").items():
+            if len(token) < 16:
+                raise ConfigError(
+                    "each principal token must be at least 16 characters")
+            principals[token] = spec  # shape/role validated in __post_init__
+        agent_tokens = {}
+        for token, owner in _json_map("BACKEND_AGENT_TOKENS_JSON").items():
+            if len(token) < 16:
+                raise ConfigError(
+                    "each agent token must be at least 16 characters")
+            agent_tokens[token] = owner
+        agent_single = (env.get("BACKEND_AGENT_TOKEN") or "").strip()
+        if agent_single:
+            if len(agent_single) < 16:
+                raise ConfigError(
+                    "BACKEND_AGENT_TOKEN must be at least 16 characters")
+            agent_owner = (env.get("BACKEND_AGENT_OWNER_ID")
+                           or env.get("BACKEND_OWNER_ID")
+                           or "owner").strip()
+            if not _OWNER_RE.match(agent_owner):
+                raise ConfigError("invalid BACKEND_AGENT_OWNER_ID")
+            agent_tokens.setdefault(agent_single, agent_owner)
+        agent_secrets = dict(_json_map("BACKEND_AGENT_SECRETS_JSON"))
+        signing_secret = (env.get("BACKEND_AGENT_SIGNING_SECRET")
+                          or "").strip()
+        if signing_secret:
+            secret_owner = (env.get("BACKEND_AGENT_OWNER_ID")
+                            or env.get("BACKEND_OWNER_ID")
+                            or "owner").strip()
+            agent_secrets.setdefault(secret_owner, signing_secret)
+
         raw_key = (env.get("BACKEND_ENCRYPTION_KEY")
                    or env.get("NOTES_ENCRYPTION_KEY") or "").strip()
         def _env_int(name, default):
@@ -345,7 +489,15 @@ class BackendConfig:
             cors_origins=parse_cors_origins(
                 env["BACKEND_CORS_ORIGINS"]
                 if "BACKEND_CORS_ORIGINS" in env else None),
+            principals=principals,
+            agent_tokens=agent_tokens,
+            agent_secrets=agent_secrets,
         )
+
+    @property
+    def auth_configured(self) -> bool:
+        return bool(self.tokens or self.principals or self.agent_tokens
+                    or self.agent_secrets)
 
     @property
     def livekit_configured(self) -> bool:
@@ -383,7 +535,71 @@ class EncryptedStore:
     def __init__(self, data_dir: Path, key: bytes):
         self.data_dir = Path(data_dir)
         self._key = key
-        self._lock = threading.Lock()
+        # RLock: a whole request (read-modify-write) runs under it, so
+        # transitions are atomic compare-and-swap, not check-then-act
+        # races between threads. Single-process only (documented).
+        self._lock = threading.RLock()
+        self._tx_depth = 0
+        self._tx_undo: dict = {}  # path -> prior bytes | None (absent)
+
+    @contextmanager
+    def locked(self):
+        """Hold the store lock for a consistent multi-record snapshot."""
+        with self._lock:
+            yield
+
+    @contextmanager
+    def transaction(self):
+        """All-or-nothing multi-record write.
+
+        The first write/delete of each record inside the transaction
+        snapshots its prior bytes; on any exception the outermost
+        transaction restores every touched record (or removes newly
+        created ones) before re-raising. Nested transactions join the
+        outer one. Single-record writes outside a transaction remain
+        atomic via write-then-rename.
+        """
+        with self._lock:
+            outermost = self._tx_depth == 0
+            if outermost:
+                self._tx_undo = {}
+            self._tx_depth += 1
+            try:
+                yield self
+            except BaseException:
+                self._tx_depth -= 1
+                if outermost:
+                    self._rollback()
+                raise
+            else:
+                self._tx_depth -= 1
+                if outermost:
+                    self._tx_undo = {}
+
+    def _rollback(self):
+        for path, prior in reversed(list(self._tx_undo.items())):
+            try:
+                if prior is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    tmp = path.with_name(
+                        f".rollback.{uuid.uuid4().hex}.tmp")
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT
+                                 | os.O_EXCL, 0o600)
+                    try:
+                        os.write(fd, prior)
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    os.replace(tmp, path)
+            except OSError:
+                pass  # best effort; original exception still propagates
+        self._tx_undo = {}
+
+    def _snapshot_for_undo(self, path: Path):
+        if self._tx_depth > 0 and path not in self._tx_undo:
+            self._tx_undo[path] = (path.read_bytes()
+                                   if path.is_file() else None)
 
     def _owner_dir(self, owner: str) -> Path:
         digest = hashlib.sha256(owner.encode("utf-8")).hexdigest()
@@ -399,6 +615,20 @@ class EncryptedStore:
 
     def put(self, owner: str, kind: str, record: dict) -> dict:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        # Disclosure invariant at the write boundary (P0): no writer,
+        # present or future, can persist an active session without
+        # disclosure, or un-give a disclosure already recorded.
+        if kind == "sessions":
+            if record.get("status") == "active" \
+                    and not record.get("disclosure_given"):
+                raise ValueError(
+                    "session cannot be active without disclosure_given")
+            existing_id = record.get("id")
+            if existing_id and not record.get("disclosure_given"):
+                existing = self.get(owner, kind, existing_id)
+                if existing and existing.get("disclosure_given"):
+                    raise ValueError(
+                        "disclosure_given cannot be unset once given")
         record_id = record.get("id") or uuid.uuid4().hex
         record = {**record, "id": record_id,
                   "created_at": record.get("created_at") or _iso(_utcnow())}
@@ -414,6 +644,7 @@ class EncryptedStore:
         }
         path = self._path(owner, kind, record_id)
         with self._lock:
+            self._snapshot_for_undo(path)
             path.parent.mkdir(parents=True, exist_ok=True)
             for directory in (self.data_dir, self._owner_dir(owner), path.parent):
                 try:
@@ -438,6 +669,15 @@ class EncryptedStore:
                 except OSError:
                     pass
                 raise
+            # fsync the directory so the rename itself is durable.
+            try:
+                dir_fd = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
         return record
 
     def get(self, owner: str, kind: str, record_id: str) -> dict | None:
@@ -488,13 +728,19 @@ class EncryptedStore:
         directory = self._owner_dir(owner) / kind
         if not directory.is_dir():
             return []
-        records = []
+        dated = []
         for path in sorted(directory.glob("*.json.enc")):
             record = self.get(owner, kind, path.name.split(".")[0])
             if record is not None:
-                records.append(record)
-        records.sort(key=lambda r: r.get("created_at", ""))
-        return records
+                # created_at is second-resolution; file mtime breaks
+                # ties so same-second events keep insertion order.
+                try:
+                    mtime = path.stat().st_mtime_ns
+                except OSError:
+                    mtime = 0
+                dated.append((record.get("created_at", ""), mtime, record))
+        dated.sort(key=lambda item: (item[0], item[1]))
+        return [record for _created, _mtime, record in dated]
 
     def delete(self, owner: str, kind: str, record_id: str) -> bool:
         if not _ID_RE.match(record_id or ""):
@@ -502,6 +748,7 @@ class EncryptedStore:
         path = self._path(owner, kind, record_id)
         with self._lock:
             if path.is_file():
+                self._snapshot_for_undo(path)
                 path.unlink()
                 return True
         return False
@@ -536,6 +783,8 @@ class BackendApp:
     def __init__(self, config: BackendConfig, token_minter=None):
         self.config = config
         self.store = (EncryptedStore(config.data_dir, config.encryption_key)
+                      if config.encryption_key else None)
+        self.audit = (AuditTrail(config.data_dir, config.encryption_key)
                       if config.encryption_key else None)
         if token_minter is not None:
             self._mint = token_minter
@@ -622,28 +871,45 @@ class BackendApp:
         return 204, self.cors_headers(origin)
 
     # -- auth / guards -----------------------------------------------------
-    def _authenticate(self, headers: dict) -> str | None:
+    def _authenticate(self, headers: dict, *, method: str = "",
+                      path: str = "", body: bytes = b"") -> Principal | None:
+        """Resolve the caller to a Principal, or None (401).
+
+        Human bearer tokens: legacy ``tokens`` -> owner role,
+        ``principals`` -> explicit RBAC role. Agent credential: its own
+        bearer token, or an HMAC signature (X-Agent-Signature /
+        X-Agent-Timestamp). All comparisons run without early exit.
+        """
         header = headers.get("authorization") or headers.get("Authorization") or ""
         if isinstance(header, bytes):  # raw-socket callers; http.server
             header = header.decode("latin-1")  # already decodes this way
-        if not isinstance(header, str):
-            return None
-        scheme, _, presented = header.strip().partition(" ")
-        if scheme.lower() != "bearer":
-            return None
-        presented = presented.strip()
-        if not presented:
-            return None
-        # Compare as bytes: hmac.compare_digest(str, str) raises TypeError
-        # on non-ASCII input, which must be a plain 401, never a crash.
-        presented_bytes = presented.encode("utf-8", "surrogatepass")
-        owner = None
-        for token, token_owner in self.config.tokens.items():
-            if hmac.compare_digest(presented_bytes,
-                                   str(token).encode("utf-8")):
-                owner = token_owner  # no early exit: timing must not
-                # reveal which configured token matched
-        return owner
+        principal = None
+        if isinstance(header, str):
+            scheme, _, presented = header.strip().partition(" ")
+            presented = presented.strip()
+            if scheme.lower() == "bearer" and presented:
+                # Compare as bytes: compare_digest(str, str) raises
+                # TypeError on non-ASCII, which must be a plain 401.
+                presented_bytes = presented.encode("utf-8", "surrogatepass")
+                for token, token_owner in self.config.tokens.items():
+                    if hmac.compare_digest(presented_bytes,
+                                           str(token).encode("utf-8")):
+                        principal = Principal(token_owner, "owner")
+                for token, spec in self.config.principals.items():
+                    if hmac.compare_digest(presented_bytes,
+                                           str(token).encode("utf-8")):
+                        principal = Principal(spec["owner"], spec["role"])
+                for token, token_owner in self.config.agent_tokens.items():
+                    if hmac.compare_digest(presented_bytes,
+                                           str(token).encode("utf-8")):
+                        principal = Principal(token_owner, AGENT_ROLE)
+        if principal is None and self.config.agent_secrets:
+            signed_owner = verify_agent_signature(
+                self.config.agent_secrets, headers, method=method,
+                path=path, body=body)
+            if signed_owner is not None:
+                principal = Principal(signed_owner, AGENT_ROLE)
+        return principal
 
     def _rate_limited(self, owner: str) -> bool:
         limit = self.config.rate_limit_per_minute
@@ -671,16 +937,20 @@ class BackendApp:
             return 200, {
                 "status": "ok",
                 "service": "ai-twin-backend",
-                "auth_configured": bool(self.config.tokens),
+                "auth_configured": self.config.auth_configured,
+                "agent_credential_configured": bool(
+                    self.config.agent_tokens or self.config.agent_secrets),
                 "storage_configured": self.store is not None,
                 "livekit_configured": self._mint is not None,
             }
-        if not self.config.tokens:
+        if not self.config.auth_configured:
             return 503, {"error": "backend auth is not configured"}
-        owner = self._authenticate(headers)
-        if owner is None:
+        principal = self._authenticate(headers, method=method, path=path,
+                                       body=body)
+        if principal is None:
             return 401, {"error": "unauthorized"}
-        if self._rate_limited(owner):
+        owner = principal.owner
+        if self._rate_limited(f"{owner}:{principal.role}"):
             return 429, {"error": "rate limit exceeded"}
         if len(body) > MAX_BODY_BYTES:
             return 413, {"error": "request body too large"}
@@ -695,53 +965,126 @@ class BackendApp:
 
         parts = [p for p in path.split("/") if p]
         try:
-            return self._route(method, parts, owner, payload)
+            return self._dispatch(method, parts, principal, payload)
         except ValueError as exc:
             return 400, {"error": str(exc)}
+        except Exception:
+            # Never leak internals or crash the handler thread; the
+            # write transaction has already rolled back.
+            log_structured("internal_error", method=method,
+                           path=raw_path, status=500)
+            return 500, {"error": "internal error"}
+
+    def _audit(self, principal: Principal, action: str, kind: str = "",
+               record_id: str = "", details: dict | None = None):
+        if self.audit is not None:
+            self.audit.append(principal.owner, actor_role=principal.role,
+                              action=action, resource_kind=kind,
+                              resource_id=record_id, details=details)
+
+    def _dispatch(self, method, parts, principal, payload):
+        """RBAC/agent gate, then route inside the store lock.
+
+        Mutations run in one transaction: any error status or exception
+        rolls back every record write and audit entry of the request,
+        so multi-record changes (disclosure+activation, consent
+        revocation+session termination+event) are all-or-nothing and
+        transitions are atomic under concurrency.
+        """
+        if principal.is_agent:
+            if not agent_can(method, parts):
+                return 403, {"error": "agent credential cannot access "
+                                      "this resource"}
+        else:
+            minimum = required_role(method, parts)
+            if minimum is not None and not principal.has_role(minimum):
+                return 403, {"error": f"requires {minimum} role or above",
+                             "role": principal.role}
+        if self.store is None:
+            return self._route(method, parts, principal, payload)
+        if method == "GET":
+            with self.store.locked():
+                return self._route(method, parts, principal, payload)
+        checkpoint = self.audit.checkpoint(principal.owner) \
+            if self.audit is not None else None
+        try:
+            with self.store.transaction():
+                status, result = self._route(method, parts, principal,
+                                             payload)
+                if status >= 400:
+                    raise _RollbackRequest(status, result)
+                return status, result
+        except _RollbackRequest as rollback:
+            if self.audit is not None:
+                self.audit.rollback(principal.owner, checkpoint)
+            return rollback.status, rollback.result
+        except BaseException:
+            if self.audit is not None:
+                self.audit.rollback(principal.owner, checkpoint)
+            raise
 
     def _require_store(self):
         if self.store is None:
             return 503, {"error": "encrypted storage is not configured"}
         return None
 
-    def _route(self, method: str, parts: list, owner: str, payload: dict):
+    def _route(self, method: str, parts: list, principal: Principal,
+               payload: dict):
         if parts[:1] != ["v1"] or len(parts) < 2:
             return 404, {"error": "not found"}
+        owner = principal.owner
         resource = parts[1]
+
+        if resource == "openapi.json" and len(parts) == 2:
+            if method != "GET":
+                return 405, {"error": "method not allowed"}
+            return 200, build_openapi_spec()
+
+        if resource == "audit" and len(parts) == 2:
+            if method != "GET":
+                return 405, {"error": "method not allowed"}
+            blocked = self._require_store()
+            if blocked:
+                return blocked
+            return 200, {"entries": self.audit.entries(owner),
+                         "chain_valid": self.audit.verify(owner)}
 
         if resource == "sessions":
             if len(parts) == 2 and method == "POST":
-                return self._create_session(owner, payload)
+                return self._create_session(principal, payload)
             if len(parts) == 2 and method == "GET":
                 return self._list(owner, "sessions")
             if len(parts) == 3 and method == "GET":
                 return self._get(owner, "sessions", parts[2])
             if len(parts) == 3 and method == "DELETE":
-                return self._delete_session(owner, parts[2])
+                return self._delete_session(principal, parts[2])
             if len(parts) == 4 and parts[3] == "events" and method == "POST":
-                return self._create_event(owner, parts[2], payload)
+                return self._create_event(principal, parts[2], payload)
             if len(parts) == 4 and parts[3] == "events" and method == "GET":
                 return self._list_events(owner, parts[2])
             if len(parts) == 4 and parts[3] == "transition" \
                     and method == "POST":
-                return self._transition_session(owner, parts[2], payload)
+                return self._transition_session(principal, parts[2], payload)
+            if len(parts) == 4 and parts[3] == "control" \
+                    and method == "POST":
+                return self._control_session(principal, parts[2], payload)
             return 405, {"error": "method not allowed"}
 
         if resource == "consents":
             if len(parts) == 2 and method == "POST":
-                return self._create_consent(owner, payload)
+                return self._create_consent(principal, payload)
             if len(parts) == 2 and method == "GET":
                 return self._list(owner, "consents")
             if len(parts) == 3 and method == "GET":
                 return self._get(owner, "consents", parts[2])
             if len(parts) == 3 and method == "DELETE":
-                return self._revoke_consent(owner, parts[2])
+                return self._revoke_consent(principal, parts[2])
             return 405, {"error": "method not allowed"}
 
         if resource == "export" and len(parts) == 2:
             if method != "GET":
                 return 405, {"error": "method not allowed"}
-            return self._export(owner)
+            return self._export(principal)
 
         if resource == "metrics" and len(parts) == 2:
             if method != "GET":
@@ -767,13 +1110,13 @@ class BackendApp:
 
         if resource in ("notes", "knowledge"):
             if len(parts) == 2 and method == "POST":
-                return self._create_text(owner, resource, payload)
+                return self._create_text(principal, resource, payload)
             if len(parts) == 2 and method == "GET":
                 return self._list(owner, resource)
             if len(parts) == 3 and method == "GET":
                 return self._get(owner, resource, parts[2])
             if len(parts) == 3 and method == "DELETE":
-                return self._delete(owner, resource, parts[2])
+                return self._delete(principal, resource, parts[2])
             return 405, {"error": "method not allowed"}
 
         if resource == "retention" and parts[2:] == ["cleanup"] and method == "POST":
@@ -784,12 +1127,17 @@ class BackendApp:
             if isinstance(days, bool) or not isinstance(days, int) \
                     or not 1 <= days <= 365:
                 return 400, {"error": "retention_days must be an integer 1..365"}
-            return 200, self.store.cleanup_expired(owner, days)
+            result = self.store.cleanup_expired(owner, days)
+            self._audit(principal, "retention.cleanup",
+                        details={"deleted_total": result["total"],
+                                 "retention_days": days})
+            return 200, result
 
         return 404, {"error": "not found"}
 
     # -- handlers ----------------------------------------------------------
-    def _create_consent(self, owner: str, payload: dict):
+    def _create_consent(self, principal: Principal, payload: dict):
+        owner = principal.owner
         """Record a verified consent grant for a subject.
 
         Owner-authenticated (the route already required a bearer token):
@@ -839,28 +1187,84 @@ class BackendApp:
             "granted_at": now,
             "expires_at": expires_at,
             "revoked_at": None,
+            "version": 1,
         })
+        self._audit(principal, "consent.created", "consents",
+                    record["id"], {"scopes": ",".join(scopes)})
         # consent_id alias so studio code can pass it straight back to
         # POST /v1/sessions without renaming fields.
         return 201, {**record, "consent_id": record["id"]}
 
-    def _revoke_consent(self, owner: str, consent_id: str):
+    def _revoke_consent(self, principal: Principal, consent_id: str):
+        """Unified revocation (P0), one transaction.
+
+        Revoking a grant terminates every linked live session
+        (created/consented/active/paused) unless another active,
+        unexpired grant still covers the subject with meeting+notes.
+        Each terminated session gets a ``consent_revoked`` event with
+        ``requires_agent_ack`` and ``agent_ack_required`` set on the
+        session; only the agent credential can post the
+        ``consent_revocation_ack`` that clears it. Re-revoke is
+        idempotent and emits no duplicate events.
+        """
+        owner = principal.owner
         blocked = self._require_store()
         if blocked:
             return blocked
         record = self.store.get(owner, "consents", consent_id)
         if record is None:
             return 404, {"error": "not found"}
-        if record.get("status") != "revoked":  # idempotent re-revoke
-            record = {**record, "status": "revoked",
-                      "revoked_at": _iso(_utcnow())}
-            record = self.store.put(owner, "consents", record)
+        affected = []
+        if record.get("status") != "revoked":
+            now = _iso(_utcnow())
+            record = self.store.put(owner, "consents", {
+                **record, "status": "revoked", "revoked_at": now,
+                "version": int(record.get("version") or 1) + 1})
+            subject = record.get("subject")
+            still_covered = self._active_consent(owner, subject) is not None
+            if not still_covered:
+                for session in self.store.list(owner, "sessions"):
+                    linked = session.get("consent_id") == consent_id or (
+                        not session.get("consent_id")
+                        and session.get("consent_subject") == subject)
+                    current = session.get("status") or "created"
+                    if not linked or current not in LIVE_SESSION_STATUSES:
+                        continue
+                    updated = {**session, "status": "terminated",
+                               "termination_reason": "consent_revoked",
+                               "consent_revoked_at": now,
+                               "agent_ack_required": True,
+                               "updated_at": now,
+                               "version": int(session.get("version")
+                                              or 1) + 1}
+                    self.store.put(owner, "sessions", updated)
+                    self.store.put(owner, "events", {
+                        "session_id": session["id"],
+                        "type": CONSENT_REVOKED_EVENT_TYPE,
+                        "payload": {
+                            "consent_id": consent_id,
+                            "consent_subject": subject,
+                            "previous_status": current,
+                            "action": "terminated",
+                            "requires_agent_ack": True,
+                            "ack_event_type":
+                                CONSENT_REVOCATION_ACK_EVENT_TYPE,
+                        }})
+                    affected.append({"session_id": session["id"],
+                                     "previous_status": current,
+                                     "status": "terminated"})
+            self._audit(principal, "consent.revoked", "consents",
+                        consent_id,
+                        {"sessions_terminated": len(affected),
+                         "still_covered": still_covered})
         return 200, {"revoked": True, "id": record["id"],
                      "consent_id": record["id"],
                      "subject": record.get("subject"),
                      "consent_subject": record.get("subject"),
                      "status": "revoked",
-                     "revoked_at": record.get("revoked_at")}
+                     "revoked_at": record.get("revoked_at"),
+                     "affected_sessions": affected,
+                     "agent_ack_required": bool(affected)}
 
     def _consent_is_active(self, record, required=REQUIRED_SESSION_SCOPES):
         """Active, unexpired, and covering every required scope."""
@@ -907,7 +1311,8 @@ class BackendApp:
                 return None
         return record
 
-    def _create_session(self, owner: str, payload: dict):
+    def _create_session(self, principal: Principal, payload: dict):
+        owner = principal.owner
         blocked = self._require_store()
         if blocked:
             return blocked
@@ -962,7 +1367,11 @@ class BackendApp:
             "disclosure_given": False,
             "disclosure_confirmed_at": None,
             "status": "created",
+            "version": 1,
+            "agent_ack_required": False,
         })
+        self._audit(principal, "session.created", "sessions",
+                    session_id, {"status": "created"})
         return 201, {
             "session_id": session_id,
             "room": room,
@@ -978,32 +1387,107 @@ class BackendApp:
             "created_at": record["created_at"],
         }
 
-    def _transition_session(self, owner: str, session_id: str,
-                            payload: dict):
+    def _transition_session(self, principal: Principal,
+                            session_id: str, payload: dict):
+        owner = principal.owner
         blocked = self._require_store()
         if blocked:
             return blocked
+        # Re-read inside the request transaction/lock: the status and
+        # version checked here cannot change under us (atomic CAS).
         session = self.store.get(owner, "sessions", session_id)
         if session is None:
             return 404, {"error": "session not found"}
         target = payload.get("to")
         if not isinstance(target, str) or target not in SESSION_STATUSES:
             return 400, {"error": f"to must be one of {list(SESSION_STATUSES)}"}
+        expected = payload.get("expected_version")
+        if expected is not None and (
+                isinstance(expected, bool)
+                or not isinstance(expected, int)
+                or expected != int(session.get("version") or 1)):
+            return 409, {"error": "session version conflict",
+                         "status": session.get("status"),
+                         "version": int(session.get("version") or 1)}
         current = session.get("status") or "created"
         if target not in SESSION_TRANSITIONS.get(current, frozenset()):
             return 409, {"error": f"cannot transition from {current} "
                                   f"to {target}",
                          "status": current}
+        # P0 disclosure invariant: never active without disclosure,
+        # from consented or from paused alike.
+        if target == "active" and not session.get("disclosure_given"):
+            return 409, {"error": "session cannot become active before "
+                                  "disclosure playback is confirmed "
+                                  "by the agent",
+                         "status": current,
+                         "disclosure_given": False}
         updated = {**session, "status": target,
-                   "updated_at": _iso(_utcnow())}
+                   "updated_at": _iso(_utcnow()),
+                   "version": int(session.get("version") or 1) + 1}
         saved = self.store.put(owner, "sessions", updated)
+        self._audit(principal, "session.transition", "sessions",
+                    session_id, {"from": current, "to": target})
         return 200, {"session_id": session_id, "status": saved["status"],
                      "previous_status": current,
                      "disclosure_given": bool(saved.get("disclosure_given")),
+                     "version": saved["version"],
                      "updated_at": saved["updated_at"]}
 
-    def _delete_session(self, owner: str, session_id: str):
+    def _control_session(self, principal: Principal, session_id: str,
+                         payload: dict):
+        """POST /v1/sessions/{id}/control — takeover/resume/emergency_stop.
+
+        Records the command event + lifecycle transition atomically.
+        acknowledged=True means backend recorded it; agent_acknowledged
+        stays False until the agent posts its ack event — never claim
+        the agent stopped before that.
+        """
+        owner = principal.owner
+        blocked = self._require_store()
+        if blocked:
+            return blocked
+        session = self.store.get(owner, "sessions", session_id)
+        if session is None:
+            return 404, {"error": "session not found"}
+        action = payload.get("action") or payload.get("type")
+        mapping = {"takeover": ("takeover_requested", "paused"),
+                   "resume": ("resume_requested", "active"),
+                   "emergency_stop": ("emergency_stop_requested",
+                                      "terminated")}
+        if action not in mapping:
+            return 400, {"error": f"action must be one of {list(mapping)}"}
+        event_type, target = mapping[action]
+        current = session.get("status") or "created"
+        if target == "active" and not session.get("disclosure_given"):
+            return 409, {"error": "cannot resume before disclosure "
+                                  "playback is confirmed",
+                         "status": current, "acknowledged": False}
+        if current in ("completed", "terminated") and action != "emergency_stop":
+            return 409, {"error": f"session is {current}",
+                         "status": current, "acknowledged": False}
+        self.store.put(owner, "events", {
+            "session_id": session_id, "type": event_type,
+            "payload": {"source": str(payload.get("source", "studio"))[:64]},
+            "actor_role": principal.role})
+        if target in SESSION_TRANSITIONS.get(current, frozenset()):
+            session = self.store.put(owner, "sessions", {
+                **session, "status": target,
+                "control_action": action,
+                "agent_ack_required": True,
+                "updated_at": _iso(_utcnow()),
+                "version": int(session.get("version") or 1) + 1})
+        self._audit(principal, f"control.{action}", "sessions", session_id,
+                    {"from": current, "to": session.get("status")})
+        return 200, {"acknowledged": True, "action": action,
+                     "state": session.get("status"),
+                     "status": session.get("status"),
+                     "agent_acknowledged": False,
+                     "session_id": session_id}
+
+    def _delete_session(self, principal: Principal, session_id: str):
         """Delete a session and cascade to its events and linked notes."""
+        owner = principal.owner
         blocked = self._require_store()
         if blocked:
             return blocked
@@ -1016,20 +1500,27 @@ class BackendApp:
                         and self.store.delete(owner, kind, record["id"]):
                     deleted[kind] += 1
         self.store.delete(owner, "sessions", session_id)
+        self._audit(principal, "session.deleted", "sessions", session_id,
+                    {"deleted_events": deleted["events"],
+                     "deleted_notes": deleted["notes"]})
         return 200, {"deleted": True, "id": session_id,
                      "deleted_events": deleted["events"],
                      "deleted_notes": deleted["notes"]}
 
-    def _export(self, owner: str):
+    def _export(self, principal: Principal):
+        owner = principal.owner
         blocked = self._require_store()
         if blocked:
             return blocked
+        self._audit(principal, "export")
         return 200, {
             "exported_at": _iso(_utcnow()),
             **{kind: self.store.list(owner, kind) for kind in _KINDS},
         }
 
-    def _create_event(self, owner: str, session_id: str, payload: dict):
+    def _create_event(self, principal: Principal, session_id: str,
+                      payload: dict):
+        owner = principal.owner
         blocked = self._require_store()
         if blocked:
             return blocked
@@ -1042,32 +1533,62 @@ class BackendApp:
         event_payload = payload.get("payload", {})
         if not isinstance(event_payload, dict):
             return 400, {"error": "payload must be a JSON object"}
+        # P0: disclosure confirmation and revocation ack are agent-only.
+        # Owner/admin/operator/member credentials are rejected outright,
+        # and nothing is recorded for a rejected attempt.
+        if event_type in AGENT_ONLY_EVENT_TYPES and not principal.is_agent:
+            return 403, {"error": f"{event_type} requires the agent "
+                                  "credential"}
+        if event_type == CONSENT_REVOKED_EVENT_TYPE:
+            return 403, {"error": "consent_revoked is emitted by the "
+                                  "backend on revocation, not posted"}
         record = self.store.put(owner, "events", {
             "session_id": session_id, "type": event_type,
             "payload": event_payload,
+            "actor_role": principal.role,
         })
         response = {"id": record["id"], "session_id": session_id,
                     "type": event_type, "created_at": record["created_at"]}
         if event_type == DISCLOSURE_EVENT_TYPE:
-            # Disclosure playback confirmed: mark it given and go active
-            # from created/consented. An already active/paused session
-            # keeps its status; a terminal session is never resurrected
-            # (the event is still recorded above). Other event types
-            # never touch session state.
+            # Agent-confirmed playback: mark given and go active from
+            # created/consented, atomically with the event above. An
+            # already active/paused session keeps its status; a
+            # terminal session is never resurrected (event still
+            # recorded). Other event types never touch session state.
             current = session.get("status") or "created"
             if current not in ("completed", "terminated"):
                 now = _iso(_utcnow())
                 updated = {**session, "disclosure_given": True,
-                           "disclosure_confirmed_at": now,
-                           "updated_at": now}
+                           "disclosure_confirmed_at":
+                               session.get("disclosure_confirmed_at") or now,
+                           "updated_at": now,
+                           "version": int(session.get("version")
+                                          or 1) + 1}
                 if current in ("created", "consented"):
                     updated["status"] = "active"
                 session = self.store.put(owner, "sessions", updated)
+                self._audit(principal, "disclosure.confirmed",
+                            "sessions", session_id,
+                            {"from": current,
+                             "to": session.get("status")})
             response["status"] = session.get("status")
             response["disclosure_given"] = bool(
                 session.get("disclosure_given"))
             response["disclosure_confirmed_at"] = session.get(
                 "disclosure_confirmed_at")
+        elif event_type == CONSENT_REVOCATION_ACK_EVENT_TYPE:
+            if session.get("agent_ack_required"):
+                session = self.store.put(owner, "sessions", {
+                    **session, "agent_ack_required": False,
+                    "consent_revocation_acked_at": _iso(_utcnow()),
+                    "updated_at": _iso(_utcnow()),
+                    "version": int(session.get("version") or 1) + 1})
+                self._audit(principal, "consent.revocation_ack",
+                            "sessions", session_id)
+            response["status"] = session.get("status")
+            response["agent_ack_required"] = bool(
+                session.get("agent_ack_required"))
+            response["acknowledged"] = True
         return 201, response
 
     def _list_events(self, owner: str, session_id: str):
@@ -1080,7 +1601,8 @@ class BackendApp:
                   if e.get("session_id") == session_id]
         return 200, {"events": events}
 
-    def _create_text(self, owner: str, kind: str, payload: dict):
+    def _create_text(self, principal: Principal, kind: str, payload: dict):
+        owner = principal.owner
         blocked = self._require_store()
         if blocked:
             return blocked
@@ -1091,7 +1613,26 @@ class BackendApp:
         if not isinstance(body, str) or not body.strip() \
                 or len(body) > MAX_TEXT_CHARS:
             return 400, {"error": f"body is required (max {MAX_TEXT_CHARS} chars)"}
+        # Server-side note-chunk dedupe: deterministic chunk_id /
+        # idempotency_key from agent sync — replay returns existing.
+        chunk_id = payload.get("chunk_id") or payload.get("idempotency_key")
+        if chunk_id is not None:
+            if not isinstance(chunk_id, str) or not chunk_id.strip() \
+                    or len(chunk_id) > 200:
+                return 400, {"error": "chunk_id must be a string "
+                                      "(max 200 chars)"}
+            for existing in self.store.list(owner, kind):
+                if existing.get("chunk_id") == chunk_id:
+                    return 200, {"id": existing["id"],
+                                 "title": existing["title"],
+                                 "created_at": existing["created_at"],
+                                 "deduplicated": True}
         record = {"title": title.strip(), "body": body}
+        if chunk_id:
+            record["chunk_id"] = chunk_id
+            for field in ("chunk_index", "chunk_count"):
+                if isinstance(payload.get(field), int):
+                    record[field] = payload[field]
         session_id = payload.get("session_id")
         if session_id is not None:
             if not isinstance(session_id, str) or \
@@ -1099,6 +1640,7 @@ class BackendApp:
                 return 404, {"error": "session not found"}
             record["session_id"] = session_id
         saved = self.store.put(owner, kind, record)
+        self._audit(principal, f"{kind[:-1]}.created", kind, saved["id"])
         return 201, {"id": saved["id"], "title": saved["title"],
                      "created_at": saved["created_at"]}
 
@@ -1204,12 +1746,14 @@ class BackendApp:
             return 404, {"error": "not found"}
         return 200, record
 
-    def _delete(self, owner: str, kind: str, record_id: str):
+    def _delete(self, principal: Principal, kind: str, record_id: str):
+        owner = principal.owner
         blocked = self._require_store()
         if blocked:
             return blocked
         if not self.store.delete(owner, kind, record_id):
             return 404, {"error": "not found"}
+        self._audit(principal, f"{kind[:-1]}.deleted", kind, record_id)
         return 200, {"deleted": True, "id": record_id}
 
 
@@ -1269,13 +1813,8 @@ def make_handler(app: BackendApp):
             if payload is not None:
                 self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", "default-src 'none'")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Permissions-Policy",
-                             "camera=(), microphone=(), geolocation=()")
+            for name, value in SECURITY_HEADERS.items():
+                self.send_header(name, value)
             # CORS on every response (incl. errors) so an allowlisted
             # studio origin can read them; extra_headers (preflight
             # result) wins over the computed set.
@@ -1377,7 +1916,7 @@ def make_handler(app: BackendApp):
 
 def main() -> None:
     config = BackendConfig.from_env()
-    if not config.tokens:
+    if not config.auth_configured:
         raise SystemExit(
             "refusing to start: set BACKEND_TOKENS_JSON or BACKEND_API_TOKEN")
     if config.encryption_key is None:

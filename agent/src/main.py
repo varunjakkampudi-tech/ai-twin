@@ -140,29 +140,107 @@ def parse_takeover_message(packet):
     return kind if kind in ("takeover", "resume") else None
 
 
-async def _publish_takeover_ack(room, active: bool) -> bool:
-    """Publish the takeover ack if possible; never raises."""
+async def _publish_room_ack(room, payload_dict, topic) -> bool:
+    """Publish a room data ack if possible; never raises."""
     participant = getattr(room, "local_participant", None)
     publish = getattr(participant, "publish_data", None)
     if not callable(publish):
         return False
-    payload = json.dumps({
-        "type": "takeover_ack",
-        "takeover": bool(active),
-        "state": "takeover" if active else "resumed",
-    }).encode("utf-8")
+    payload = json.dumps(payload_dict).encode("utf-8")
     try:
         try:
-            result = publish(payload, reliable=True,
-                             topic=TAKEOVER_TOPIC)
+            result = publish(payload, reliable=True, topic=topic)
         except TypeError:
             result = publish(payload)
         if asyncio.iscoroutine(result) or hasattr(result, "__await__"):
             await result
         return True
     except Exception:
-        log.warning("Takeover ack publish failed", exc_info=True)
+        log.warning("Room ack publish failed", exc_info=True)
         return False
+
+
+def _audio_suppressed(runtime) -> bool:
+    check = getattr(runtime, "is_audio_suppressed", None)
+    if callable(check):
+        return bool(check())
+    return bool(getattr(runtime, "takeover_active", False)
+                or getattr(runtime, "audio_suppressed", False))
+
+
+async def _publish_takeover_ack(room, active: bool,
+                                runtime=None) -> bool:
+    """Takeover/external-audio-control ack: room data + backend event.
+
+    The ack reports the ACTUAL audio state: a resume while consent
+    revocation suppression is in force still acks audio_suppressed.
+    """
+    suppressed = _audio_suppressed(runtime) if runtime is not None \
+        else bool(active)
+    published = await _publish_room_ack(room, {
+        "type": "takeover_ack",
+        "takeover": bool(active),
+        "state": "takeover" if active else "resumed",
+        "audio_suppressed": suppressed,
+        "external_audio_control": "suppressed" if suppressed
+        else "released",
+    }, TAKEOVER_TOPIC)
+    ack = getattr(runtime, "ack_takeover", None)
+    if callable(ack):
+        try:
+            await asyncio.to_thread(ack, bool(active), "operator")
+        except Exception:
+            log.warning("Backend takeover ack failed", exc_info=True)
+    return published
+
+
+async def _interrupt_session(session) -> None:
+    """Stop current speech immediately (incl. uninterruptible)."""
+    interrupt = getattr(session, "interrupt", None)
+    if not callable(interrupt):
+        return
+    try:
+        try:
+            result = interrupt(force=True)
+        except TypeError:
+            result = interrupt()
+        if asyncio.iscoroutine(result) or hasattr(result, "__await__"):
+            await result
+    except Exception:
+        log.warning("Session interrupt failed; TTS guard still "
+                    "suppresses speech", exc_info=True)
+
+
+async def _stop_for_consent(runtime, session, room,
+                            reason="consent_revoked") -> None:
+    """Immediate audio suppression/stop + ack on consent revocation.
+
+    Order matters: suppress first (TTS guard blocks every further
+    chunk), interrupt speech already playing, then acknowledge on
+    the room data channel and to the backend (signed event, queued
+    in the durable outbox if the backend is unreachable). The caller
+    ends the session right after.
+    """
+    suppress = getattr(runtime, "suppress_audio", None)
+    if callable(suppress):
+        suppress(reason)
+    else:
+        runtime.audio_suppressed = True
+        runtime.consent_revoked = True
+    await _interrupt_session(session)
+    await _publish_room_ack(room, {
+        "type": "consent_revocation_ack",
+        "state": "stopped",
+        "audio_suppressed": True,
+        "reason": reason,
+    }, "consent")
+    ack = getattr(runtime, "ack_consent_revocation", None)
+    if callable(ack):
+        try:
+            await asyncio.to_thread(ack)
+        except Exception:
+            log.warning("Backend consent-revocation ack failed",
+                        exc_info=True)
 
 
 def is_authorised_operator(packet, operator_identities=()) -> bool:
@@ -214,23 +292,10 @@ async def handle_takeover_packet(packet, runtime, session,
     log.warning("Human takeover %s via room data message",
                 "activated" if active else "released (resume)")
     if active:
-        interrupt = getattr(session, "interrupt", None)
-        if callable(interrupt):
-            try:
-                try:
-                    # force: also stop uninterruptible (disclosure)
-                    # speech; older/fake sessions may not accept it.
-                    result = interrupt(force=True)
-                except TypeError:
-                    result = interrupt()
-                if asyncio.iscoroutine(result) \
-                        or hasattr(result, "__await__"):
-                    await result
-            except Exception:
-                log.warning("Session interrupt on takeover failed; "
-                            "TTS guard still suppresses speech",
-                            exc_info=True)
-    await _publish_takeover_ack(room, active)
+        # State already set above: TTS guard suppresses immediately;
+        # interrupt also stops uninterruptible (disclosure) speech.
+        await _interrupt_session(session)
+    await _publish_takeover_ack(room, active, runtime)
     return True
 
 
@@ -331,11 +396,21 @@ async def run_session(session, avatar, ctx, runtime, agent,
             if closed.is_set():
                 return
             try:
-                _check_runtime_consent(runtime, _room_participants(ctx))
+                # Backend-authoritative consent poll (HTTP) runs off
+                # the event loop so audio handling is never blocked;
+                # suppression still lands within one poll interval.
+                await asyncio.to_thread(
+                    _check_runtime_consent, runtime,
+                    _room_participants(ctx))
             except (ConsentError, CostCapExceeded) as exc:
                 log.warning(
-                    "Consent/cost gate revoked mid-session; ending "
-                    "session immediately: %s", exc)
+                    "Consent/cost gate revoked mid-session; "
+                    "suppressing audio and ending session "
+                    "immediately: %s", exc)
+                await _stop_for_consent(
+                    runtime, session, getattr(ctx, "room", None),
+                    reason="consent_revoked"
+                    if isinstance(exc, ConsentError) else "cost_cap")
                 await end_once()
                 return
             except Exception:
@@ -345,8 +420,23 @@ async def run_session(session, avatar, ctx, runtime, agent,
                 # polling on would run the meeting unguarded.
                 log.exception("Consent watchdog check failed; ending "
                               "session fail-closed")
+                await _stop_for_consent(
+                    runtime, session, getattr(ctx, "room", None),
+                    reason="consent_unverifiable")
                 await end_once()
                 return
+            # External audio control (backend session paused/resumed)
+            # detected by the consent poll: interrupt + room ack.
+            consume = getattr(runtime,
+                              "consume_external_takeover_ack", None)
+            if callable(consume):
+                ack = consume()
+                if ack:
+                    if ack.get("audio_suppressed"):
+                        await _interrupt_session(session)
+                    await _publish_room_ack(
+                        getattr(ctx, "room", None),
+                        {"type": "takeover_ack", **ack}, TAKEOVER_TOPIC)
 
     # Late joiners (audit #2 item 2): authenticate each new participant
     # immediately; unknown/unconsented joiner ends the session
@@ -362,16 +452,25 @@ async def run_session(session, avatar, ctx, runtime, agent,
             verify = getattr(runtime, "verify_participant", None)
             if not callable(verify):
                 return
+
+            async def _stop_and_end(reason):
+                await _stop_for_consent(runtime, session, room,
+                                        reason=reason)
+                await end_once()
+
             try:
                 verify(participant)
             except (ConsentError, CostCapExceeded) as exc:
-                log.warning("Unconsented late joiner; ending session "
-                            "fail-closed: %s", exc)
-                asyncio.get_running_loop().create_task(end_once())
+                log.warning("Unconsented late joiner; suppressing "
+                            "audio and ending session fail-closed: %s",
+                            exc)
+                asyncio.get_running_loop().create_task(
+                    _stop_and_end("consent_revoked"))
             except Exception:
                 log.exception("Late-joiner consent check failed; "
                               "ending session fail-closed")
-                asyncio.get_running_loop().create_task(end_once())
+                asyncio.get_running_loop().create_task(
+                    _stop_and_end("consent_unverifiable"))
 
         try:
             on_room("participant_connected", _on_participant_connected)
@@ -450,6 +549,13 @@ async def entrypoint(ctx) -> None:
     try:
         # Every current participant authenticated + atomic reservation;
         # late joiners are gated in run_session (audit #2 item 2).
+        # Map the backend session from room metadata / backend
+        # lookup first, not BACKEND_SESSION_ID alone. (start() also
+        # binds when given a room; binding here keeps entrypoint
+        # compatible with runtimes whose start() takes no room.)
+        bind = getattr(runtime, "bind_backend_session", None)
+        if callable(bind):
+            await asyncio.to_thread(bind, participants, ctx.room)
         reservation = runtime.start(participants=participants)
     except (ConsentError, CostCapExceeded) as exc:
         log.warning("Refusing session before paid providers: %s", exc)
