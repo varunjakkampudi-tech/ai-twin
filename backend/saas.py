@@ -430,24 +430,20 @@ class SaaSService:
                     "INSERT OR IGNORE INTO schema_migrations VALUES(?,?)",
                     (version, time.time()))
             self.db.commit()
-        with self.lock:
-            # Historical backfill: orders created before idempotency keys
-            # get a deterministic legacy key so reconciliation/replay
-            # checks cover them (never NULL-key duplicates).
-            try:
-                self.db.execute("UPDATE orders SET idempotency_key='legacy:'||id WHERE idempotency_key IS NULL OR idempotency_key=''")
-                self.db.commit()
-            except Exception:
-                self.db.rollback()
         self.admin = AdminConsole(self.db, self.lock,
                                   admin_emails=admin_emails,
                                   health_provider=health_provider)
+        # Backfill all historical missing keys without changing any existing
+        # key. Fail closed on a collision instead of silently skipping it.
         with self.lock:
             try:
                 self.db.execute("UPDATE orders SET idempotency_key='legacy:'||id WHERE idempotency_key IS NULL OR idempotency_key=''")
+                self.db.execute("UPDATE billing_events SET idempotency_key='legacy:'||id WHERE idempotency_key IS NULL OR idempotency_key=''")
+                self.db.execute("UPDATE usage_events SET idempotency_key='legacy:'||id WHERE idempotency_key IS NULL OR idempotency_key=''")
                 self.db.commit()
             except Exception:
                 self.db.rollback()
+                raise
 
     # -- helpers ------------------------------------------------------
     def _one(self, sql, args=()):
@@ -801,10 +797,9 @@ class SaaSService:
             return 400, {"error": "minutes must be numeric"}
         if not math.isfinite(minutes) or minutes <= 0 or minutes > 10000:
             return 400, {"error": "minutes out of range"}
-        raw_key = str(idempotency_key or uuid.uuid4().hex)[:200]
-        # Scope idempotency to the workspace: the same client key in
-        # another tenant is a different event, never a dedupe/leak.
-        key = f"{workspace_id}:{raw_key}"
+        # Keep existing short-key format; hash overlong keys instead of
+        # truncating distinct requests to the same idempotency key.
+        key = _idem_key(workspace_id, idempotency_key, limit=len(workspace_id)+201)
         with self.lock:
             existing = self._one(
                 "SELECT id FROM usage_events WHERE idempotency_key=?", (key,))
