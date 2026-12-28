@@ -238,7 +238,7 @@ class AdminConsole:
         lat = sorted(r["latency_ms"] for r in rows if r["latency_ms"])
         def pct(p):
             return round(lat[min(len(lat) - 1, int(p * len(lat)))], 1) \
-                if lat else 0.0
+                if lat else None
         by_route = {}
         for r in rows:
             b = by_route.setdefault(r["route"], {"total": 0, "errors": 0})

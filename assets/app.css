@@ -6,7 +6,7 @@
 }
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
-html,body{overflow-x:clip;max-width:100%}body{margin:0;font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--ivory);color:var(--ink);line-height:1.55}
+html,body{max-width:100%}body{overflow-x:clip;margin:0;font-family:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--ivory);color:var(--ink);line-height:1.55}
 a{color:inherit}
 .skip{position:absolute;left:-999px;top:0;z-index:30}
 .skip:focus{left:12px;top:12px;background:#fff;padding:10px 14px;border:2px solid var(--gold);border-radius:8px}

@@ -1,4 +1,4 @@
-# Local hardening — 2026-12-28 (not pushed)
+# Local hardening — 2026-12-28 (merged to main, deployed)
 
 Local-only batch on branch `local-hardening-2026-12-28`, to be pushed
 together later with owner approval. No live deploy, no provider spend.
