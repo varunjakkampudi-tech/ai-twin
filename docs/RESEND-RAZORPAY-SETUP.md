@@ -7,9 +7,12 @@ always.
 
 ## Where we are today (verified in code)
 
-- `backend/saas.py`: Resend is an interface (`EmailSender`); with no
-  live key nothing is sent and OTP sign-in fails closed. Codes are
-  hashed, expire in 10 minutes, allow 5 attempts, and are never logged.
+- `backend/saas.py`: `EmailSender` makes the real Resend API call
+  (`POST https://api.resend.com/emails`) when `RESEND_API_KEY` and a
+  verified `RESEND_FROM_EMAIL` are set in the host env; with either
+  blank nothing is sent and OTP sign-in fails closed. Codes are
+  hashed, expire in 10 minutes, allow 5 attempts, and are never
+  logged. `/health` exposes only `email_configured: true/false`.
 - Razorpay (and Stripe) are billing provider interfaces with signed
   webhook verification (HMAC) and idempotent activation. With no live
   keys, checkout returns 503 and nothing is charged.
@@ -61,10 +64,9 @@ or overwritten.)
    human path). Plain, honest subject lines; OTP mail contains the
    code, expiry, and "ignore if you did not request this" — no
    marketing content in transactional mail.
-6. Wire `EmailSender` to Resend in the deployment change (code, not
-   this pack): timeout + retry-once, failures surfaced to the user as
-   "email could not be sent", codes never logged, rate limits per
-   email/IP to prevent OTP spam.
+6. `EmailSender` is wired to Resend (2026-12-28): 10s timeout,
+   failures return `email_sent: false`, codes never logged. Still
+   add per-email/IP OTP rate limits before public pilot.
 7. Monitor: bounces/complaints in Resend, DMARC reports weekly during
    pilot. A complaint spike means stop and investigate, not resend.
 

@@ -85,7 +85,7 @@ from urllib.parse import urlparse
 
 try:  # package import (backend.app) and direct-module import both work
     from .audit import AuditTrail
-    from .saas import SaaSService
+    from .saas import EmailSender, SaaSService
     from .openapi import build_openapi_spec
     from .security import (AGENT_ROLE, AGENT_SCOPES, OPERATOR_SCOPES,
                            PARTICIPANT_ROLE, ROLES, SECURITY_HEADERS,
@@ -94,7 +94,7 @@ try:  # package import (backend.app) and direct-module import both work
                            sign_agent_request, verify_agent_signature)
 except ImportError:  # pragma: no cover
     from audit import AuditTrail
-    from saas import SaaSService
+    from saas import EmailSender, SaaSService
     from openapi import build_openapi_spec
     from security import (AGENT_ROLE, AGENT_SCOPES, OPERATOR_SCOPES,
                           PARTICIPANT_ROLE, ROLES, SECURITY_HEADERS,
@@ -404,6 +404,10 @@ class BackendConfig:
     # scope, scopes, expiry) for agent tokens / signing secrets.
     agent_token_specs: dict = field(default_factory=dict, repr=False)
     agent_secret_specs: dict = field(default_factory=dict, repr=False)
+    # Resend OTP email (server-side only; key never reaches browser).
+    resend_api_key: str = field(default="", repr=False)
+    resend_from_email: str = ""
+    resend_from_name: str = ""
 
     def __post_init__(self):
         self.cors_origins = parse_cors_origins(self.cors_origins)
@@ -620,12 +624,20 @@ class BackendConfig:
             principals=principals,
             agent_tokens=agent_tokens,
             agent_secrets=agent_secrets,
+            resend_api_key=(env.get("RESEND_API_KEY") or "").strip(),
+            resend_from_email=(env.get("RESEND_FROM_EMAIL") or "").strip(),
+            resend_from_name=(env.get("RESEND_FROM_NAME") or "").strip(),
         )
 
     @property
     def auth_configured(self) -> bool:
         return bool(self.tokens or self.principals or self.agent_tokens
                     or self.agent_secrets)
+
+    @property
+    def email_configured(self) -> bool:
+        return EmailSender(self.resend_api_key, self.resend_from_email,
+                           self.resend_from_name).configured
 
     @property
     def livekit_configured(self) -> bool:
@@ -929,13 +941,17 @@ class BackendApp:
         saas_db = config.data_dir / "saas.sqlite3"
         try:
             config.data_dir.mkdir(parents=True, exist_ok=True)
-            self.saas = SaaSService(str(saas_db))
+            self.saas = SaaSService(str(saas_db), email_sender=EmailSender(
+                config.resend_api_key, config.resend_from_email,
+                config.resend_from_name))
             try:
                 saas_db.chmod(0o600)
             except OSError:
                 pass
         except Exception:
-            self.saas = SaaSService(":memory:")
+            self.saas = SaaSService(":memory:", email_sender=EmailSender(
+                config.resend_api_key, config.resend_from_email,
+                config.resend_from_name))
 
     # -- metrics -----------------------------------------------------------
     def record_metric(self, method: str, raw_path: str, status: int) -> None:
@@ -1172,6 +1188,7 @@ class BackendApp:
                     self.config.agent_tokens or self.config.agent_secrets),
                 "storage_configured": self.store is not None,
                 "livekit_configured": self._mint is not None,
+                "email_configured": self.config.email_configured,
             }
         if path.startswith("/v1/saas"):
             if len(body) > MAX_BODY_BYTES:
