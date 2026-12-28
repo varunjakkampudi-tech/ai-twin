@@ -129,3 +129,6 @@ agreed, mediation. Grievances: [GRIEVANCE OFFICER NAME],
 Material changes are notified to workspace owners at least [15] days
 before taking effect; continued use after the effective date accepts
 the new terms. Prior versions are archived at [URL].
+
+## Bookings and refunds
+Slot holds expire after their TTL and release the slot; confirmation needs the booking token. Refunds never exceed the paid amount, return to the original payment method, and failed refunds may be retried.

@@ -34,6 +34,9 @@ def main(argv):
     fail_under = 0.0
     if "--fail-under" in argv:
         fail_under = float(argv[argv.index("--fail-under") + 1])
+    per_file_floor = 0.0
+    if "--per-file-floor" in argv:
+        per_file_floor = float(argv[argv.index("--per-file-floor") + 1])
     with tempfile.TemporaryDirectory() as tmp:
         data_file = str(pathlib.Path(tmp) / ".coverage")
         # Ops (and some agent) tests exercise scripts as subprocesses;
@@ -93,6 +96,28 @@ def main(argv):
         if report.returncode != 0:
             print(f"FAIL  coverage: total below {fail_under}% ratchet")
             return 1
+        if per_file_floor:
+            import json as _json
+            js = subprocess.run(
+                [sys.executable, "-m", "coverage", "json",
+                 f"--data-file={data_file}", "-o", "-"],
+                cwd=ROOT, capture_output=True, text=True)
+            try:
+                files = _json.loads(js.stdout).get("files", {})
+            except Exception:
+                print("FAIL  coverage: could not parse coverage json")
+                return 1
+            bad = []
+            for name, info in files.items():
+                if (name.startswith("backend/") or "/backend/" in name) and "/tests/" not in name and not name.endswith(("__main__.py","__init__.py")):
+                    pct = info.get("summary", {}).get("percent_covered", 0)
+                    if pct < per_file_floor:
+                        bad.append(f"{name} {pct:.1f}%")
+            if bad:
+                print(f"FAIL  coverage: backend files below {per_file_floor}%: "
+                      + ", ".join(sorted(bad)))
+                return 1
+            print(f"coverage: all backend files >= {per_file_floor}%")
     print("coverage: report above; ratchet passed")
     return 0
 

@@ -71,7 +71,8 @@ CREATE TABLE IF NOT EXISTS announcements(
   id TEXT PRIMARY KEY, title TEXT, body TEXT, level TEXT DEFAULT 'info',
   active INTEGER DEFAULT 1, created_at REAL);
 CREATE TABLE IF NOT EXISTS feature_flags(
-  name TEXT PRIMARY KEY, enabled INTEGER DEFAULT 0, updated_at REAL);
+  name TEXT PRIMARY KEY, enabled INTEGER DEFAULT 0, updated_at REAL,
+  rollout_pct INTEGER DEFAULT 100, description TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS admin_audit(
   id TEXT PRIMARY KEY, ts REAL, admin_email TEXT, action TEXT,
   target TEXT DEFAULT '');
@@ -139,6 +140,9 @@ class AdminConsole:
             if "idempotency_key" not in cols:
                 self.db.execute("ALTER TABLE orders ADD COLUMN idempotency_key TEXT")
             self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_idem ON orders(idempotency_key) WHERE idempotency_key IS NOT NULL")
+            fcols=[r[1] for r in self.db.execute("PRAGMA table_info(feature_flags)")]
+            if "rollout_pct" not in fcols: self.db.execute("ALTER TABLE feature_flags ADD COLUMN rollout_pct INTEGER DEFAULT 100")
+            if "description" not in fcols: self.db.execute("ALTER TABLE feature_flags ADD COLUMN description TEXT DEFAULT ''")
             self.db.commit()
 
     # -- helpers ------------------------------------------------------
@@ -634,10 +638,19 @@ class AdminConsole:
         orphan=[o["id"] for o in orders if o.get("idempotency_key") and o["idempotency_key"] not in {e["idempotency_key"] for e in events}]
         paid_events=sum(e["amount_inr"] or 0 for e in events if "captured" in e["event"] or "paid" in e["event"] or "completed" in e["event"])
         paid_orders=sum(o["amount_inr"] or 0 for o in orders if o["status"]=="paid")
+        try:
+            refunds=self._all("SELECT * FROM refund_requests ORDER BY created_at")
+        except Exception:
+            refunds=[]
+        refund_processed=sum(int(r.get("amount_paise") or 0) for r in refunds if r.get("status")=="processed")
+        refund_failed=[r["id"] for r in refunds if r.get("status")=="failed"]
+        refund_orphan=[r["id"] for r in refunds if r.get("order_id") not in {o["id"] for o in orders} and r.get("workspace_id")!="deleted"]
         return 200, {"events":len(events),"orders":len(orders),
+          "refunds":len(refunds),"refund_processed_paise":refund_processed,
+          "refund_failed":refund_failed,"refund_orphan":refund_orphan,
           "missing_orders":missing,"orphan_orders":orphan,
           "paid_events_inr":paid_events,"paid_orders_inr":paid_orders,
-          "balanced": not missing and not orphan and paid_events==paid_orders}
+          "balanced": not missing and not orphan and not refund_orphan and paid_events==paid_orders}
 
     def retention_purge(self, user, days=90):
         """Purge telemetry past retention; audit/billing retained."""
@@ -645,8 +658,16 @@ class AdminConsole:
         days=_int(days,90,1,3650); cutoff=time.time()-days*86400
         counts={}
         with self.lock:
-            for table,col in (("api_events","ts"),("error_events","ts"),("analytics_events","ts"),("cookie_consents","ts"),("otp_codes","expires_at")):
+            for table,col in (("api_events","ts"),("error_events","ts"),("analytics_events","ts"),("cookie_consents","ts"),("otp_codes","expires_at"),("feedback","created_at")):
                 counts[table]=self.db.execute(f"DELETE FROM {table} WHERE {col}<?",(cutoff,)).rowcount
+            # Expired holds release their slot; terminal bookings and
+            # delivered outbox rows past retention are deleted. Dead
+            # letters are kept for operator action, never auto-purged.
+            counts["bookings_expired_released"]=self.db.execute("UPDATE bookings SET status='expired',updated_at=? WHERE status='held' AND expires_at<=?",(time.time(),time.time())).rowcount
+            counts["bookings"]=self.db.execute("DELETE FROM bookings WHERE status IN ('expired','cancelled') AND updated_at<?",(cutoff,)).rowcount
+            counts["outbox_events"]=self.db.execute("DELETE FROM outbox_events WHERE status='delivered' AND updated_at<?",(cutoff,)).rowcount
+            counts["auth_tokens"]=self.db.execute("DELETE FROM auth_tokens WHERE expires_at<?",(cutoff,)).rowcount
+            counts["invites"]=self.db.execute("DELETE FROM invites WHERE expires_at<? AND accepted_at IS NULL",(cutoff,)).rowcount
             self.db.commit()
         return 200, {"ok":True,"retention_days":days,"purged":counts}
 
@@ -763,33 +784,49 @@ class AdminConsole:
             "SELECT * FROM announcements WHERE active=1 "
             "ORDER BY created_at DESC LIMIT 20")}
 
+    def flag_enabled(self, name, subject=""):
+        row=self._one("SELECT * FROM feature_flags WHERE name=?",(str(name).lower(),))
+        if not row or not row.get("enabled"): return False
+        pct=_int(row.get("rollout_pct"),100,0,100)
+        if pct>=100: return True
+        if pct<=0: return False
+        bucket=int(hashlib.sha256(f"{name}:{subject}".encode()).hexdigest()[:8],16)%100
+        return bucket<pct
     def feature_flags(self, user=None, payload=None):
         if payload is not None:
             name = re.sub(r"[^a-z0-9_\-]", "", str(
                 payload.get("name", "")).lower())[:60]
-            if not name:
-                return 400, {"error": "flag name required"}
+            if not name or not re.fullmatch(r"[a-z][a-z0-9_\-]{1,59}", name):
+                return 400, {"error": "flag name must start with a letter (a-z0-9_-)"}
+            if not isinstance(payload.get("enabled"), bool):
+                return 400, {"error": "enabled must be boolean"}
+            rollout=payload.get("rollout_pct",100)
+            if isinstance(rollout,bool) or not isinstance(rollout,int) or not 0<=rollout<=100:
+                return 400, {"error": "rollout_pct must be integer 0..100"}
             self._audit(user, "flags.update", name)
             with self.lock:
                 self.db.execute(
-                    "INSERT OR REPLACE INTO feature_flags VALUES(?,?,?)",
-                    (name, 1 if payload.get("enabled") else 0, time.time()))
+                    "INSERT OR REPLACE INTO feature_flags VALUES(?,?,?,?,?)",
+                    (name, 1 if payload.get("enabled") else 0, time.time(), rollout, scrub(payload.get("description",""),200)))
                 self.db.commit()
-            return 200, {"name": name, "enabled": bool(payload.get("enabled"))}
-        return 200, {"flags": self._all("SELECT * FROM feature_flags")}
+            return 200, {"name": name, "enabled": payload["enabled"], "rollout_pct": rollout}
+        return 200, {"flags": self._all("SELECT * FROM feature_flags ORDER BY name")}
 
     def system_info(self, user):
         self._audit(user, "system")
         import platform as _platform
         tables = {}
         for t in ("users", "workspaces", "api_events", "error_events",
-                  "support_tickets", "orders", "analytics_events"):
+                  "support_tickets", "orders", "analytics_events", "bookings", "outbox_events", "feedback"):
             try:
                 tables[t] = (self._one(f"SELECT COUNT(*) c FROM {t}")
                              or {}).get("c", 0)
             except Exception:
                 tables[t] = 0
-        return 200, {"python": _platform.python_version(),
+        sha=os.environ.get("AI_TWIN_DEPLOY_SHA","").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{7,64}", sha): sha=""
+        return 200, {"deploy_sha": sha or None,
+                     "python": _platform.python_version(),
                      "platform": _platform.system(),
                      "uptime_seconds": int(time.time() - self.started_at),
                      "tables": tables,
