@@ -79,7 +79,7 @@ with sync_playwright() as pw:
                     fails.append(
                         f"axe {route or '/'} @{width}: {violations[:5]}")
             overflow = page.evaluate(
-                "document.documentElement.scrollWidth - innerWidth")
+                "Math.max(document.documentElement.scrollWidth, document.body.scrollWidth) - innerWidth")
             if overflow > 1:
                 fails.append(f"{route or '/'} @{width} overflow {overflow}px")
             if not page.query_selector("main"):
