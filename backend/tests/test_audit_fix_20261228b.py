@@ -102,8 +102,10 @@ class AuditFixTests(unittest.TestCase):
 
     def test_h06_export_delete_complete(self):
         self.svc.record_usage(self.token, self.wid, 2)
+        from backend.saas import gst_breakdown
         signed(self.svc, {"workspace_id": self.wid, "plan": "starter",
-                          "event": "payment.captured",
+                          "event": "payment.captured", "provider_ref": "pay_ok1",
+                          "amount_paise": gst_breakdown("starter")["amount_paise"],
                           "idempotency_key": "ok1"})
         status, exported = self.svc.export_user(self.token)
         self.assertEqual(status, 200)

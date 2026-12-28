@@ -198,7 +198,7 @@ class ConsentTests(Audit3Case):
         status, consent = call(
             self.app, "POST", "/v1/consents",
             payload={"subject": "p", "scopes": ["meeting"],
-                     "expires_at": "2999-01-01T00:00:00Z"})
+                     "expires_at": "2027-06-01T00:00:00Z"})
         self.assertEqual(status, 201, consent)
         self.assertTrue(consent["expires_at"].endswith("+00:00"))
 

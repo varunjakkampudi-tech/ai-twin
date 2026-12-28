@@ -88,7 +88,7 @@ See [agent/README.md](agent/README.md) and
 
 ```bash
 python3 scripts/validate.py            # studio/policy checks, expect 36/36
-python3 qa/static-a11y.py              # static a11y checks, expect 38/38
+python3 qa/static-a11y.py              # static a11y checks, expect 45/45
 node qa/lib-check.mjs                  # expect 11/11
 node qa/control-check.mjs              # takeover/emergency ack, expect 16/16
 npm ci --ignore-scripts && npm run lint  # ESLint (tooling only)
