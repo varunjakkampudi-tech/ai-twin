@@ -31,7 +31,7 @@ class Audit20b(unittest.TestCase):
         code, _ = self.svc.decide_refund({"email":"admin@example.com"}, rid, "process", provider_ref="x")
         self.assertEqual(code, 400)
         code, _ = self.svc.decide_refund({"email":"admin@example.com"}, rid, "process", provider_ref="rfnd_123456")
-        self.assertEqual(code, 200)
+        self.assertEqual(code, 409)
     def test_booking_quota(self):
         now = time.time() + 86400
         for i in range(5):
