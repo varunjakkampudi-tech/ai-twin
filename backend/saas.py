@@ -287,11 +287,19 @@ class SaaSService:
 
     # -- auth ---------------------------------------------------------
     def request_otp(self, email):
+        # Per-email bucket: max 3 codes / 10 min; reissue invalidates prior.
+        now = time.time(); hits = getattr(self, "_otp_hits", None)
+        if hits is None: hits = self._otp_hits = {}
+        key = str(email or "").strip().lower()
+        recent = [t for t in hits.get(key, []) if now - t < 600]
+        if len(recent) >= 3: return 429, {"error": "too many codes requested; try later"}
+        hits[key] = recent + [now]
         email = str(email or "").strip().lower()
         if not EMAIL_RE.match(email):
             return 400, {"error": "valid email required"}
         code = f"{secrets.randbelow(1000000):06d}"
         with self.lock:
+            self.db.execute("UPDATE otp_codes SET used_at=? WHERE email=? AND used_at IS NULL", (time.time(), email))
             self.db.execute(
                 "INSERT INTO otp_codes VALUES(?,?,?,?,0,NULL)",
                 (uuid.uuid4().hex, email, _hash(email + code),

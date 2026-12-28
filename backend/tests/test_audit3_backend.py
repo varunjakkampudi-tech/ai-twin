@@ -740,7 +740,7 @@ class CorsHttpTests(Audit3Case):
             self.assertEqual(headers["access-control-allow-headers"],
                              "Authorization, Content-Type")
             self.assertEqual(headers["access-control-allow-methods"],
-                             "GET, POST, DELETE, OPTIONS")
+                             "GET, POST, PUT, PATCH, DELETE, OPTIONS")
             self.assertEqual(headers["vary"], "Origin")
             self.assertNotIn("access-control-allow-credentials", headers)
 
@@ -749,7 +749,7 @@ class CorsHttpTests(Audit3Case):
             ("https://evil.example", "POST",
              "authorization, content-type"),
             ("http://localhost:9999", "POST", "authorization"),
-            (DEFAULT_CORS_ORIGINS[0], "PUT", "authorization"),
+            (DEFAULT_CORS_ORIGINS[0], "TRACE", "authorization"),
             (DEFAULT_CORS_ORIGINS[0], "POST", "x-custom-header"),
         )
         for origin, method, request_headers in cases:

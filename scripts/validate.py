@@ -125,6 +125,8 @@ checks = {
         r"meet\.google\.com/(?!xxx-xxxx-xxx|abc-defg-hij)[a-z]{3}-[a-z]{4}-[a-z]{3}",
         docs_text),
     "adr-index": (ROOT / "docs" / "adr" / "README.md").exists(),
+    "env-leak-gate": (ROOT / "qa" / "env-leak-check.py").exists(),
+    "notifications-route": "'/notifications'" in js and "/v1/notifications" in js,
     "sbom-present": (ROOT / "docs" / "sbom.cdx.json").exists()
     and (ROOT / "docs" / "SBOM.md").exists(),
 }
