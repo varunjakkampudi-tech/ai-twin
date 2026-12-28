@@ -145,7 +145,7 @@ class SaaSService:
                  expose_otp_for_tests=False):
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()  # shared sqlite conn: all DB access serialized
         self.email_sender = email_sender or EmailSender()
         self.billing = billing or {"razorpay": RazorpayProvider(),
                                     "stripe": StripeProvider()}
@@ -161,10 +161,12 @@ class SaaSService:
 
     # -- helpers ------------------------------------------------------
     def _one(self, sql, args=()):
-        return self.db.execute(sql, args).fetchone()
+        with self.lock:
+            return self.db.execute(sql, args).fetchone()
 
     def _all(self, sql, args=()):
-        return [dict(r) for r in self.db.execute(sql, args).fetchall()]
+        with self.lock:
+            return [dict(r) for r in self.db.execute(sql, args).fetchall()]
 
     def _user(self, token):
         if not token:
