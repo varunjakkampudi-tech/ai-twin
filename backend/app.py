@@ -345,7 +345,7 @@ def route_template(raw_path: str) -> str:
                     "invoice", "tickets", "logs", "support", "events",
                     "consent", "cookies", "announcements",
                     "flags", "users", "system", "alerts", "audit",
-                    "suspend", "restore", "revoke-sessions") else "{id}" for x in parts[2:]]
+                    "suspend", "restore", "revoke-sessions", "reconciliation", "retention-purge") else "{id}" for x in parts[2:]]
             return "/v1/saas" + ("/" + "/".join(rest) if rest else "")
     return "unmatched"
 
@@ -1285,7 +1285,7 @@ class BackendApp:
                 identity = "saas:client:" + hashlib.sha256(
                     client.split(",")[0].strip().encode()).hexdigest()[:24]
             if self._rate_limited(identity):
-                return 429, {"error": "rate limit exceeded"}
+                return 429, {"error": "rate limit exceeded", "retry_after_seconds": 60}
             parts = [x for x in path.split("/") if x][2:]
             try:
                 hdrs = {str(k).lower(): v for k, v in headers.items()}
@@ -1304,7 +1304,7 @@ class BackendApp:
             return 401, {"error": "unauthorized"}
         owner = principal.owner
         if self._rate_limited(f"{owner}:{principal.role}"):
-            return 429, {"error": "rate limit exceeded"}
+            return 429, {"error": "rate limit exceeded", "retry_after_seconds": 60}
         if len(body) > MAX_BODY_BYTES:
             return 413, {"error": "request body too large"}
         payload = {}
