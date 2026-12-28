@@ -1007,6 +1007,8 @@ class SaaSService:
         order = None
         refund_amount = None
         period_end = time.time() + 30 * 86400
+        activated = False
+        requires_review = False
         with self.lock:
             existing = self._one("SELECT * FROM billing_events WHERE idempotency_key=?", (key,))
             if existing:
@@ -1106,9 +1108,22 @@ class SaaSService:
                             and sub["current_period_end"]
                             and float(sub["current_period_end"]) > time.time()):
                         period_end = float(sub["current_period_end"]) + 30 * 86400
-                    self.db.execute("UPDATE workspaces SET plan=? WHERE id=?", (plan, workspace_id))
-                    self.db.execute("INSERT OR REPLACE INTO subscriptions VALUES(?,?,'active',?,?,?)",
-                        (workspace_id, plan, provider, provider_ref, period_end))
+                    newer = self._one(
+                        "SELECT provider_ref FROM checkout_orders WHERE workspace_id=? "
+                        "AND status IN ('paid','partially_refunded') AND created_at>? "
+                        "AND plan!=? LIMIT 1", (workspace_id, checkout["created_at"] or 0, plan))
+                    if newer:
+                        # Real payment received for an obsolete checkout.
+                        # Keep it refundable and visible in billing history,
+                        # but never overwrite the newer purchased plan.
+                        requires_review = True
+                        if sub and sub["current_period_end"]:
+                            period_end = float(sub["current_period_end"])
+                    else:
+                        self.db.execute("UPDATE workspaces SET plan=? WHERE id=?", (plan, workspace_id))
+                        self.db.execute("INSERT OR REPLACE INTO subscriptions VALUES(?,?,'active',?,?,?)",
+                            (workspace_id, plan, provider, provider_ref, period_end))
+                        activated = True
                     self.db.execute("UPDATE checkout_orders SET status='paid',paid_at=? WHERE provider_ref=?",
                         (time.time(), match_ref))
                 elif is_refund:
@@ -1174,7 +1189,8 @@ class SaaSService:
                 renewal=time.strftime("%d %b %Y", time.gmtime(period_end)))
         current = self._one("SELECT plan FROM workspaces WHERE id=?", (workspace_id,))
         return 200, {"ok": True, "event": event,
-                     "activated": bool(is_success),
+                     "activated": activated,
+                     "requires_review": requires_review,
                      "plan": current["plan"] if current else plan,
                      "order": order}
 
