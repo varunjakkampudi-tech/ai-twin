@@ -10,9 +10,18 @@ The suites already run as plain CI steps; this step re-runs them
 under coverage so the number is measured, never estimated. No keys,
 no network: same offline suites, same fail-closed behaviour.
 
-Usage: python3 qa/coverage-check.py [--fail-under 80]
+Usage: python3 qa/coverage-check.py [--fail-under 85]
+       [--per-file-floor 55]
 Requires: coverage (pinned in .github/workflows/ci.yml).
+
+Threshold parsing is strict (argparse): an unknown/misspelled flag,
+a missing value, or a value outside 0-100 is an error, never a
+silently disabled ratchet. ``--fail-under=85`` and ``--fail-under
+85`` are both accepted. The per-file floor applies to backend/
+modules (agent/ops are covered by the total ratchet); it fails
+closed when no backend files were measured at all.
 """
+import argparse
 import os
 import pathlib
 import subprocess
@@ -30,13 +39,51 @@ SUITES = [
 ]
 
 
+def _threshold(text):
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"threshold must be a number, got {text!r}")
+    if not 0.0 <= value <= 100.0:
+        raise argparse.ArgumentTypeError(
+            f"threshold must be between 0 and 100, got {value}")
+    return value
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        description="Coverage report + ratchet over the Python suites.")
+    parser.add_argument("--fail-under", type=_threshold, default=0.0,
+                        help="minimum total coverage %% (0-100)")
+    parser.add_argument("--per-file-floor", type=_threshold, default=0.0,
+                        help="minimum coverage %% for each backend/ "
+                             "module (0-100)")
+    return parser.parse_args(argv)
+
+
+def backend_files_below(files, floor):
+    """(below, measured): backend modules under ``floor`` and how
+    many backend modules were measured. ``measured == 0`` means the
+    floor would pass vacuously and must be treated as a failure."""
+    bad, measured = [], 0
+    for name, info in files.items():
+        normalized = name.replace("\\", "/")
+        is_backend = (normalized.startswith("backend/")
+                      or "/backend/" in normalized)
+        if (is_backend and "/tests/" not in normalized
+                and not normalized.endswith(("__main__.py", "__init__.py"))):
+            measured += 1
+            pct = info.get("summary", {}).get("percent_covered", 0)
+            if pct < floor:
+                bad.append(f"{name} {pct:.1f}%")
+    return sorted(bad), measured
+
+
 def main(argv):
-    fail_under = 0.0
-    if "--fail-under" in argv:
-        fail_under = float(argv[argv.index("--fail-under") + 1])
-    per_file_floor = 0.0
-    if "--per-file-floor" in argv:
-        per_file_floor = float(argv[argv.index("--per-file-floor") + 1])
+    args = parse_args(argv)
+    fail_under = args.fail_under
+    per_file_floor = args.per_file_floor
     with tempfile.TemporaryDirectory() as tmp:
         data_file = str(pathlib.Path(tmp) / ".coverage")
         # Ops (and some agent) tests exercise scripts as subprocesses;
@@ -74,10 +121,18 @@ def main(argv):
                 print(f"FAIL  coverage: {name} suite failed under "
                       f"coverage (exit {proc.returncode})")
                 return proc.returncode
-        subprocess.run(
+        combine = subprocess.run(
             [sys.executable, "-m", "coverage", "combine",
              f"--data-file={data_file}"],
             cwd=tmp, capture_output=True, text=True)
+        if combine.returncode != 0:
+            # Reporting from a partially combined data file could
+            # pass the ratchet on one suite's numbers alone.
+            print(combine.stdout, end="")
+            print(combine.stderr, end="", file=sys.stderr)
+            print("FAIL  coverage: combine failed; refusing to report "
+                  "from partial data")
+            return 1
         report = subprocess.run(
             [sys.executable, "-m", "coverage", "report",
              f"--data-file={data_file}", "--skip-covered",
@@ -102,21 +157,21 @@ def main(argv):
                 [sys.executable, "-m", "coverage", "json",
                  f"--data-file={data_file}", "-o", "-"],
                 cwd=ROOT, capture_output=True, text=True)
+            if js.returncode != 0:
+                print(js.stderr, end="", file=sys.stderr)
+                print("FAIL  coverage: coverage json failed; per-file "
+                      "floor cannot be verified")
+                return 1
             try:
                 files = _json.loads(js.stdout).get("files", {})
             except Exception:
                 print("FAIL  coverage: could not parse coverage json")
                 return 1
-            bad = []
-            for name, info in files.items():
-                is_backend = (name.startswith("backend/")
-                              or "/backend/" in name)
-                if (is_backend and "/tests/" not in name
-                        and not name.endswith(
-                            ("__main__.py", "__init__.py"))):
-                    pct = info.get("summary", {}).get("percent_covered", 0)
-                    if pct < per_file_floor:
-                        bad.append(f"{name} {pct:.1f}%")
+            bad, measured = backend_files_below(files, per_file_floor)
+            if measured == 0:
+                print("FAIL  coverage: no backend files measured; "
+                      "per-file floor would pass vacuously")
+                return 1
             if bad:
                 print(f"FAIL  coverage: backend files below {per_file_floor}%: "
                       + ", ".join(sorted(bad)))

@@ -7,7 +7,7 @@
   "name": "viswatra-ai-twin-studio",
   "private": true,
   "scripts": {
-    "check": "node --check assets/lib.js && node --check assets/content.js && node --check assets/control.js && node --check assets/live-status.js && node --check assets/import-validate.js && node --check assets/app.js && node qa/lib-check.mjs && node qa/control-check.mjs && node qa/live-check.mjs",
+    "check": "node --check assets/lib.js && node --check assets/content.js && node --check assets/control.js && node --check assets/live-status.js && node --check assets/import-validate.js && node --check assets/app.js && node qa/lib-check.mjs && node qa/control-check.mjs && node qa/live-check.mjs && node qa/app-check.mjs",
     "lint": "eslint assets qa eslint.config.mjs",
     "check:qa": "python3 qa/secret-scan.py --self-test && python3 qa/secret-scan.py && python3 qa/openapi-contract-check.py && python3 qa/static-a11y.py"
   },

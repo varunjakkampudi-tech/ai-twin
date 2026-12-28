@@ -4,8 +4,9 @@
    notes / requirements, scripts, knowledge base and render queue.
    Data stays in this browser (localStorage) unless the user connects a
    backend in Settings; then only the actions they press (test, sync,
-   create session, takeover event) call that backend. The backend URL and
-   token live in sessionStorage only — never localStorage, never export. */
+   create session, takeover event) call that backend. The backend URL
+   lives in sessionStorage only; every token (backend, SaaS, booking)
+   is memory-only — never web storage, never export. */
 
 const main = document.querySelector('#main');
 /* Live phase / usage / participant-consent helpers: assets/live-status.js */
@@ -60,19 +61,48 @@ const store = {
   }
 };
 
-/* ---------- Backend connection (sessionStorage only) ----------
-   URL + token are kept for this tab session only: never localStorage,
-   never in the JSON export, and cleared with all local data. "Connected"
-   is claimed only after a successful test in this page load; otherwise
-   the studio is honestly a local preview. */
-/* SaaS session token: memory-only closure variable, never a window
-   property and never web storage, so other scripts cannot read it off
-   window/sessionStorage; cleared on sign-out, account delete and
-   clear-all. Residual risk + HttpOnly-cookie future: docs/AUDIT-FINAL-2026-12-28.md. */
+/* ---------- Backend connection ----------
+   URL + backend session id are kept for this tab session only
+   (sessionStorage): never localStorage, never in the JSON export, and
+   cleared with all local data. "Connected" is claimed only after a
+   successful test in this page load; otherwise the studio is honestly
+   a local preview. */
+/* Tokens are memory-only closure variables, never window properties
+   and never web storage: anything in local/sessionStorage is readable
+   by every script in this origin and survives in duplicated tabs, so
+   the backend bridge token moved here too (it was sessionStorage).
+   A reload therefore forgets every token and the user re-enters /
+   signs in again — deliberate. Cleared on sign-out, account delete,
+   disconnect and clear-all. Residual risk (live XSS can still call
+   the API while the page lives) + HttpOnly-cookie future:
+   docs/AUDIT-FINAL-2026-12-28.md. */
 let saasToken = '';
+let backendToken = '';
+/* Booking tokens by booking id, memory-only like every other token.
+   The server stores only a hash and issues the token once, so losing
+   this map (reload/sign-out) is exactly the recovery case the booking
+   UI handles: paste a copied token, or release the hold and rebook. */
+const bookingTokens = new Map();
+/* One in-flight booking attempt kept for safe retry: same workspace,
+   slot and idempotency key, so a retry after a lost response replays
+   on the server instead of double-booking. Any payload change mints
+   a fresh key (the server returns the old booking for a reused key,
+   whatever slot the retry asks for). */
+let pendingBooking = null;
+function clearBookingState() {
+  bookingTokens.clear();
+  pendingBooking = null;
+}
+function clearTokenState() {
+  saasToken = '';
+  backendToken = '';
+  clearBookingState();
+}
 const BACKEND_URL_KEY = 'twin-backend-url';
-const BACKEND_TOKEN_KEY = 'twin-backend-token';
 const BACKEND_SESSION_KEY = 'twin-backend-session';
+/* Pre-fix builds kept the bridge token in sessionStorage; purge any
+   leftover on load so an upgraded tab does not keep it readable. */
+const LEGACY_BACKEND_TOKEN_KEY = 'twin-backend-token';
 function sessionGet(key) {
   try { return sessionStorage.getItem(key) || ''; } catch { return ''; }
 }
@@ -92,8 +122,9 @@ const backendState = {
   lastError: '',
   message: ''
 };
+sessionSet(LEGACY_BACKEND_TOKEN_KEY, '');
 function backendConfig() {
-  return { url: sessionGet(BACKEND_URL_KEY), token: sessionGet(BACKEND_TOKEN_KEY) };
+  return { url: sessionGet(BACKEND_URL_KEY), token: backendToken };
 }
 function normalizeBackendUrl(raw) {
   const value = String(raw || '').trim().replace(/\/+$/, '');
@@ -111,7 +142,12 @@ async function backendFetch(path, options) {
   const base = normalizeBackendUrl(url);
   if (!base) throw new Error('Enter a valid backend URL (https://…) in Settings first');
   const opts = options || {};
-  if (!token && !opts.allowAnonymous) throw new Error('Enter the backend token in Settings first');
+  /* Token isolation: an explicit tokenOverride (SaaS calls) is used
+     exactly as given — empty means anonymous, never "fall back to the
+     backend bridge token". Without an override only the bridge token
+     is sent. The two credentials must never substitute for each other. */
+  const effectiveToken = 'tokenOverride' in opts ? (opts.tokenOverride || '') : token;
+  if (!effectiveToken && !opts.allowAnonymous) throw new Error('Enter the backend token in Settings first');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10000);
   let response;
@@ -119,7 +155,7 @@ async function backendFetch(path, options) {
     response = await fetch(base + path, {
       method: opts.method || 'GET',
       headers: {
-        Authorization: 'Bearer ' + (opts.tokenOverride || token),
+        ...(effectiveToken ? { Authorization: 'Bearer ' + effectiveToken } : {}),
         ...(opts.body !== undefined ? { 'Content-Type': 'application/json' } : {})
       },
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
@@ -1398,6 +1434,53 @@ function notesMarkdown(list) {
   return lines.join('\n');
 }
 
+/* Competitor-wiring exports (studio mirror of
+   agent/src/meeting_toolkit.py): the formats rivals paywall, with the
+   same columns, formula-injection guard and sensitive-number
+   redaction. Studio notes carry no owner/due date, so those stay
+   explicit ("unassigned" / blank) instead of being invented; that is
+   also why no .ics export is offered here — a calendar file needs a
+   real due date, and reminder_schedule() flags undated items for
+   review rather than guessing one. */
+function redactExportText(value) {
+  return String(value || '').trim()
+    .replace(/\b(?:\d[ -]?){12,19}\b/g, '[redacted]')
+    .replace(/\b(password|api[_-]?key|secret|token)(\s*[:=]\s*)\S+/gi,
+      (match, label, sep) => label + sep + '[redacted]');
+}
+function csvCell(value) {
+  let text = redactExportText(value);
+  if (/^[=+\-@\t\r]/.test(text)) text = "'" + text;
+  return /[",\n\r]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+}
+function actionItemsCsv(list) {
+  const rows = [['task', 'owner', 'due', 'status']];
+  list.filter((n) => n.type === 'action').forEach((n) => {
+    rows.push([n.title || 'Untitled', 'unassigned', '',
+      n.done ? 'done' : 'open']);
+  });
+  return rows.map((row) => row.map(csvCell).join(',')).join('\n') + '\n';
+}
+function summaryText(list) {
+  const lines = ['Meeting summary', '',
+    'AI disclosure given: yes — captured by a disclosed AI representative, not a human.',
+    'Owner review required before sharing or acting on this summary.'];
+  const section = (title, items, render) => {
+    lines.push('', title);
+    if (items.length) items.forEach((n) => lines.push(render(n)));
+    else lines.push('- None captured');
+  };
+  section('Requirements', list.filter((n) => n.type === 'requirement'),
+    (n) => `- ${redactExportText(n.title)}`);
+  section('Action items', list.filter((n) => n.type === 'action'),
+    (n) => `- [${n.done ? 'x' : ' '}] ${redactExportText(n.title)} (owner: unassigned, no due date)`);
+  section('Open questions', list.filter((n) => n.type === 'question'),
+    (n) => `- ${redactExportText(n.title)}`);
+  section('Notes', list.filter((n) => n.type === 'note'),
+    (n) => `- ${redactExportText(n.title)}`);
+  return lines.join('\n') + '\n';
+}
+
 function viewNotes() {
   const ms = meetings();
   const editing = notes().find((n) => n.id === editingNoteId) || null;
@@ -1433,6 +1516,8 @@ function viewNotes() {
           <button class="btn" type="button" id="gen-brief">Generate brief</button>
           <button class="btn ghost" type="button" id="export-brief">Brief .md</button>
           <button class="btn ghost" type="button" id="export-crm">CRM JSON</button>
+          <button class="btn ghost" type="button" id="export-actions-csv">Action items .csv</button>
+          <button class="btn ghost" type="button" id="export-summary-txt">Summary .txt</button>
         </div>
         <div class="readonly-box" id="brief-preview" aria-live="polite">Generate a brief from your notes.</div>
       </div>
@@ -1533,6 +1618,14 @@ function bindNotes() {
       disclosure: 'Captured by disclosed AI representative; owner review required.'
     }, null, 2), 'application/json;charset=utf-8');
     say('CRM export downloaded');
+  });
+  document.querySelector('#export-actions-csv')?.addEventListener('click', () => {
+    download('ai-twin-action-items.csv', actionItemsCsv(notes()), 'text/csv;charset=utf-8');
+    say('Action items CSV exported — owners/dates are not captured in studio notes yet');
+  });
+  document.querySelector('#export-summary-txt')?.addEventListener('click', () => {
+    download('ai-twin-meeting-summary.txt', summaryText(notes()), 'text/plain;charset=utf-8');
+    say('Plain-text summary exported');
   });
   document.querySelector('#cancel-edit')?.addEventListener('click', () => { editingNoteId = ''; render(); });
   document.querySelector('#note-form')?.addEventListener('submit', (event) => {
@@ -1854,12 +1947,12 @@ function clearAllLocalData() {
     Object.keys(localStorage).filter((k) => k.startsWith('twin-'))
       .forEach((k) => localStorage.removeItem(k));
   } catch { warnStorageFailure(); }
-  /* Backend URL/token/session are session-only, but clearing everything
-     must forget them too. */
+  /* Backend URL/session are session-only and tokens memory-only, but
+     clearing everything must forget all of them too. */
   sessionSet(BACKEND_URL_KEY, '');
-  sessionSet(BACKEND_TOKEN_KEY, '');
+  sessionSet(LEGACY_BACKEND_TOKEN_KEY, '');
   sessionSet(BACKEND_SESSION_KEY, '');
-  saasToken = '';
+  clearTokenState();
   backendState.connected = false;
   backendState.health = null;
   backendState.metrics = null;
@@ -1946,9 +2039,11 @@ function viewSettings() {
   <section class="panel section" style="margin-top:36px" aria-labelledby="backend-title">
     <h3 id="backend-title">Backend connection</h3>
     <p class="mut">Optional. Connect the AI Twin backend to sync notes and knowledge and to
-    create backend sessions. The URL and token are kept in this tab's session storage only —
-    never in local storage, never in the JSON export, and forgotten when the tab closes or
-    you clear all data. Without a tested connection this studio is a local preview only.
+    create backend sessions. The URL is kept in this tab's session storage only and the
+    token only in this page's memory — never in local or session storage, never in the
+    JSON export, and forgotten on reload, when the tab closes, or when you clear all data.
+    After a reload you will need to paste the token again; that is deliberate, so no
+    script can read it back out of browser storage. Without a tested connection this studio is a local preview only.
     The backend must allow this site's origin (CORS) or be served from the same origin.</p>
     <p><span class="pill ${backendState.connected ? 'ok' : 'gold'}" id="backend-pill">${backendState.connected ? 'Connected' : 'Not connected — local preview'}</span>
     ${backendState.sessionId ? `<span class="pill navy">Backend session ${esc(backendState.sessionId.slice(0, 8))}…</span>` : ''}</p>
@@ -1961,8 +2056,8 @@ function viewSettings() {
       <div>
         <label for="backend-token">Backend token</label>
         <input id="backend-token" type="password" autocomplete="off"
-          placeholder="${backend.token ? 'Saved for this tab — leave blank to keep' : 'Paste the backend token'}">
-        <p class="hint">Session storage only. Never exported.</p>
+          placeholder="${backend.token ? 'Entered for this page — leave blank to keep' : 'Paste the backend token'}">
+        <p class="hint">Memory only — never stored in the browser, never exported, forgotten on reload.</p>
       </div>
     </div>
     <label for="backend-consent-subject">Consent subject ID (required to create a backend session)</label>
@@ -1994,8 +2089,8 @@ function viewSettings() {
     above. Creating a backend session records consent and the session on that backend.
     Meetings, participants, scripts and session history are <strong>not</strong> uploaded yet —
     there is no automatic or background sync, and nothing is sent anywhere without a
-    connected backend and your explicit action. The backend token stays in session storage
-    for this tab only and is never exported.</p>
+    connected backend and your explicit action. The backend token stays only in this
+    page's memory and is never exported.</p>
     <p class="mut"><strong>Migration path when backend storage is ready:</strong>
     1) export a JSON backup from “Your data” above and store it safely;
     2) connect and test the backend, then sync notes + knowledge and check the counts match;
@@ -2055,8 +2150,9 @@ function bindSettings() {
     backendPill.textContent = backendState.connected ? 'Connected' : 'Not connected — local preview';
     backendPill.className = 'pill ' + (backendState.connected ? 'ok' : 'gold');
   };
-  /* Read the form into sessionStorage. A blank token field keeps the
-     token already saved for this tab (it is never rendered back). */
+  /* Read the form: URL to sessionStorage, token to memory only. A
+     blank token field keeps the token already entered for this page
+     (it is never rendered back). */
   const saveBackendForm = () => {
     const urlInput = document.querySelector('#backend-url');
     const tokenInput = document.querySelector('#backend-token');
@@ -2064,11 +2160,13 @@ function bindSettings() {
     if (url === null) throw new Error('Enter a valid backend URL starting with https:// (or http:// for local testing)');
     if (!url) throw new Error('Enter the backend URL first');
     const typedToken = tokenInput ? tokenInput.value.trim() : '';
-    const token = typedToken || sessionGet(BACKEND_TOKEN_KEY);
+    const token = typedToken || backendToken;
     if (!token) throw new Error('Enter the backend token first');
-    if (!sessionSet(BACKEND_URL_KEY, url) || !sessionSet(BACKEND_TOKEN_KEY, token)) {
-      throw new Error('Session storage is blocked — the connection cannot be kept for this tab');
+    if (!sessionSet(BACKEND_URL_KEY, url)) {
+      throw new Error('Session storage is blocked — the backend URL cannot be kept for this tab');
     }
+    backendToken = token;
+    sessionSet(LEGACY_BACKEND_TOKEN_KEY, '');
     if (tokenInput) tokenInput.value = '';
     return { url, token };
   };
@@ -2209,9 +2307,9 @@ function bindSettings() {
 
   document.querySelector('#backend-disconnect')?.addEventListener('click', () => {
     sessionSet(BACKEND_URL_KEY, '');
-    sessionSet(BACKEND_TOKEN_KEY, '');
+    sessionSet(LEGACY_BACKEND_TOKEN_KEY, '');
     sessionSet(BACKEND_SESSION_KEY, '');
-  saasToken = '';
+    clearTokenState();
     backendState.connected = false;
     backendState.health = null;
     backendState.metrics = null;
@@ -2296,6 +2394,103 @@ function viewNotFound() {
 }
 
 
+/* Usage forecast (studio mirror of meeting_toolkit.forecast_usage):
+   period-average burn rate projected to period end, 50/80/95%
+   thresholds, no exhaustion date promised on low data. The studio
+   has no daily history, so unlike the agent helper there is no
+   last-7-day blend — the method line says so. */
+function usageForecast(u, nowSec) {
+  const included = Number(u && u.included_minutes);
+  const used = Number(u && u.used_minutes);
+  const start = Number(u && u.period_start);
+  const end = Number(u && u.period_end);
+  if (!(included > 0) || !(used >= 0) || !(end > start)) return null;
+  const now = nowSec || Date.now() / 1000;
+  const totalDays = (end - start) / 86400;
+  const elapsedDays = Math.min(Math.max((now - start) / 86400, 0), totalDays);
+  const remainingDays = totalDays - elapsedDays;
+  const usedPct = Math.round(1000 * used / included) / 10;
+  const burn = elapsedDays > 0 ? used / elapsedDays : 0;
+  const projected = used + burn * remainingDays;
+  const lowData = elapsedDays < 3 || used === 0;
+  let exhaustion = null;
+  if (used >= included) exhaustion = now;
+  else if (!lowData && burn > 0 && remainingDays > 0) {
+    const daysLeft = (included - used) / burn;
+    if (daysLeft <= remainingDays) exhaustion = now + Math.ceil(daysLeft) * 86400;
+  }
+  const level = used >= included ? 'exhausted'
+    : projected > included || usedPct >= 95 ? 'critical'
+    : usedPct >= 80 ? 'warning' : usedPct >= 50 ? 'watch' : 'ok';
+  return { usedPct, projected: Math.round(projected * 10) / 10,
+    overage: Math.max(0, Math.round((projected - included) * 10) / 10),
+    exhaustion, level, confidence: lowData ? 'low' : 'medium' };
+}
+function usageForecastHtml(u) {
+  const f = usageForecast(u);
+  if (!f) return '';
+  const when = f.exhaustion
+    ? ` Projected to run out around ${esc(fmtDate(new Date(f.exhaustion * 1000).toISOString()))}.`
+    : '';
+  const over = f.overage > 0
+    ? ` Projected overage ${esc(String(f.overage))} minutes.` : '';
+  return `<p><span class="pill ${f.level === 'ok' || f.level === 'watch' ? 'gold' : 'bad'}">Usage ${esc(f.level)}</span>
+    ${esc(String(f.usedPct))}% used; projected ${esc(String(f.projected))} minutes by period end
+    (period-average pace, ${esc(f.confidence)} confidence).${over}${when}</p>`;
+}
+
+/* ---------- Slot booking (idempotency-safe, token recovery) ----------
+   Server contract (backend/saas.py, read-only here): reserve returns
+   the booking token exactly once and stores only its hash; replaying
+   the same idempotency key returns the same booking WITHOUT the
+   token; confirming requires the token; the owner may cancel/release
+   a hold without it. So the UI must (a) retry a lost response with
+   the identical key+payload, never a fresh key, and (b) when a held
+   booking has no token in page memory (reload, sign-out, lost first
+   response), offer paste-a-copied-token or release-and-rebook —
+   never pretend the token can be re-issued. */
+function bookingIdempotencyKey() {
+  const cryptoObj = window.crypto;
+  if (cryptoObj && cryptoObj.randomUUID) return cryptoObj.randomUUID();
+  return `bk-${uid()}-${uid()}-${Date.now().toString(36)}`;
+}
+const fmtEpoch = (sec) => fmtDate(new Date(Number(sec) * 1000).toISOString());
+function bookingHtml(booking, note) {
+  const b = booking || {};
+  const hasToken = bookingTokens.has(b.id);
+  const actions = [];
+  let recovery = '';
+  if (b.status === 'held' && hasToken) {
+    actions.push(`<button class="btn small" type="button" data-bk-act="confirm" data-bid="${esc(b.id)}">Confirm booking</button>`);
+    actions.push(`<button class="btn small ghost" type="button" data-bk-act="copy-token" data-bid="${esc(b.id)}">Copy booking token</button>`);
+    actions.push(`<button class="btn small ghost" type="button" data-bk-act="cancel" data-bid="${esc(b.id)}">Cancel hold</button>`);
+  } else if (b.status === 'held') {
+    recovery = `<div class="booking-recovery">
+      <p><strong>Booking token not in this page.</strong> It was issued once at
+      reservation and the server keeps only a hash, so it cannot be shown or
+      re-issued here. If you copied it, paste it to confirm. Otherwise release
+      this hold and reserve again to get a fresh token — or let the hold expire.</p>
+      <label for="bk-token-${esc(b.id)}">Booking token (if you copied it)</label>
+      <input id="bk-token-${esc(b.id)}" class="bk-token-input" type="password"
+        autocomplete="off" placeholder="Paste the booking token">
+      <div class="actions booking-actions">
+        <button class="btn small" type="button" data-bk-act="confirm-pasted" data-bid="${esc(b.id)}">Confirm with pasted token</button>
+        <button class="btn small ghost" type="button" data-bk-act="release" data-bid="${esc(b.id)}">Release hold &amp; book again</button>
+      </div></div>`;
+  } else if (b.status === 'confirmed') {
+    actions.push(`<button class="btn small ghost" type="button" data-bk-act="cancel" data-bid="${esc(b.id)}">Cancel booking</button>`);
+  }
+  return `<article class="item booking-item">
+    <div class="item-head"><h3>${esc(fmtEpoch(b.slot_start))} – ${esc(fmtEpoch(b.slot_end))}</h3>
+    <span class="pill ${b.status === 'confirmed' ? 'ok' : b.status === 'held' ? 'gold' : 'bad'}">${esc(b.status || 'unknown')}</span></div>
+    ${note ? `<p>${esc(note)}</p>` : ''}
+    <p class="small-text">Booking ${esc(b.id || '')}${b.status === 'held' && b.expires_at
+      ? ` · hold expires ${esc(fmtEpoch(b.expires_at))}` : ''}${b.status === 'expired' || b.status === 'cancelled'
+      ? ' · slot released' : ''}</p>
+    ${actions.length ? `<div class="actions booking-actions">${actions.join('')}</div>` : ''}
+    ${recovery}</article>`;
+}
+
 function viewAccount() {
   return `<section class="card"><h1>Account &amp; Workspace</h1>
   <p>Passwordless sign-in with email code. Workspace plans with included meeting minutes.</p>
@@ -2335,6 +2530,25 @@ function bindAccount() {
         <button class="btn small ghost" data-act="checkout" data-plan="pro" type="button">Upgrade Pro</button></div>
         <label>Invite by email <input type="email" class="ws-invite-email" autocomplete="email"></label>
         <button class="btn small" data-act="invite" type="button">Send invite</button>
+        <div class="booking-panel">
+          <h3>Book a twin slot</h3>
+          <p class="small-text">Reserve holds the slot for 15 minutes; confirm to keep it.
+          The booking token is issued once and kept only in this page's memory — copy it
+          if you may need to confirm after a reload. If a reserve request is lost, retry
+          reuses the same request so the slot is never double-booked.</p>
+          <div class="field-row">
+            <div><label for="bk-start-${esc(w.id)}">Slot start</label>
+            <input id="bk-start-${esc(w.id)}" class="bk-start" type="datetime-local"></div>
+            <div><label for="bk-end-${esc(w.id)}">Slot end</label>
+            <input id="bk-end-${esc(w.id)}" class="bk-end" type="datetime-local"></div>
+          </div>
+          <div class="actions booking-actions">
+            <button class="btn small" data-bk="reserve" type="button">Reserve slot</button>
+            <button class="btn small ghost" data-bk="list" type="button">List bookings</button>
+          </div>
+          <div class="booking-status" role="status" aria-live="polite"></div>
+          <div class="booking-list"></div>
+        </div>
         </article>`).join('');
       box.querySelectorAll('[data-act]').forEach((btn) => btn.addEventListener('click', async () => {
         const card = btn.closest('[data-ws]');
@@ -2347,7 +2561,7 @@ function bindAccount() {
               `<li>${esc(x.email)} — ${esc(x.role)}</li>`).join('') + '</ul>';
           } else if (btn.dataset.act === 'usage') {
             const u = await saasApi(`/workspaces/${wid}/usage`);
-            detail.innerHTML = `<p>${esc(String(u.used_minutes))} of ${esc(String(u.included_minutes))} minutes used · ${esc(String(u.remaining_minutes))} remaining this period.</p>`;
+            detail.innerHTML = `<p>${esc(String(u.used_minutes))} of ${esc(String(u.included_minutes))} minutes used · ${esc(String(u.remaining_minutes))} remaining this period.</p>` + usageForecastHtml(u);
           } else if (btn.dataset.act === 'invite') {
             const email = card.querySelector('.ws-invite-email').value;
             const r = await saasApi(`/workspaces/${wid}/invites`,
@@ -2362,6 +2576,133 @@ function bindAccount() {
           }
         } catch (err) { detail.innerHTML = `<p>${esc(err.message)}</p>`; }
       }));
+      box.querySelectorAll('[data-ws]').forEach((card) => {
+        const wid = card.getAttribute('data-ws');
+        const bkStatus = card.querySelector('.booking-status');
+        const bkList = card.querySelector('.booking-list');
+        const showBooking = (booking, note) => {
+          bkList.innerHTML = bookingHtml(booking, note);
+        };
+        const attemptReserve = async () => {
+          const attempt = pendingBooking;
+          if (!attempt || attempt.workspaceId !== wid) return;
+          bkStatus.textContent = 'Reserving slot…';
+          try {
+            const out = await saasApi(`/workspaces/${wid}/bookings`, {
+              method: 'POST',
+              body: { slot_start: attempt.slotStart, slot_end: attempt.slotEnd,
+                ttl_seconds: 900, idempotency_key: attempt.idempotencyKey }
+            });
+            pendingBooking = null;
+            if (out.booking_token && out.booking && out.booking.id) {
+              bookingTokens.set(out.booking.id, out.booking_token);
+            }
+            bkStatus.textContent = out.deduplicated
+              ? 'This reserve request was already recorded — showing the original booking, no duplicate created.'
+              : 'Slot held. Confirm it before the hold expires.';
+            showBooking(out.booking, out.deduplicated && !bookingTokens.has(out.booking.id)
+              ? 'The original response (with the booking token) never reached this page.'
+              : '');
+          } catch (err) {
+            if (err.status && err.status < 500) {
+              /* Definitive server answer: this attempt is over. A 409
+                 may mean an earlier attempt did land — list bookings
+                 to see the hold and use token recovery there. */
+              pendingBooking = null;
+              bkStatus.textContent = `Reserve failed — ${err.message}.`
+                + (err.status === 409
+                  ? ' Use “List bookings” to check for an existing hold on this slot.'
+                  : '');
+            } else {
+              /* Lost response / server error: the booking may exist.
+                 Keep the identical attempt so Retry replays it with
+                 the same idempotency key instead of double-booking. */
+              bkStatus.innerHTML = `Reserve result unknown — ${esc(err.message)}. `
+                + 'The slot may already be held. Retry sends the identical request, so it cannot double-book. '
+                + '<button class="btn small" type="button" data-bk="retry">Retry reserve</button>';
+            }
+          }
+        };
+        card.querySelector('[data-bk="reserve"]')?.addEventListener('click', () => {
+          const startValue = card.querySelector('.bk-start').value;
+          const endValue = card.querySelector('.bk-end').value;
+          const slotStart = Math.floor(new Date(startValue).getTime() / 1000);
+          const slotEnd = Math.floor(new Date(endValue).getTime() / 1000);
+          if (!startValue || !endValue || !(slotEnd > slotStart)) {
+            bkStatus.textContent = 'Choose a slot start and an end after it.';
+            return;
+          }
+          if (slotEnd - slotStart > 86400) {
+            bkStatus.textContent = 'A slot can be at most 24 hours.';
+            return;
+          }
+          if (slotStart < Date.now() / 1000 - 300) {
+            bkStatus.textContent = 'Choose a slot in the future.';
+            return;
+          }
+          const fingerprint = `${wid}|${slotStart}|${slotEnd}`;
+          if (!pendingBooking || pendingBooking.fingerprint !== fingerprint) {
+            pendingBooking = { workspaceId: wid, slotStart, slotEnd,
+              fingerprint, idempotencyKey: bookingIdempotencyKey() };
+          }
+          attemptReserve();
+        });
+        bkStatus.addEventListener('click', (event) => {
+          if (event.target.closest('[data-bk="retry"]')) attemptReserve();
+        });
+        card.querySelector('[data-bk="list"]')?.addEventListener('click', async () => {
+          bkStatus.textContent = 'Loading bookings…';
+          try {
+            const out = await saasApi(`/workspaces/${wid}/bookings`);
+            const list = out.bookings || [];
+            bkList.innerHTML = list.length
+              ? list.map((b) => bookingHtml(b)).join('')
+              : '<p class="mut">No bookings in this workspace yet.</p>';
+            bkStatus.textContent = `${list.length} booking${list.length === 1 ? '' : 's'} in this workspace.`;
+          } catch (err) { bkStatus.textContent = err.message; }
+        });
+        bkList.addEventListener('click', async (event) => {
+          const btn = event.target.closest('[data-bk-act]');
+          if (!btn) return;
+          const bid = btn.dataset.bid;
+          const act = btn.dataset.bkAct;
+          if (act === 'copy-token') {
+            const token = bookingTokens.get(bid);
+            if (token) copyText(token, 'Booking token copied — store it somewhere safe; it confirms this booking');
+            return;
+          }
+          let action = act;
+          let token = bookingTokens.get(bid) || '';
+          if (act === 'confirm-pasted') {
+            action = 'confirm';
+            const input = btn.closest('.booking-item')?.querySelector('.bk-token-input');
+            token = input ? input.value.trim() : '';
+            if (!token) { bkStatus.textContent = 'Paste the booking token first, or release the hold and book again.'; return; }
+            if (input) input.value = '';
+          }
+          if (act === 'release') action = 'cancel';
+          btn.disabled = true;
+          try {
+            const out = await saasApi(`/workspaces/${wid}/bookings/${bid}`, {
+              method: 'POST', body: { action, booking_token: token }
+            });
+            if (action === 'confirm' && token) bookingTokens.set(bid, token);
+            if (action === 'cancel') {
+              bookingTokens.delete(bid);
+              if (pendingBooking && pendingBooking.workspaceId === wid) pendingBooking = null;
+            }
+            bkStatus.textContent = action === 'confirm'
+              ? 'Booking confirmed.'
+              : 'Hold released — reserve again to get a fresh booking token.';
+            showBooking(out.booking);
+          } catch (err) {
+            btn.disabled = false;
+            bkStatus.textContent = action === 'confirm'
+              ? `Confirm failed — ${err.message}. Check the token, or release the hold and book again.`
+              : `${err.message}`;
+          }
+        });
+      });
     } catch (err) { box.innerHTML = `<p>${esc(err.message)}</p>`; }
   };
   document.querySelector('#saas-otp')?.addEventListener('click', async () => {
@@ -2377,6 +2718,7 @@ function bindAccount() {
         email: document.querySelector('#saas-email').value,
         code: document.querySelector('#saas-code').value}});
       if (out.token) {
+        clearBookingState(); /* never carry another account's booking tokens */
         saasToken = out.token;
         status('Signed in.');
         loadWorkspaces();
@@ -2388,6 +2730,7 @@ function bindAccount() {
     try { await saasApi('/auth/logout', {method: 'POST', body: {}}); }
     catch (err) { revoked = false; status(`Sign-out revocation failed (${err.message}). Local token cleared; server session may remain until expiry — retry sign-in/out.`); }
     saasToken = '';
+    clearBookingState();
     if (revoked) status('Signed out.');
     document.querySelector('#saas-workspaces').innerHTML = '<p class="mut">Signed out.</p>';
   });
@@ -2411,6 +2754,7 @@ function bindAccount() {
     try {
       await saasApi('/account', {method: 'DELETE'});
       saasToken = '';
+      clearBookingState();
       status('Account deleted.');
     } catch (err) { status(err.message); }
   });

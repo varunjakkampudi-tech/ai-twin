@@ -89,9 +89,15 @@ checks = {
         ))
     and "takeover_requested" in modules["control.js"]
     and "/control" in js and "controlRequest(action)" in js,
-    # Backend URL/token: sessionStorage only, never localStorage/export.
-    "backend-token-session-only": "sessionStorage" in js
-    and "twin-backend-token" in js
+    # Tokens memory-only (backend/SaaS/booking): never web storage or
+    # export; only the backend URL/session id use sessionStorage, and
+    # any legacy sessionStorage token is purged on load.
+    "tokens-memory-only": "let backendToken = ''" in js
+    and "const bookingTokens = new Map()" in js
+    and "sessionSet(LEGACY_BACKEND_TOKEN_KEY, '')" in js
+    and not re.search(
+        r"(?:local|session)Storage\.setItem\([^)]*token", js, re.I)
+    and "sessionSet(BACKEND_TOKEN_KEY" not in js
     and not re.search(r"localStorage\.(?:setItem|getItem)\([^)]*backend", js)
     and "backend" not in export_keys_block
     and "emergencyStop" not in export_keys_block,
