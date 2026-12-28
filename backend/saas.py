@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import base64
 import json
+import math
 import os
 import re
 import secrets
@@ -35,6 +37,10 @@ PLANS = {
     "pro": {"price_inr": 9999, "minutes": 750, "seats": 10},
     "team": {"price_inr": 24999, "minutes": 2000, "seats": 25},
 }
+GST_RATE = 0.18  # plan prices are ex-GST (docs/BUDGET-PRICING.md)
+def gst_breakdown(plan):
+    ex = PLANS[plan]["price_inr"]; gst = round(ex * GST_RATE, 2)
+    return {"amount_ex_gst_inr": ex, "gst_inr": gst, "amount_inr": round(ex + gst, 2), "amount_paise": int(round((ex + gst) * 100))}
 ROLES = {"member": 1, "operator": 2, "admin": 3, "owner": 4}
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -173,66 +179,108 @@ class EmailSender:
 
 class BillingProvider:
     name = "none"
-
-    def create_checkout(self, workspace_id, plan):
-        return None  # no live keys -> no checkout, fail closed
-
+    def create_checkout(self, workspace_id, plan, success_url="", cancel_url=""):
+        return None
     def verify_webhook(self, body: bytes, signature: str) -> bool:
         return False
 
+def _http_json(url, headers, data, timeout=15):
+    req = urllib.request.Request(url, data=data, method="POST", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode() or "{}")
+        except Exception:
+            return e.code, {}
+    except Exception:
+        return 0, {}
 
 class RazorpayProvider(BillingProvider):
     name = "razorpay"
-
-    def __init__(self, key_id="", key_secret="", webhook_secret=""):
+    def __init__(self, key_id="", key_secret="", webhook_secret="", transport=None):
         self.key_id, self.key_secret = key_id, key_secret
         self.webhook_secret = webhook_secret
-
-    def create_checkout(self, workspace_id, plan):
+        self._transport = transport
+    def create_checkout(self, workspace_id, plan, success_url="", cancel_url=""):
         if not (self.key_id and self.key_secret):
             return None
-        return {"provider": self.name, "workspace_id": workspace_id,
-                "plan": plan, "amount_inr": PLANS[plan]["price_inr"],
-                "status": "requires_provider_call"}
-
+        amt = gst_breakdown(plan)
+        payload = json.dumps({"amount": amt["amount_paise"], "currency": "INR",
+            "receipt": f"{workspace_id[:20]}-{plan}",
+            "notes": {"workspace_id": workspace_id, "plan": plan}}).encode()
+        auth = base64.b64encode(f"{self.key_id}:{self.key_secret}".encode()).decode()
+        headers = {"Authorization": f"Basic {auth}", "Content-Type": "application/json"}
+        status, data = (self._transport("https://api.razorpay.com/v1/orders", headers, payload)
+                        if self._transport else _http_json("https://api.razorpay.com/v1/orders", headers, payload))
+        if status not in (200, 201) or not data.get("id"):
+            return None
+        return {"provider": self.name, "workspace_id": workspace_id, "plan": plan,
+                "order_id": data["id"], "key_id": self.key_id, "currency": "INR",
+                "status": "created", **amt}
     def verify_webhook(self, body, signature):
         if not self.webhook_secret:
             return False
-        expected = hmac.new(self.webhook_secret.encode(), body,
-                            hashlib.sha256).hexdigest()
+        expected = hmac.new(self.webhook_secret.encode(), body, hashlib.sha256).hexdigest()
         return hmac.compare_digest(expected, signature or "")
-
 
 class StripeProvider(BillingProvider):
     name = "stripe"
-
-    def __init__(self, secret_key="", webhook_secret=""):
+    def __init__(self, secret_key="", webhook_secret="", transport=None, tolerance=300):
         self.secret_key, self.webhook_secret = secret_key, webhook_secret
-
-    def create_checkout(self, workspace_id, plan):
+        self._transport = transport
+        self.tolerance = tolerance
+    def create_checkout(self, workspace_id, plan, success_url="", cancel_url=""):
         if not self.secret_key:
             return None
-        return {"provider": self.name, "workspace_id": workspace_id,
-                "plan": plan, "amount_inr": PLANS[plan]["price_inr"],
-                "status": "requires_provider_call"}
-
+        amt = gst_breakdown(plan)
+        import urllib.parse as _up
+        form = {"mode": "payment",
+                "success_url": success_url or "https://example.invalid/success",
+                "cancel_url": cancel_url or "https://example.invalid/cancel",
+                "line_items[0][quantity]": "1",
+                "line_items[0][price_data][currency]": "inr",
+                "line_items[0][price_data][unit_amount]": str(amt["amount_paise"]),
+                "line_items[0][price_data][product_data][name]": f"AI Twin {plan} (incl. GST)",
+                "metadata[workspace_id]": workspace_id, "metadata[plan]": plan}
+        payload = _up.urlencode(form).encode()
+        headers = {"Authorization": f"Bearer {self.secret_key}",
+                   "Content-Type": "application/x-www-form-urlencoded"}
+        status, data = (self._transport("https://api.stripe.com/v1/checkout/sessions", headers, payload)
+                        if self._transport else _http_json("https://api.stripe.com/v1/checkout/sessions", headers, payload))
+        if status not in (200, 201) or not data.get("url"):
+            return None
+        return {"provider": self.name, "workspace_id": workspace_id, "plan": plan,
+                "session_id": data.get("id", ""), "checkout_url": data["url"],
+                "currency": "INR", "status": "created", **amt}
     def verify_webhook(self, body, signature):
         if not self.webhook_secret or not signature:
             return False
-        parts = dict(p.split("=", 1) for p in signature.split(",")
-                     if "=" in p)
-        ts, sig = parts.get("t", ""), parts.get("v1", "")
+        ts = ""
+        sigs = []
+        for part in signature.split(","):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if k.strip() == "t":
+                    ts = v.strip()
+                elif k.strip() == "v1":
+                    sigs.append(v.strip())
+        try:
+            ts_int = int(ts)
+        except ValueError:
+            return False
+        if abs(time.time() - ts_int) > self.tolerance:
+            return False
         expected = hmac.new(self.webhook_secret.encode(),
-                            f"{ts}.".encode() + body,
-                            hashlib.sha256).hexdigest()
-        return bool(sig) and hmac.compare_digest(expected, sig)
-
+                            f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
+        return any(hmac.compare_digest(expected, sig) for sig in sigs)
 
 class SaaSService:
     def __init__(self, db_path=":memory:", email_sender=None,
                  billing=None, otp_ttl=600, token_ttl=7 * 86400,
                  expose_otp_for_tests=False, admin_emails=None,
-                 health_provider=None):
+                 health_provider=None, otp_secret=None):
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.lock = threading.RLock()  # shared sqlite conn: all DB access serialized
@@ -241,6 +289,7 @@ class SaaSService:
                                     "stripe": StripeProvider()}
         self.otp_ttl, self.token_ttl = otp_ttl, token_ttl
         self.expose_otp = expose_otp_for_tests
+        self._otp_secret = (otp_secret or os.environ.get("SAAS_OTP_SECRET") or os.environ.get("OTP_HASH_SECRET") or secrets.token_hex(32)).encode()
         with self.lock:
             for version, ddl in MIGRATIONS:
                 self.db.executescript(ddl)
@@ -288,6 +337,8 @@ class SaaSService:
             user["_role"] = role
         return user, None
 
+    def _otp_hash(self, email, code):
+        return hmac.new(self._otp_secret, f"{email}:{code}".encode(), hashlib.sha256).hexdigest()
     # -- auth ---------------------------------------------------------
     def request_otp(self, email):
         # Per-email bucket: max 3 codes / 10 min; reissue invalidates prior.
@@ -305,7 +356,7 @@ class SaaSService:
             self.db.execute("UPDATE otp_codes SET used_at=? WHERE email=? AND used_at IS NULL", (time.time(), email))
             self.db.execute(
                 "INSERT INTO otp_codes VALUES(?,?,?,?,0,NULL)",
-                (uuid.uuid4().hex, email, _hash(email + code),
+                (uuid.uuid4().hex, email, self._otp_hash(email, code),
                  time.time() + self.otp_ttl))
             self.db.commit()
         sent = self.email_sender.send_otp(email, code)
@@ -326,7 +377,7 @@ class SaaSService:
             if row["attempts"] >= 5:
                 return 429, {"error": "too many attempts"}
             if not hmac.compare_digest(row["code_hash"],
-                                       _hash(email + str(code))):
+                                       self._otp_hash(email, str(code))):
                 self.db.execute(
                     "UPDATE otp_codes SET attempts=attempts+1 WHERE id=?",
                     (row["id"],))
@@ -488,33 +539,51 @@ class SaaSService:
 
     # -- metering / billing --------------------------------------------
     def usage_summary(self, workspace_id):
-        ws = self._one("SELECT plan FROM workspaces WHERE id=?",
+        ws = self._one("SELECT plan,created_at FROM workspaces WHERE id=?",
                        (workspace_id,))
-        plan = PLANS.get(ws["plan"], PLANS["trial"]) if ws else PLANS["trial"]
+        plan_name = ws["plan"] if ws else "trial"
+        plan = PLANS.get(plan_name, PLANS["trial"])
+        sub = self._one("SELECT current_period_end,status FROM subscriptions "
+                        "WHERE workspace_id=?", (workspace_id,))
+        now = time.time()
+        if sub and sub["current_period_end"]:
+            end = float(sub["current_period_end"])
+            start = end - 30 * 86400
+        else:
+            end = now + 30 * 86400
+            start = now - 30 * 86400
         row = self._one(
             "SELECT COALESCE(SUM(minutes),0) m FROM usage_events "
-            "WHERE workspace_id=?", (workspace_id,))
-        used = float(row["m"])
-        return {"plan": ws["plan"] if ws else "trial",
-                "included_minutes": plan["minutes"], "used_minutes": used,
-                "remaining_minutes": max(0.0, plan["minutes"] - used)}
+            "WHERE workspace_id=? AND created_at>=? AND created_at<?",
+            (workspace_id, start, end))
+        raw = float(row["m"]) if row else 0.0
+        used = raw if math.isfinite(raw) else 0.0
+        expired = now >= end
+        return {"plan": plan_name, "included_minutes": plan["minutes"],
+                "used_minutes": used,
+                "remaining_minutes": 0.0 if expired else max(
+                    0.0, plan["minutes"] - used),
+                "period_start": start, "period_end": end,
+                "period_expired": expired,
+                "subscription_status": sub["status"] if sub else ""}
 
     def record_usage(self, token, workspace_id, minutes, kind="meeting",
                      idempotency_key=None):
         user, err = self._require(token, workspace_id, "operator")
         if err:
             return err
+        if isinstance(minutes, bool):
+            return 400, {"error": "minutes must be numeric"}
         try:
             minutes = float(minutes)
         except (TypeError, ValueError):
             return 400, {"error": "minutes must be numeric"}
-        if minutes <= 0 or minutes > 10000:
+        if not math.isfinite(minutes) or minutes <= 0 or minutes > 10000:
             return 400, {"error": "minutes out of range"}
         key = idempotency_key or uuid.uuid4().hex
         with self.lock:
             existing = self._one(
-                "SELECT id FROM usage_events WHERE idempotency_key=?",
-                (key,))
+                "SELECT id FROM usage_events WHERE idempotency_key=?", (key,))
             if existing:
                 return 200, {"ok": True, "deduplicated": True,
                              "usage": self.usage_summary(workspace_id)}
@@ -523,12 +592,13 @@ class SaaSService:
                              "usage": self.usage_summary(workspace_id)}
             self.db.execute(
                 "INSERT INTO usage_events VALUES(?,?,?,?,?,?,?)",
-                (uuid.uuid4().hex, workspace_id, kind, minutes, key,
-                 time.time(), "{}"))
+                (uuid.uuid4().hex, workspace_id, str(kind)[:40], minutes,
+                 key, time.time(), "{}"))
             self.db.commit()
         return 201, {"ok": True, "usage": self.usage_summary(workspace_id)}
 
-    def checkout(self, token, workspace_id, plan, provider="razorpay"):
+    def checkout(self, token, workspace_id, plan, provider="razorpay",
+                 success_url="", cancel_url=""):
         user, err = self._require(token, workspace_id, "owner")
         if err:
             return err
@@ -537,56 +607,174 @@ class SaaSService:
         prov = self.billing.get(provider)
         if prov is None:
             return 400, {"error": "unknown provider"}
-        result = prov.create_checkout(workspace_id, plan)
+        try:
+            result = prov.create_checkout(workspace_id, plan,
+                                          success_url, cancel_url)
+        except TypeError:
+            result = prov.create_checkout(workspace_id, plan)
         if result is None:
             return 503, {"error": "billing not configured",
                          "provider": provider, "plan": plan,
-                         "amount_inr": PLANS[plan]["price_inr"]}
+                         **gst_breakdown(plan)}
         return 200, result
+
+    _SUCCESS_EVENTS = {
+        "payment.captured", "order.paid", "subscription.activated",
+        "subscription.charged", "checkout.session.completed",
+        "invoice.paid", "invoice.payment_succeeded",
+        "payment_intent.succeeded", "subscription.activated".lower()}
+    _FAILURE_EVENTS = {
+        "payment.failed", "subscription.cancelled", "subscription.halted",
+        "subscription.paused", "checkout.session.expired",
+        "invoice.payment_failed", "payment_intent.payment_failed",
+        "charge.failed"}
+    _REFUND_EVENTS = {"refund.created", "refund.processed",
+                      "charge.refunded", "payment.refunded"}
+
+    @staticmethod
+    def _webhook_fields(payload):
+        """Extract workspace/plan/event/amount from flat or nested
+        Razorpay/Stripe payloads. Notes/metadata are the binding."""
+        p = payload or {}
+        event = str(p.get("event") or p.get("type") or "")
+        entity = {}
+        nested = p.get("payload") or {}
+        if isinstance(nested, dict):
+            for key in ("payment", "order", "subscription", "refund"):
+                ent = (nested.get(key) or {}).get("entity")
+                if isinstance(ent, dict):
+                    entity = ent
+                    break
+        obj = ((p.get("data") or {}).get("object")
+               if isinstance(p.get("data"), dict) else None)
+        if isinstance(obj, dict):
+            entity = {**entity, **obj}
+        notes = entity.get("notes") or entity.get("metadata") or {}
+        if not isinstance(notes, dict):
+            notes = {}
+        workspace_id = (p.get("workspace_id") or notes.get("workspace_id")
+                        or entity.get("workspace_id"))
+        plan = p.get("plan") or notes.get("plan") or entity.get("plan")
+        amount_paise = None
+        for src in (p, entity):
+            for key in ("amount_paise", "amount_total", "amount"):
+                if src.get(key) is not None:
+                    try:
+                        amount_paise = int(src[key])
+                    except (TypeError, ValueError):
+                        amount_paise = -1
+                    break
+            if amount_paise is not None:
+                break
+        amount_inr = p.get("amount_inr")
+        currency = str(p.get("currency") or entity.get("currency")
+                       or "INR").upper()
+        ref = (p.get("provider_ref") or entity.get("id")
+               or p.get("id") or "")
+        payment_status = str(entity.get("payment_status")
+                             or p.get("payment_status") or "")
+        return event, workspace_id, plan, amount_paise, amount_inr, \
+            currency, str(ref), payment_status
 
     def billing_webhook(self, provider, body: bytes, signature, payload):
         prov = self.billing.get(provider)
         if prov is None or not prov.verify_webhook(body, signature):
             return 401, {"error": "invalid webhook signature"}
-        workspace_id = payload.get("workspace_id")
-        plan = payload.get("plan")
-        key = payload.get("idempotency_key") or _hash(body.decode(
-            "utf-8", "ignore"))
-        if plan not in PLANS or not workspace_id:
-            return 400, {"error": "workspace_id and valid plan required"}
+        (event, workspace_id, plan, amount_paise, amount_inr,
+         currency, provider_ref, payment_status) = \
+            self._webhook_fields(payload)
+        event_l = event.lower()
+        is_success = event_l in self._SUCCESS_EVENTS
+        is_failure = event_l in self._FAILURE_EVENTS or "fail" in event_l
+        is_refund = event_l in self._REFUND_EVENTS or "refund" in event_l
+        if is_failure or is_refund:
+            is_success = False
+        if event_l == "checkout.session.completed" \
+                and payment_status and payment_status != "paid":
+            is_success, is_failure = False, True
+        if not (is_success or is_failure or is_refund):
+            return 200, {"ok": True, "ignored": True, "event": event}
+        if plan not in PLANS or plan == "trial" or not workspace_id:
+            return 400, {"error": "workspace_id and valid paid plan required"}
+        ws = self._one("SELECT id,plan FROM workspaces WHERE id=? "
+                       "AND deleted_at IS NULL", (workspace_id,))
+        if not ws:
+            return 404, {"error": "workspace not found"}
+        if currency != "INR":
+            return 400, {"error": "currency must be INR"}
+        expected = gst_breakdown(plan)
+        if amount_paise is not None \
+                and amount_paise != expected["amount_paise"]:
+            return 400, {"error": "amount mismatch"}
+        if amount_inr is not None:
+            try:
+                if abs(float(amount_inr) - expected["amount_inr"]) > 0.01 \
+                        and abs(float(amount_inr)
+                                - expected["amount_ex_gst_inr"]) > 0.01:
+                    return 400, {"error": "amount mismatch"}
+            except (TypeError, ValueError):
+                return 400, {"error": "amount mismatch"}
+        key = (payload.get("idempotency_key") or payload.get("id")
+               or _hash(body.decode("utf-8", "ignore")))
         with self.lock:
             if self._one("SELECT id FROM billing_events "
                          "WHERE idempotency_key=?", (key,)):
                 return 200, {"ok": True, "deduplicated": True}
             self.db.execute(
                 "INSERT INTO billing_events VALUES(?,?,?,?,?,?,?)",
-                (uuid.uuid4().hex, workspace_id, provider,
-                 payload.get("event", "subscription.activated"),
-                 PLANS[plan]["price_inr"], key, time.time()))
-            self.db.execute(
-                "UPDATE workspaces SET plan=? WHERE id=?",
-                (plan, workspace_id))
-            self.db.execute(
-                "INSERT OR REPLACE INTO subscriptions VALUES(?,?,'active',"
-                "?,?,?)", (workspace_id, plan, provider,
-                           payload.get("provider_ref", ""),
-                           time.time() + 30 * 86400))
+                (uuid.uuid4().hex, workspace_id, provider, event,
+                 expected["amount_ex_gst_inr"], key, time.time()))
+            if is_success:
+                self.db.execute("UPDATE workspaces SET plan=? WHERE id=?",
+                                (plan, workspace_id))
+                self.db.execute(
+                    "INSERT OR REPLACE INTO subscriptions VALUES"
+                    "(?,?,'active',?,?,?)",
+                    (workspace_id, plan, provider, provider_ref,
+                     time.time() + 30 * 86400))
+            elif is_refund:
+                self.db.execute(
+                    "UPDATE workspaces SET plan='trial' WHERE id=?",
+                    (workspace_id,))
+                self.db.execute(
+                    "UPDATE subscriptions SET status='refunded' "
+                    "WHERE workspace_id=?", (workspace_id,))
+            else:
+                # Failed/cancelled: record only. Never grant, never
+                # silently downgrade an already-paid period.
+                self.db.execute(
+                    "UPDATE subscriptions SET status='past_due' "
+                    "WHERE workspace_id=? AND status='active' "
+                    "AND plan!=?", (workspace_id, plan))
             self.db.commit()
-        order = None
-        if "fail" not in str(payload.get("event", "")):
-            order = self.admin.create_order(
-                workspace_id, plan, PLANS[plan]["price_inr"],
-                provider=provider,
-                provider_ref=payload.get("provider_ref", ""))
-        owner = self._one("SELECT u.email,u.display_name FROM workspaces w JOIN users u ON u.id=w.owner_id WHERE w.id=?", (workspace_id,))
+        order_status = ("paid" if is_success else
+                        "refunded" if is_refund else "failed")
+        order = self.admin.create_order(
+            workspace_id, plan, expected["amount_ex_gst_inr"],
+            provider=provider, provider_ref=provider_ref,
+            status=order_status)
+        owner = self._one(
+            "SELECT u.email,u.display_name FROM workspaces w "
+            "JOIN users u ON u.id=w.owner_id WHERE w.id=?",
+            (workspace_id,))
         if owner:
-            amount = f"₹{PLANS[plan]['price_inr']:,}"
-            kind = "payment_failed" if "fail" in str(payload.get("event","")) else "receipt"
-            self.email_sender.send_template(owner["email"], kind, idempotency_key=f"receipt:{key}",
-                                            name=owner["display_name"] or "there", plan=plan.title(),
-                                            amount=amount, receipt_id=str(key)[:12], date=time.strftime("%d %b %Y", time.gmtime()),
-                                            method=provider.title(), renewal=time.strftime("%d %b %Y", time.gmtime(time.time()+30*86400)))
-        return 200, {"ok": True, "plan": plan, "order": order}
+            kind = ("receipt" if is_success else
+                    "payment_failed" if is_failure else "receipt")
+            self.email_sender.send_template(
+                owner["email"], kind, idempotency_key=f"receipt:{key}",
+                name=owner["display_name"] or "there", plan=plan.title(),
+                amount=f"₹{expected['amount_inr']:,.2f}",
+                receipt_id=str(key)[:12],
+                date=time.strftime("%d %b %Y", time.gmtime()),
+                method=provider.title(),
+                renewal=time.strftime(
+                    "%d %b %Y", time.gmtime(time.time() + 30 * 86400)))
+        current = self._one("SELECT plan FROM workspaces WHERE id=?",
+                            (workspace_id,))
+        return 200, {"ok": True, "event": event,
+                     "activated": bool(is_success),
+                     "plan": current["plan"] if current else plan,
+                     "order": order}
 
     # -- admin / privacy -------------------------------------------------
     def admin_analytics(self, token, workspace_id):
@@ -631,10 +819,46 @@ class SaaSService:
         user, err = self._require(token)
         if err:
             return err
+        uid = user["id"]
+        ws_ids = [r["workspace_id"] for r in self._all(
+            "SELECT workspace_id FROM memberships WHERE user_id=?", (uid,))]
+        owned = [r["id"] for r in self._all(
+            "SELECT id FROM workspaces WHERE owner_id=?", (uid,))]
+        scope = sorted(set(ws_ids) | set(owned))
+        def scoped(sql):
+            out = []
+            for wid in scope:
+                out += self._all(sql, (wid,))
+            return out
+        tickets = self._all(
+            "SELECT * FROM support_tickets WHERE user_id=?", (uid,))
+        messages = []
+        for t in tickets:
+            messages += self._all(
+                "SELECT * FROM ticket_messages WHERE ticket_id=?",
+                (t["id"],))
         return 200, {
             "user": {k: user[k] for k in
                      ("id", "email", "display_name", "created_at")},
             "workspaces": self.list_workspaces(token)[1]["workspaces"],
+            "memberships": self._all(
+                "SELECT * FROM memberships WHERE user_id=?", (uid,)),
+            "subscriptions": scoped(
+                "SELECT * FROM subscriptions WHERE workspace_id=?"),
+            "usage_events": scoped(
+                "SELECT * FROM usage_events WHERE workspace_id=?"),
+            "billing_events": scoped(
+                "SELECT * FROM billing_events WHERE workspace_id=?"),
+            "orders": scoped(
+                "SELECT * FROM orders WHERE workspace_id=?"),
+            "invites": self._all(
+                "SELECT id,workspace_id,email,role,expires_at,accepted_at "
+                "FROM invites WHERE email=?", (user["email"],)),
+            "tickets": tickets, "ticket_messages": messages,
+            "analytics_events": self._all(
+                "SELECT * FROM analytics_events WHERE user_id=?", (uid,)),
+            "cookie_consents": self._all(
+                "SELECT * FROM cookie_consents WHERE user_id=?", (uid,)),
             "privacy": self.privacy(token)[1]["settings"],
         }
 
@@ -642,15 +866,50 @@ class SaaSService:
         user, err = self._require(token)
         if err:
             return err
+        uid, email = user["id"], user["email"]
         with self.lock:
+            owned = [r[0] for r in self.db.execute(
+                "SELECT id FROM workspaces WHERE owner_id=?", (uid,))]
+            for wid in owned:
+                # Orders/invoices retained anonymised for tax law.
+                self.db.execute(
+                    "UPDATE orders SET workspace_id='deleted',user_id='' "
+                    "WHERE workspace_id=?", (wid,))
+                for table in ("usage_events", "billing_events",
+                              "tenant_config", "invites", "memberships",
+                              "subscriptions"):
+                    self.db.execute(
+                        f"DELETE FROM {table} WHERE workspace_id=?",
+                        (wid,))
+                self.db.execute(
+                    "UPDATE workspaces SET deleted_at=?,plan='trial',"
+                    "name='Deleted workspace' WHERE id=?",
+                    (time.time(), wid))
+            ticket_ids = [r[0] for r in self.db.execute(
+                "SELECT id FROM support_tickets WHERE user_id=?", (uid,))]
+            for tid in ticket_ids:
+                self.db.execute(
+                    "DELETE FROM ticket_messages WHERE ticket_id=?",
+                    (tid,))
             self.db.execute(
-                "UPDATE users SET deleted_at=?, email=? WHERE id=?",
-                (time.time(), f"deleted-{user['id']}@invalid", user["id"]))
+                "DELETE FROM support_tickets WHERE user_id=?", (uid,))
+            self.db.execute(
+                "DELETE FROM analytics_events WHERE user_id=?", (uid,))
+            self.db.execute(
+                "DELETE FROM cookie_consents WHERE user_id=?", (uid,))
+            self.db.execute(
+                "DELETE FROM privacy_settings WHERE user_id=?", (uid,))
+            self.db.execute("DELETE FROM invites WHERE email=?", (email,))
+            self.db.execute("DELETE FROM otp_codes WHERE email=?", (email,))
+            self.db.execute(
+                "UPDATE users SET deleted_at=?,email=?,display_name='' "
+                "WHERE id=?",
+                (time.time(), f"deleted-{uid}@invalid", uid))
             self.db.execute(
                 "UPDATE auth_tokens SET revoked_at=? WHERE user_id=?",
-                (time.time(), user["id"]))
+                (time.time(), uid))
             self.db.execute("DELETE FROM memberships WHERE user_id=?",
-                            (user["id"],))
+                            (uid,))
             self.db.commit()
         return 200, {"ok": True, "deleted": True}
 
@@ -664,11 +923,14 @@ class SaaSService:
             return str(p.get(name) or query.get(name) or "")
         if parts == ["errors"] and method == "POST":
             user = self._user(token)
+            wid = p.get("workspace_id", "")
+            if not user or not self._member_role(wid, user["id"]):
+                wid = ""
             eid = self.admin.record_error(
                 p.get("kind", "frontend"), p.get("message", "error"),
                 route=p.get("route", ""), status=p.get("status", 0),
                 user_id=(user or {}).get("id", ""),
-                workspace_id=p.get("workspace_id", ""),
+                workspace_id=wid,
                 client_id=p.get("client_id", ""))
             return 201, {"ok": True, "error_id": eid}
         if parts == ["analytics", "events"] and method == "POST":
@@ -818,7 +1080,9 @@ class SaaSService:
                 return err or (200, self.usage_summary(wid))
             if rest == ["checkout"] and method == "POST":
                 return self.checkout(token, wid, p.get("plan"),
-                                     p.get("provider", "razorpay"))
+                                     p.get("provider", "razorpay"),
+                                     p.get("success_url", ""),
+                                     p.get("cancel_url", ""))
             if rest == ["analytics"] and method == "GET":
                 return self.admin_analytics(token, wid)
         return 404, {"error": "not found"}

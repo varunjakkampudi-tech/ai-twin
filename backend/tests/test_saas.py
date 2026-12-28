@@ -63,6 +63,7 @@ class SaaSTests(unittest.TestCase):
         # no live keys -> checkout fail-closed
         self.assertEqual(self.svc.checkout(token, wid, "starter")[0], 503)
         payload = {"workspace_id": wid, "plan": "starter",
+                   "event": "payment.captured",
                    "idempotency_key": "evt1"}
         body = json.dumps(payload).encode()
         import hashlib

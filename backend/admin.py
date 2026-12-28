@@ -193,7 +193,7 @@ class AdminConsole:
         total = len(rows)
         errors = sum(1 for r in rows if r["status"] >= 400)
         server_errors = sum(1 for r in rows if r["status"] >= 500)
-        rate = round(100.0 * errors / total, 3) if total else 0.0
+        rate = round(100.0 * errors / total, 3) if total else None
         lat = sorted(r["latency_ms"] for r in rows if r["latency_ms"])
         def pct(p):
             return round(lat[min(len(lat) - 1, int(p * len(lat)))], 1) \
@@ -218,9 +218,14 @@ class AdminConsole:
             "window_hours": window_hours, "requests_total": total,
             "errors_total": errors, "server_errors": server_errors,
             "error_rate_pct": rate,
-            "success_rate_pct": round(100.0 - rate, 3) if total else 100.0,
+            "success_rate_pct": round(100.0 - rate, 3) if total else None,
+            "data_status": "ok" if total else "no_data",
+            "client_errors": sum(1 for r in rows if 400 <= r["status"] < 500),
+            "auth_errors": sum(1 for r in rows if r["status"] in (401, 403)),
+            "server_error_rate_pct": (round(100.0 * server_errors / total, 3)
+                                      if total else None),
             "error_rate_target_pct": ERROR_RATE_TARGET_PCT,
-            "error_rate_alert": bool(total >= 20
+            "error_rate_alert": bool(total >= 20 and rate is not None
                                      and rate >= ERROR_RATE_TARGET_PCT),
             "latency_ms": {"p50": pct(0.50), "p95": pct(0.95),
                            "p99": pct(0.99)},
@@ -392,7 +397,8 @@ class AdminConsole:
             self.db.execute(
                 "INSERT INTO support_tickets VALUES(?,?,?,?,?,?,?,?,?,?,"
                 "NULL,NULL)",
-                (tid, user["id"], str(payload.get("workspace_id", ""))[:64],
+                (tid, user["id"],
+                 self._verified_workspace(user, payload.get("workspace_id")),
                  subject, body,
                  str(payload.get("category", "general"))[:40],
                  priority, "open", now, now))
@@ -469,10 +475,19 @@ class AdminConsole:
                 "INSERT INTO analytics_events VALUES(?,?,?,?,?,?,?)",
                 (uuid.uuid4().hex, time.time(), name,
                  (user or {}).get("id", ""),
-                 str(payload.get("workspace_id", ""))[:64],
+                 self._verified_workspace(user, payload.get("workspace_id")),
                  str(payload.get("page", ""))[:120], json.dumps(props)))
             self.db.commit()
         return 201, {"ok": True}
+
+    def _verified_workspace(self, user, workspace_id):
+        wid = str(workspace_id or "")[:64]
+        if not user or not wid:
+            return ""
+        row = self._one("SELECT role FROM memberships WHERE "
+                        "workspace_id=? AND user_id=?",
+                        (wid, user.get("id", "")))
+        return wid if row else ""
 
     def analytics(self, user, days=30):
         self._audit(user, "analytics")
@@ -688,9 +703,9 @@ def _hash_email(email):
 
 
 def render_invoice_html(order):
-    total = int(order["amount_inr"])
-    taxable = round(total / 1.18, 2)
-    gst = round(total - taxable, 2)
+    taxable = float(order["amount_inr"])  # plan price is ex-GST
+    gst = round(taxable * 0.18, 2)
+    total = round(taxable + gst, 2)
     e = lambda v: html.escape(str(v if v is not None else ""))
     date = _day(order["created_at"])
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -708,8 +723,8 @@ Provider: {e(order['provider'] or '—')} · Reference:
 {e(order['provider_ref'] or '—')}</p>
 <table><tr><th>Description</th><th class="r">Amount (₹)</th></tr>
 <tr><td>AI Twin {e(order['plan'])} plan</td><td class="r">{taxable:,.2f}</td></tr>
-<tr><td>GST (18%, included)</td><td class="r">{gst:,.2f}</td></tr>
-<tr><th>Total paid</th><th class="r">₹{total:,.2f}</th></tr></table>
+<tr><td>GST (18%)</td><td class="r">{gst:,.2f}</td></tr>
+<tr><th>Total (incl. GST)</th><th class="r">₹{total:,.2f}</th></tr></table>
 <p>Amount in INR. This is a computer-generated invoice.</p>
 <button onclick="window.print()">Print / save as PDF</button>
 </body></html>"""

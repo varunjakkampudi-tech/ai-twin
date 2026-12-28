@@ -1272,6 +1272,872 @@
         }
       }
     },
+    "/v1/saas/auth/otp": {
+      "post": {
+        "summary": "Request email OTP (keyed-hash stored)",
+        "x-required-role": "none",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/saas/auth/verify": {
+      "post": {
+        "summary": "Verify OTP, create account/session",
+        "x-required-role": "none",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/saas/auth/logout": {
+      "post": {
+        "summary": "Revoke session",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/saas/plans": {
+      "get": {
+        "summary": "Plans (INR ex-GST)",
+        "x-required-role": "none",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/workspaces": {
+      "get": {
+        "summary": "List my workspaces",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      },
+      "post": {
+        "summary": "Create workspace",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/saas/workspaces/{id}/members": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "get": {
+        "summary": "Workspace members",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/workspaces/{id}/invites": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Invite member",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/saas/workspaces/{id}/config": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Tenant config",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/saas/workspaces/{id}/dispatch": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "get": {
+        "summary": "Agent dispatch config + usage",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/workspaces/{id}/usage": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "get": {
+        "summary": "Usage in current billing period",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      },
+      "post": {
+        "summary": "Record usage minutes (finite, period-scoped)",
+        "x-required-role": "operator",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/saas/workspaces/{id}/checkout": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Create real Razorpay/Stripe checkout (ex-GST + GST)",
+        "x-required-role": "owner",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/saas/workspaces/{id}/analytics": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "get": {
+        "summary": "Workspace analytics",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/billing/webhook/{id}": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "post": {
+        "summary": "Payment webhook; failed/refunded never activates",
+        "x-required-role": "none",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/saas/privacy": {
+      "get": {
+        "summary": "Privacy settings",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      },
+      "post": {
+        "summary": "Update privacy",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/saas/export": {
+      "get": {
+        "summary": "Export all account data",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/account": {
+      "delete": {
+        "summary": "Delete account + owned workspace data",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/errors": {
+      "post": {
+        "summary": "Central frontend error report",
+        "x-required-role": "none",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/saas/analytics/events": {
+      "post": {
+        "summary": "Analytics event (verified workspace attribution)",
+        "x-required-role": "none",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/saas/consent/cookies": {
+      "post": {
+        "summary": "Cookie consent record",
+        "x-required-role": "none",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/saas/support/tickets": {
+      "get": {
+        "summary": "My support tickets",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      },
+      "post": {
+        "summary": "Create support ticket",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/saas/admin/overview": {
+      "get": {
+        "summary": "Admin health/metrics overview",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/admin/metrics": {
+      "get": {
+        "summary": "Admin API metrics (no_data when empty)",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/admin/errors": {
+      "get": {
+        "summary": "Admin error list",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/admin/lookup": {
+      "get": {
+        "summary": "Lookup user/workspace errors+tickets+orders",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/admin/orders": {
+      "get": {
+        "summary": "Admin orders",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/admin/tickets": {
+      "get": {
+        "summary": "Admin tickets",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/admin/analytics": {
+      "get": {
+        "summary": "Admin analytics",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/admin/logs": {
+      "get": {
+        "summary": "Download sanitized logs",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/admin/users": {
+      "get": {
+        "summary": "Admin users",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/admin/system": {
+      "get": {
+        "summary": "Admin system info",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/admin/alerts": {
+      "get": {
+        "summary": "Admin alerts",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/admin/audit": {
+      "get": {
+        "summary": "Admin audit log",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/announcements": {
+      "get": {
+        "summary": "Announcements",
+        "x-required-role": "none",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/flags": {
+      "get": {
+        "summary": "Feature flags",
+        "x-required-role": "none",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
     "/v1/retention/cleanup": {
       "post": {
         "summary": "Delete records past retention",
