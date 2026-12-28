@@ -65,6 +65,7 @@ Security properties
 from __future__ import annotations
 
 import base64
+import contextlib
 import gzip
 import hashlib
 import hmac
@@ -351,10 +352,11 @@ def format_structured_log(event: str, *, method: str | None = None,
 def log_structured(event: str, *, stream=None, **fields) -> None:
     """Write :func:`format_structured_log` output (stderr by default)."""
     target = sys.stderr if stream is None else stream
-    try:
+    # Logging must never break request handling; suppress is the
+    # explicit, reviewed form of that rule here (there is no second
+    # logger to report a logging failure to).
+    with contextlib.suppress(Exception):
         target.write(format_structured_log(event, **fields) + "\n")
-    except Exception:
-        pass  # logging must never break request handling
 
 
 def load_encryption_key(raw: str) -> bytes:
@@ -978,8 +980,9 @@ class BackendApp:
                 (time.time() - started) * 1000, user_id=user_id,
                 workspace_id=workspace_id, client_id=client_id,
                 error=(payload.get("error", "") if isinstance(payload, dict) else ""))
-        except Exception:
-            pass
+        except Exception as exc:
+            log_structured("telemetry_record_failed",
+                           error_type=type(exc).__name__)
         if isinstance(payload, dict) and status >= 400:
             payload = {**payload, "request_id": request_id}
         return status, payload
@@ -1195,7 +1198,9 @@ class BackendApp:
                 if existing.get("type") == kind and existing.get("session_id") == (session_id or None) and str(existing.get("created_at",""))[:10] == today:
                     return
             self.store.put(owner, "notifications", build_notification(kind, session_id))
-        except Exception: pass
+        except Exception as exc:
+            log_structured("notification_dedupe_failed",
+                           error_type=type(exc).__name__)
     def _require_store(self):
         if self.store is None:
             return 503, {"error": "encrypted storage is not configured"}
@@ -2857,8 +2862,9 @@ class BackendApp:
                 from src.meeting_modes import MeetingMode
                 mode = MeetingMode(str(payload.get("mode", "participate")).lower())
                 result["prebrief"] = ros.calendar_prebrief(link, mode=mode)["rendered"]
-            except Exception:
-                pass
+            except Exception as exc:
+                log_structured("calendar_prebrief_failed",
+                               error_type=type(exc).__name__)
         return (200 if plan.valid else 422), result
 
     def _list(self, owner: str, kind: str):

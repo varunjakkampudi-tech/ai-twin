@@ -116,7 +116,9 @@ checks = {
     "confidential-sync-note": "Confidential data: browser storage" in js
     and "no automatic or background sync" in js,
     "pwa-manifest": 'rel="manifest"' in html and (ROOT / "manifest.webmanifest").exists(),
-    "feedback-labelled": 'for="feedback-rating"' in js and 'for="feedback-message"' in js and 'id="feedback-status"' in js,
+    "feedback-labelled": 'for="feedback-rating"' in js
+    and 'for="feedback-message"' in js
+    and 'id="feedback-status"' in js,
     **{f"contrast-aa-{n}": contrast(fg, bg) >= 4.5 for n, (fg, bg) in pairs.items()},
 }
 

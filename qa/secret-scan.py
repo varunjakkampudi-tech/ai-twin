@@ -146,7 +146,11 @@ def self_test():
 def history_scan():
     """Scan added lines across git history (audit loop enforcement)."""
     import subprocess
-    out = subprocess.run(["git", "log", "-p", "--no-color", "-U0"],
+    git = shutil.which("git")
+    if git is None:
+        print("secret-scan history: git not found on PATH")
+        return 1
+    out = subprocess.run([git, "log", "-p", "--no-color", "-U0"],
                          capture_output=True, text=True, cwd=ROOT)
     findings = []
     current = ""

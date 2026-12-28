@@ -249,6 +249,14 @@ class BillingProvider:
         return False
 
 def _http_json(url, headers, data, timeout=15):
+    # SAST S310 baselined (qa/sast-baseline.json) with justification:
+    # both call sites pass literal https URLs (api.razorpay.com,
+    # api.stripe.com), _assert_outbound_url enforces https + the
+    # OUTBOUND_HOSTS allowlist + no credentials/private hosts before
+    # the request is built, and _urlopen_no_redirect re-asserts and
+    # never follows redirects. No user-controlled scheme can reach
+    # urllib here.
+    _assert_outbound_url(url)
     req = urllib.request.Request(url, data=data, method="POST", headers=headers)
     try:
         with _urlopen_no_redirect(req, timeout) as r:
@@ -1354,12 +1362,16 @@ class SaaSService:
                     "WHERE workspace_id=?", (wid,))
                 self.db.execute("UPDATE checkout_orders SET workspace_id='deleted',provider_ref='deleted-'||provider_ref WHERE workspace_id=?",(wid,))
                 self.db.execute("UPDATE refund_requests SET workspace_id='deleted',reason='' WHERE workspace_id=?",(wid,))
-                for table in ("usage_events", "billing_events",
-                              "tenant_config", "invites", "memberships",
-                              "subscriptions", "bookings"):
-                    self.db.execute(
-                        f"DELETE FROM {table} WHERE workspace_id=?",
-                        (wid,))
+                # Explicit literal SQL per table (SAST S608).
+                for query in (
+                        "DELETE FROM usage_events WHERE workspace_id=?",
+                        "DELETE FROM billing_events WHERE workspace_id=?",
+                        "DELETE FROM tenant_config WHERE workspace_id=?",
+                        "DELETE FROM invites WHERE workspace_id=?",
+                        "DELETE FROM memberships WHERE workspace_id=?",
+                        "DELETE FROM subscriptions WHERE workspace_id=?",
+                        "DELETE FROM bookings WHERE workspace_id=?"):
+                    self.db.execute(query, (wid,))
                 self.db.execute(
                     "UPDATE workspaces SET deleted_at=?,plan='trial',"
                     "name='Deleted workspace' WHERE id=?",
@@ -1381,8 +1393,12 @@ class SaaSService:
             self.db.execute(
                 "DELETE FROM privacy_settings WHERE user_id=?", (uid,))
             self.db.execute("DELETE FROM invites WHERE email=?", (email,))
-            for table in ("api_events","error_events"):
-                self.db.execute(f"UPDATE {table} SET user_id='',workspace_id='',client_id='' WHERE user_id=?", (uid,))
+            for query in (
+                    "UPDATE api_events SET user_id='',workspace_id='',"
+                    "client_id='' WHERE user_id=?",
+                    "UPDATE error_events SET user_id='',workspace_id='',"
+                    "client_id='' WHERE user_id=?"):
+                self.db.execute(query, (uid,))
             self.db.execute("UPDATE cookie_consents SET user_id='',client_id='' WHERE user_id=?", (uid,))
             self.db.execute("UPDATE admin_audit SET target='deleted' WHERE target=?", (uid,))
             self.db.execute("DELETE FROM auth_tokens WHERE user_id=?", (uid,))

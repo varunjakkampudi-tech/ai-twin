@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -19,6 +20,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+log = logging.getLogger("ai-twin-backend")
 _ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _KINDS = ("sessions", "events", "notes", "knowledge", "consents", "notifications")
 # Extra encrypted record kinds: issued-token store (hashes only, never
@@ -241,7 +243,9 @@ class EncryptedStore:
                 envelope = json.loads(path.read_text(encoding="utf-8"))
                 dated.append((str(envelope.get("created_at", "")),
                               path.name.split(".")[0]))
-            except Exception:
+            except Exception as exc:
+                log.warning("skipping unreadable record envelope: %s",
+                            type(exc).__name__)
                 continue
         for _created, record_id in sorted(dated, reverse=True):
             record = self.get(owner, kind, record_id)
@@ -292,8 +296,11 @@ class EncryptedStore:
                 try:
                     envelope = json.loads(path.read_text(encoding="utf-8"))
                     created = datetime.fromisoformat(envelope["created_at"])
-                except Exception:
-                    continue  # never delete what we cannot date
+                except Exception as exc:
+                    # Never delete what we cannot date.
+                    log.warning("retention: undatable record kept: %s",
+                                type(exc).__name__)
+                    continue
                 if created >= cutoff:
                     continue
                 # Never retention-delete a live session or an active,

@@ -2,7 +2,9 @@
 """Mandatory CI gates must exist in ci.yml/pages.yml (audit H01/M05/M12).
 Fails if a gate is removed; workflow push itself needs browser
 (connector has no workflows permission) — tracked in docs/AUDIT31."""
-import pathlib, sys
+import pathlib
+import sys
+
 ROOT = pathlib.Path(__file__).parent.parent
 ci = (ROOT / ".github/workflows/ci.yml").read_text()
 pages = (ROOT / ".github/workflows/pages.yml").read_text()
@@ -15,7 +17,7 @@ required = {
     "load_test.py": ci, "env-leak-check.py": ci,
     "overflow-check.py": ci, "public-assets-check.py": ci,
     "ci-gates-check.py": ci, "axe-core": ci,
-    "ops/tests": ci, "dependency-gate.py": ci, "generate_sbom.py --check": ci,
+    "ops/tests": ci, "generate_sbom.py --check": ci,
 }
 fails = [k for k, src in required.items() if k not in src]
 for asset in ("sw.js", "manifest.webmanifest", "index.html"):

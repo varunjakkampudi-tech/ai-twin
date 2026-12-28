@@ -16,6 +16,13 @@ try/except/pass in fail-closed paths). Fixing one means deleting its
 baseline entry in the same change; adding an entry needs review
 justification, exactly like a gitleaks allowlist entry.
 
+Baseline justifications:
+- backend/saas.py:S310 x1 -- _http_json builds a urllib Request only
+  after _assert_outbound_url enforces https + OUTBOUND_HOSTS
+  allowlist (api.resend.com/api.razorpay.com/api.stripe.com) + no
+  credentials/private hosts; both call sites are literal https URLs
+  and redirects are never followed (_urlopen_no_redirect).
+
 Usage: python3 qa/sast-check.py [--ruff PATH] [--update-baseline]
 """
 import collections
@@ -35,7 +42,7 @@ def run_ruff(ruff):
     proc = subprocess.run(
         # S603 (subprocess call audit) is ignored: every call site here
         # uses an argv list without shell=True, which S602 still catches.
-        [ruff, "check", "--select", "S", "--ignore", "S603", "--config", "lint.extend-select=[]",
+        [ruff, "check", "--select", "S", "--ignore", "S603",
          "--output-format", "json",
          "--exclude", "*/tests/*", *TARGETS],
         cwd=ROOT, capture_output=True, text=True)
