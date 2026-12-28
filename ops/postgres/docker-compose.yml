@@ -1,0 +1,69 @@
+# AI Twin — Postgres (single-host pilot / small production)
+#
+# Placeholder env only. Real values live in ops/postgres/.env on the host
+# (mode 0600, never committed; see .env.example in this directory and
+# docs/POSTGRES-DEPLOYMENT.md). Compose refuses to start while
+# POSTGRES_PASSWORD is unset or still a placeholder is caught by the
+# backup/restore scripts; there is deliberately NO default password.
+#
+# The port is bound to 127.0.0.1 only: the backend runs on the same host
+# and Postgres is never exposed to the internet. Do not change the bind
+# address without TLS, a firewall rule, and a written reason.
+#
+# Usage:
+#   cp ops/postgres/.env.example ops/postgres/.env   # then edit, chmod 600
+#   docker compose -f ops/postgres/docker-compose.yml up -d
+#   docker compose -f ops/postgres/docker-compose.yml ps   # wait: healthy
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: ai-twin-postgres
+    restart: unless-stopped
+    environment:
+      # Database / role created on first initialisation of an empty volume.
+      # Changing these later does NOT rename an existing database or role.
+      POSTGRES_DB: "${POSTGRES_DB:-ai_twin}"
+      POSTGRES_USER: "${POSTGRES_USER:-ai_twin_app}"
+      # Required, no default: set a long random value in ops/postgres/.env.
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in ops/postgres/.env (see .env.example)}"
+      # Keep timestamps unambiguous; application stores epoch/UTC.
+      TZ: "UTC"
+      PGTZ: "UTC"
+    ports:
+      # Localhost only — see header. Host port is overridable for drills.
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - ai_twin_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    # Modest, explicit tuning for a small single-host deployment.
+    # Revisit with real load data; do not copy large-instance settings.
+    command:
+      - postgres
+      - -c
+      - max_connections=50
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - effective_cache_size=1GB
+      - -c
+      - log_min_duration_statement=1000
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  ai_twin_pgdata:
+    # Named volume: survives `docker compose down`. It is deleted only by
+    # an explicit `docker compose down -v` / `docker volume rm` — never run
+    # those against production without a verified backup (restore-drill.md).
+    name: ai_twin_pgdata
