@@ -110,10 +110,13 @@ python3 scripts/smoke_test.py          # dry-run, no keys/network
 
 ## Status
 
-Phase 1 web studio is complete locally. The real-time provider pipeline is
-implemented and unit-tested; live latency, interruption, lip-sync and
-meeting-rig verification require provider keys and a real microphone.
-No production launch is claimed until those live gates pass.
+Engineering prototype — not production-launched. The studio, backend,
+SaaS/admin APIs and agent pipeline are implemented and unit-tested
+offline. Plan prices are INR ex-GST; checkout adds 18% GST and failed
+payments never activate a plan. Live latency, interruption, lip-sync,
+Meet/Zoom/Teams validation, domain/TLS, legal approval and pilot
+customers remain open gates. No production or commercial readiness is
+claimed until those pass with evidence.
 
 ## Branches
 

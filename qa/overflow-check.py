@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""Static H01 gate: no horizontal overflow guards present."""
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).parent.parent
+css = (ROOT / "assets" / "app.css").read_text(encoding="utf-8")
+checks = {
+    "overflow-x-clip": "overflow-x:clip" in css,
+    "nav-scrolls": "overflow-x:auto" in css and "min-width:0" in css,
+    "media-max-width": "img,svg,video,canvas{max-width:100%}" in css,
+    "grid-min-width-0": ".grid>*" in css,
+}
+for name, ok in checks.items():
+    print(f"{'PASS' if ok else 'FAIL'}  {name}")
+sys.exit(0 if all(checks.values()) else 1)

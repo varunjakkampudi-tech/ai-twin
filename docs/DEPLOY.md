@@ -116,12 +116,15 @@ No spending is required for the artifact preview or public Pages path.
 - **Security:** backend headers in `backend/security.py` (CSP, HSTS,
   nosniff, frame deny, referrer, permissions); Pages studio carries CSP
   + referrer meta (Pages cannot set response headers). CI gates:
-  secret scan, SAST, Ruff/mypy, ESLint, pip-audit, SBOM, OpenAPI
-  contract, coverage ≥85%.
+  secret scan, env-leak, overflow guard, SAST, Ruff/mypy, ESLint,
+  pip-audit, SBOM, OpenAPI contract, ops tests, load smoke,
+  coverage ≥85%. Browser E2E/axe and live meeting validation are
+  NOT in CI yet — do not claim them.
 - **Error/console/log monitoring:** studio `assets/error-monitor.js`
   captures window errors, unhandled rejections and console.error/warn
-  into a capped local ring buffer (`window.__aiTwinErrors()`), nothing
-  sent over the network. Backend/agent logs: `journalctl --user -u
+  into a capped local ring buffer (`window.__aiTwinErrors()`) and,
+  when a backend is configured in Settings, reports them centrally
+  to `POST /v1/saas/errors` for the admin console. Backend/agent logs: `journalctl --user -u
   ai-twin-backend -u ai-twin-agent` on the VM; ops health/backup/
   retention/usage timers in `ops/` (see OPS-AUTOMATION.md).
 - **Domain:** deferred by owner decision 2026-12-28 until the app is

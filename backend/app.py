@@ -343,7 +343,9 @@ def route_template(raw_path: str) -> str:
                     "dispatch", "usage", "checkout", "analytics", "admin",
                     "overview", "metrics", "errors", "lookup", "orders",
                     "invoice", "tickets", "logs", "support", "events",
-                    "consent", "cookies") else "{id}" for x in parts[2:]]
+                    "consent", "cookies", "announcements",
+                    "flags", "users", "system", "alerts", "audit",
+                    "suspend", "restore", "revoke-sessions") else "{id}" for x in parts[2:]]
             return "/v1/saas" + ("/" + "/".join(rest) if rest else "")
     return "unmatched"
 
@@ -973,10 +975,12 @@ class BackendApp:
                 saas_db.chmod(0o600)
             except OSError:
                 pass
-        except Exception:
-            self.saas = SaaSService(":memory:", admin_emails=config.admin_emails or None, health_provider=self._health_snapshot, email_sender=EmailSender(
-                config.resend_api_key, config.resend_from_email,
-                config.resend_from_name))
+        except Exception as exc:
+            # Never silently fall back to in-memory SaaS data (C03):
+            # startup/readiness must fail so operators see it.
+            raise ConfigError(
+                "SaaS database unavailable; refusing in-memory fallback"
+            ) from exc
 
     def _health_snapshot(self) -> dict:
         return {"status": "ok", "service": "ai-twin-backend",
@@ -1211,18 +1215,32 @@ class BackendApp:
         started = time.time()
         status, payload = self._handle(method, raw_path, headers, body)
         self.record_metric(method, raw_path, status)
+        request_id = uuid.uuid4().hex
         try:
             user_id = ""
             header = headers.get("authorization") or headers.get("Authorization") or ""
             if isinstance(header, str) and header.lower().startswith("bearer "):
                 user = self.saas._user(header[7:].strip())
                 user_id = (user or {}).get("id", "")
+            parts = [x for x in urlparse(raw_path).path.split("/") if x]
+            workspace_id = ""
+            if len(parts) >= 4 and parts[:3] == ["v1", "saas", "workspaces"]:
+                candidate = parts[3]
+                if user_id and self.saas._member_role(candidate, user_id):
+                    workspace_id = candidate
+            client_raw = str(headers.get("x-client-id")
+                             or headers.get("X-Client-Id") or "")
+            client_id = (hashlib.sha256(client_raw.encode()).hexdigest()[:16]
+                         if client_raw else "")
             self.saas.admin.record_api(
                 method, route_template(raw_path), status,
                 (time.time() - started) * 1000, user_id=user_id,
+                workspace_id=workspace_id, client_id=client_id,
                 error=(payload.get("error", "") if isinstance(payload, dict) else ""))
         except Exception:
             pass
+        if isinstance(payload, dict) and status >= 400:
+            payload = {**payload, "request_id": request_id}
         return status, payload
 
     def _handle(self, method: str, raw_path: str, headers: dict,
@@ -1251,10 +1269,23 @@ class BackendApp:
                     return 400, {"error": "request body must be JSON"}
             if not isinstance(payload, dict):
                 return 400, {"error": "request body must be a JSON object"}
-            if self._rate_limited("saas:global"):
-                return 429, {"error": "rate limit exceeded"}
             header = headers.get("authorization") or headers.get("Authorization") or ""
             token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+            # Per-user (hashed token) or per-client/IP bucket, never one
+            # global bucket shared by every SaaS user (H04).
+            identity = ""
+            if token:
+                identity = "saas:user:" + hashlib.sha256(
+                    token.encode()).hexdigest()[:24]
+            else:
+                client = str(headers.get("x-client-id")
+                             or headers.get("X-Client-Id")
+                             or headers.get("x-forwarded-for")
+                             or headers.get("X-Forwarded-For") or "anon")
+                identity = "saas:client:" + hashlib.sha256(
+                    client.split(",")[0].strip().encode()).hexdigest()[:24]
+            if self._rate_limited(identity):
+                return 429, {"error": "rate limit exceeded"}
             parts = [x for x in path.split("/") if x][2:]
             try:
                 hdrs = {str(k).lower(): v for k, v in headers.items()}
