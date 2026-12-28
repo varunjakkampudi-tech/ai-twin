@@ -102,8 +102,8 @@ async function backendFetch(path, options) {
   const { url, token } = backendConfig();
   const base = normalizeBackendUrl(url);
   if (!base) throw new Error('Enter a valid backend URL (https://…) in Settings first');
-  if (!token) throw new Error('Enter the backend token in Settings first');
   const opts = options || {};
+  if (!token && !opts.allowAnonymous) throw new Error('Enter the backend token in Settings first');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10000);
   let response;
@@ -111,7 +111,7 @@ async function backendFetch(path, options) {
     response = await fetch(base + path, {
       method: opts.method || 'GET',
       headers: {
-        Authorization: 'Bearer ' + token,
+        Authorization: 'Bearer ' + (opts.tokenOverride || token),
         ...(opts.body !== undefined ? { 'Content-Type': 'application/json' } : {})
       },
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
@@ -2282,6 +2282,35 @@ function viewNotFound() {
   </div>`;
 }
 
+
+function viewAccount() {
+  return `<section class="card"><h1>Account &amp; Workspace</h1>
+  <p>Passwordless sign-in with email code. Workspace plans with included meeting minutes.</p>
+  <label>Email <input id="saas-email" type="email" autocomplete="email"></label>
+  <button class="btn" id="saas-otp" type="button">Send code</button>
+  <label>Code <input id="saas-code" inputmode="numeric" autocomplete="one-time-code"></label>
+  <button class="btn" id="saas-verify" type="button">Verify &amp; sign in</button>
+  <div id="saas-status" role="status"></div>
+  <h2>Workspace</h2><div id="saas-workspaces"></div>
+  <h2>Privacy</h2><p>Training opt-out on by default. Export or delete your account anytime in Settings.</p></section>`;
+}
+function bindAccount() {
+  const api = async (path, body) => backendFetch('/v1/saas' + path,
+    {method: 'POST', body: body || {}, allowAnonymous: true,
+     tokenOverride: sessionStorage.getItem('saas_token') || ''});
+  const status = (t) => { document.querySelector('#saas-status').textContent = t; };
+  document.querySelector('#saas-otp')?.addEventListener('click', async () => {
+    const out = await api('/auth/otp', {email: document.querySelector('#saas-email').value});
+    status(out.ok ? 'Code sent if email delivery is configured.' : (out.error || 'Failed'));
+  });
+  document.querySelector('#saas-verify')?.addEventListener('click', async () => {
+    const out = await api('/auth/verify', {email: document.querySelector('#saas-email').value,
+      code: document.querySelector('#saas-code').value});
+    if (out.token) { sessionStorage.setItem('saas_token', out.token); status('Signed in.'); }
+    else status(out.error || 'Failed');
+  });
+}
+
 const ROUTES = {
   '/': { view: viewLanding, title: 'Viswatra AI Twin — Disclosed AI Avatar' },
   '/onboarding': { view: viewOnboarding, bind: bindOnboarding, title: 'Consent — Viswatra AI Twin' },
@@ -2292,6 +2321,7 @@ const ROUTES = {
   '/script': { view: viewScript, bind: bindScript, title: 'Script — Viswatra AI Twin' },
   '/knowledge': { view: viewKnowledge, bind: bindKnowledge, title: 'Knowledge — Viswatra AI Twin' },
   '/render': { view: viewRender, bind: bindRender, title: 'Render preview — Viswatra AI Twin' },
+  '/account': { view: viewAccount, bind: bindAccount, title: 'Account — Viswatra AI Twin' },
   '/settings': { view: viewSettings, bind: bindSettings, title: 'Settings — Viswatra AI Twin' }
 };
 

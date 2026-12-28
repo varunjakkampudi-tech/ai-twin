@@ -85,6 +85,7 @@ from urllib.parse import urlparse
 
 try:  # package import (backend.app) and direct-module import both work
     from .audit import AuditTrail
+    from .saas import SaaSService
     from .openapi import build_openapi_spec
     from .security import (AGENT_ROLE, AGENT_SCOPES, OPERATOR_SCOPES,
                            PARTICIPANT_ROLE, ROLES, SECURITY_HEADERS,
@@ -93,6 +94,7 @@ try:  # package import (backend.app) and direct-module import both work
                            sign_agent_request, verify_agent_signature)
 except ImportError:  # pragma: no cover
     from audit import AuditTrail
+    from saas import SaaSService
     from openapi import build_openapi_spec
     from security import (AGENT_ROLE, AGENT_SCOPES, OPERATOR_SCOPES,
                           PARTICIPANT_ROLE, ROLES, SECURITY_HEADERS,
@@ -924,6 +926,16 @@ class BackendApp:
         # only, reset on restart (documented in README).
         self._metrics: dict = {}
         self._metrics_lock = threading.Lock()
+        saas_db = config.data_dir / "saas.sqlite3"
+        try:
+            config.data_dir.mkdir(parents=True, exist_ok=True)
+            self.saas = SaaSService(str(saas_db))
+            try:
+                saas_db.chmod(0o600)
+            except OSError:
+                pass
+        except Exception:
+            self.saas = SaaSService(":memory:")
 
     # -- metrics -----------------------------------------------------------
     def record_metric(self, method: str, raw_path: str, status: int) -> None:
@@ -1161,6 +1173,21 @@ class BackendApp:
                 "storage_configured": self.store is not None,
                 "livekit_configured": self._mint is not None,
             }
+        if path.startswith("/v1/saas"):
+            if len(body) > MAX_BODY_BYTES:
+                return 413, {"error": "request body too large"}
+            payload = {}
+            if body:
+                try:
+                    payload = json.loads(body.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    return 400, {"error": "request body must be JSON"}
+            header = headers.get("authorization") or headers.get("Authorization") or ""
+            token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+            parts = [x for x in path.split("/") if x][2:]
+            return self.saas.handle(method, parts, payload, token=token,
+                                    headers={str(k).lower(): v for k, v in headers.items()},
+                                    raw_body=body)
         if not self.config.auth_configured:
             return 503, {"error": "backend auth is not configured"}
         principal = self._authenticate(headers, method=method, path=path,
