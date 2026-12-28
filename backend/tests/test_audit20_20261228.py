@@ -45,7 +45,7 @@ class Audit20(unittest.TestCase):
         rid=out["refund"]["id"];admin=self.svc._user(user(self.svc,"admin@example.com"))
         self.assertEqual(self.svc.decide_refund(admin,rid,"process")[0],409)
         self.assertEqual(self.svc.decide_refund(admin,rid,"approve")[0],200)
-        self.assertEqual(self.svc.decide_refund(admin,rid,"process")[0],200)
+        self.assertEqual(self.svc.decide_refund(admin,rid,"process",provider_ref="rfnd_test")[0],200)
         self.assertEqual(self.svc.usage_summary(self.wid)["plan"],"trial")
         self.assertEqual(self.svc.request_refund(self.tok,self.wid,order["id"],1)[0],409)
     def test_token_and_trial_quota(self):
