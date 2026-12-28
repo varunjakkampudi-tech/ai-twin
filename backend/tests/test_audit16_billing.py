@@ -180,7 +180,12 @@ class Billing16(unittest.TestCase):
         rid = out["refund"]["id"]
         self.assertEqual(self.svc.decide_refund(admin, rid, "approve")[0], 200)
         self.assertEqual(self.svc.decide_refund(
-            admin, rid, "process", provider_ref="rf_manual1")[0], 200)
+            admin, rid, "process", provider_ref="rf_manual1")[0], 409)
+        from unittest.mock import patch
+        with patch.object(self.svc.billing["razorpay"], "verify_refund", return_value=True) as verify:
+            self.assertEqual(self.svc.decide_refund(
+                admin, rid, "process", provider_ref="rf_manual1")[0], 200)
+            verify.assert_called_once_with("rf_manual1", order["provider_ref"], AMT // 2)
         self.assertEqual(self.checkout_status(), "partially_refunded")
         # Provider webhook confirming the same refund: deduplicated.
         st, out = self.refund_hook(AMT // 2, "r1", pref="rf_manual1")
