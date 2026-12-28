@@ -35,7 +35,7 @@ def run_ruff(ruff):
     proc = subprocess.run(
         # S603 (subprocess call audit) is ignored: every call site here
         # uses an argv list without shell=True, which S602 still catches.
-        [ruff, "check", "--select", "S", "--ignore", "S603", "--isolated",
+        [ruff, "check", "--select", "S", "--ignore", "S603", "--config", "lint.extend-select=["]],
          "--output-format", "json",
          "--exclude", "*/tests/*", *TARGETS],
         cwd=ROOT, capture_output=True, text=True)
