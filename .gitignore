@@ -9,3 +9,9 @@ agent/sessions/
 agent/.venv/
 __pycache__/
 backend-data/
+*.sqlite3
+*.db
+*.json.enc
+.env.*
+!**/.env.example
+sw.js.map

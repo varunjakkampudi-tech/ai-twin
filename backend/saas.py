@@ -22,6 +22,10 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+try:
+    from .email_templates import render as render_email
+except ImportError:
+    from email_templates import render as render_email
 
 PLANS = {
     "trial": {"price_inr": 0, "minutes": 10, "seats": 1},
@@ -138,38 +142,31 @@ class EmailSender:
         except urllib.error.HTTPError as exc:
             return int(exc.code)
 
-    def send_otp(self, email: str, code: str) -> bool:
+    def send_template(self, email: str, kind: str, idempotency_key: str = "", **vars) -> bool:
         email = str(email or "").strip().lower()
         from_header = self._from_header()
         if not (self.api_key and from_header and EMAIL_RE.match(email)):
-            return False  # fail closed: never a fake send
-        text = (
-            f"Your AI Twin sign-in code is {code}. "
-            "It expires in 10 minutes. "
-            "If you did not request this code, ignore this email."
-        )
-        payload = json.dumps({
-            "from": from_header,
-            "to": [email],
-            "subject": "Your AI Twin sign-in code",
-            "text": text,
-            "html": (
-                "<p>Your AI Twin sign-in code is "
-                f"<strong>{code}</strong>.</p>"
-                "<p>It expires in 10 minutes. If you did not request "
-                "this code, ignore this email.</p>"
-            ),
-        }).encode("utf-8")
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-            "User-Agent": "ai-twin-backend/1.0",
-        }
+            return False
+        try:
+            tpl = render_email(kind, **vars)
+        except Exception:
+            return False
+        payload = json.dumps({"from": from_header, "to": [email],
+                              "subject": tpl["subject"], "text": tpl["text"],
+                              "html": tpl["html"]}).encode("utf-8")
+        headers = {"Authorization": f"Bearer {self.api_key}",
+                   "Content-Type": "application/json",
+                   "User-Agent": "ai-twin-backend/1.0"}
+        if idempotency_key:
+            headers["Idempotency-Key"] = str(idempotency_key)[:200]
         try:
             status = self._post(headers, payload)
         except Exception:
-            return False  # timeout/DNS/TLS: fail closed, code not logged
+            return False
         return 200 <= status < 300
+
+    def send_otp(self, email: str, code: str) -> bool:
+        return self.send_template(email, "otp", code=code, expires_minutes=10)
 
 
 class BillingProvider:
@@ -287,11 +284,19 @@ class SaaSService:
 
     # -- auth ---------------------------------------------------------
     def request_otp(self, email):
+        # Per-email bucket: max 3 codes / 10 min; reissue invalidates prior.
+        now = time.time(); hits = getattr(self, "_otp_hits", None)
+        if hits is None: hits = self._otp_hits = {}
+        key = str(email or "").strip().lower()
+        recent = [t for t in hits.get(key, []) if now - t < 600]
+        if len(recent) >= 3: return 429, {"error": "too many codes requested; try later"}
+        hits[key] = recent + [now]
         email = str(email or "").strip().lower()
         if not EMAIL_RE.match(email):
             return 400, {"error": "valid email required"}
         code = f"{secrets.randbelow(1000000):06d}"
         with self.lock:
+            self.db.execute("UPDATE otp_codes SET used_at=? WHERE email=? AND used_at IS NULL", (time.time(), email))
             self.db.execute(
                 "INSERT INTO otp_codes VALUES(?,?,?,?,0,NULL)",
                 (uuid.uuid4().hex, email, _hash(email + code),
@@ -348,6 +353,10 @@ class SaaSService:
                 (_hash(token), uid, time.time() + self.token_ttl, None,
                  time.time()))
             self.db.commit()
+            is_new = user is None
+        if is_new:
+            self.email_sender.send_template(email, "welcome", idempotency_key=f"welcome:{uid}", name=display_name or "there")
+            self.email_sender.send_template(email, "account_created", idempotency_key=f"account:{uid}", name=display_name or "there", account_email=email)
         return 200, {"token": token, "user_id": uid,
                      "expires_in": self.token_ttl}
 
@@ -403,7 +412,10 @@ class SaaSService:
                 (uuid.uuid4().hex, workspace_id, email, role, _hash(raw),
                  time.time() + 7 * 86400))
             self.db.commit()
-        return 201, {"invite_token": raw, "email": email, "role": role}
+        ws = self._one("SELECT name FROM workspaces WHERE id=?", (workspace_id,))
+        sent = self.email_sender.send_template(email, "invite", inviter=user.get("display_name") or user["email"],
+                                               workspace=(ws["name"] if ws else "a workspace"), role=role)
+        return 201, {"invite_token": raw, "email": email, "role": role, "email_sent": bool(sent)}
 
     def accept_invite(self, token, invite_token):
         user, err = self._require(token)
@@ -554,6 +566,14 @@ class SaaSService:
                            payload.get("provider_ref", ""),
                            time.time() + 30 * 86400))
             self.db.commit()
+        owner = self._one("SELECT u.email,u.display_name FROM workspaces w JOIN users u ON u.id=w.owner_id WHERE w.id=?", (workspace_id,))
+        if owner:
+            amount = f"₹{PLANS[plan]['price_inr']:,}"
+            kind = "payment_failed" if "fail" in str(payload.get("event","")) else "receipt"
+            self.email_sender.send_template(owner["email"], kind, idempotency_key=f"receipt:{key}",
+                                            name=owner["display_name"] or "there", plan=plan.title(),
+                                            amount=amount, receipt_id=str(key)[:12], date=time.strftime("%d %b %Y", time.gmtime()),
+                                            method=provider.title(), renewal=time.strftime("%d %b %Y", time.gmtime(time.time()+30*86400)))
         return 200, {"ok": True, "plan": plan}
 
     # -- admin / privacy -------------------------------------------------
