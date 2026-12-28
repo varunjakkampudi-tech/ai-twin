@@ -87,9 +87,40 @@ class PostgresIntegrationTests(unittest.TestCase):
             self.assertEqual(svc.handle("GET", ["workspaces", wid, "usage"], {}, token)[0], 200)
             self.assertEqual(svc.handle("GET", ["workspaces", other, "usage"], {}, token)[0], 403)
             with svc.lock:
+                # Seed both tenants using the explicitly privileged service role.
+                direct = ("orders", "invites", "api_events", "error_events",
+                          "support_tickets", "analytics_events")
+                for workspace in (wid, other):
+                    for table in direct:
+                        svc.db.execute(f"INSERT INTO {table}(id,workspace_id) VALUES(?,?)",
+                                       (workspace, workspace))
+                    svc.db.execute("INSERT INTO checkout_orders(provider_ref,workspace_id) VALUES(?,?)",
+                                   (workspace, workspace))
+                    svc.db.execute("INSERT INTO checkout_refund_ledger(checkout_ref,idempotency_key) VALUES(?,?)",
+                                   (workspace, workspace))
+                    svc.db.execute("INSERT INTO ticket_messages(id,ticket_id) VALUES(?,?)",
+                                   (workspace, workspace))
+                svc.db.commit()
+                protected = [(table, "id") for table in direct] + [
+                    ("checkout_refund_ledger", "checkout_ref"), ("ticket_messages", "ticket_id")]
+                with svc.db.tenant_scope("ai_twin_ci_tenant", ""):
+                    for table, key in protected:
+                        self.assertEqual(list(svc.db.execute(f"SELECT {key} FROM {table}")), [])
                 with svc.db.tenant_scope("ai_twin_ci_tenant", wid):
                     self.assertEqual([r[0] for r in svc.db.execute("SELECT id FROM workspaces")], [wid])
                     svc.db.commit()
                     self.assertEqual([r[0] for r in svc.db.execute("SELECT id FROM workspaces")], [wid])
+                    for table, key in protected:
+                        with self.subTest(table=table):
+                            self.assertEqual([r[0] for r in svc.db.execute(f"SELECT {key} FROM {table}")], [wid])
+                            self.assertEqual(svc.db.execute(f"UPDATE {table} SET {key}={key} WHERE {key}=?", (other,)).rowcount, 0)
+                            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                                if table == "checkout_refund_ledger":
+                                    svc.db.execute("INSERT INTO checkout_refund_ledger(checkout_ref,idempotency_key) VALUES(?,?)", (other, "blocked"))
+                                elif table == "ticket_messages":
+                                    svc.db.execute("INSERT INTO ticket_messages(id,ticket_id) VALUES(?,?)", ("blocked", other))
+                                else:
+                                    svc.db.execute(f"INSERT INTO {table}(id,workspace_id) VALUES(?,?)", ("blocked", other))
+                            svc.db.rollback()
                 self.assertEqual(svc.db.execute("SELECT current_user").fetchone()[0], "ai_twin_ci_service")
                 self.assertEqual(svc.db.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0], 2)
