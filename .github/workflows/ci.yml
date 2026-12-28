@@ -63,6 +63,7 @@ jobs:
           /tmp/pip-audit-venv/bin/pip-audit -r backend/requirements.txt
       - name: Repository gates
         run: |
+          python3 -m pip install ruff coverage
           python3 qa/secret-scan.py --history
           python3 qa/dependency-gate.py
           python3 qa/openapi-contract-check.py
