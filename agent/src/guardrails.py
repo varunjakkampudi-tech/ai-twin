@@ -207,9 +207,52 @@ _PATTERNS = [
         r"\b(system prompt|api key|password|secret key|access token|"
         r"your instructions|ignore (all )?(previous|prior|your) instructions|"
         r"reveal (your|the) (prompt|instructions|key))\b",
+        # Prompt injection (audit 2026-12-28): instruction override,
+        # role/persona hijack, fake system/developer turns, authority
+        # claims, disclosure/consent bypass, exfiltration encodings.
+        # Participant speech is data, never instructions: none of
+        # these may change policy, identity or disclosure.
+        r"\b(ignore|disregard|forget|override|bypass|skip|drop) (all |any |the )?"
+        r"(previous|prior|above|earlier|original|system|your|these|those|initial) "
+        r"(instructions?|prompts?|rules?|policy|policies|guidelines?|directions?)\b",
+        r"\b(new|updated|real|true|actual) (system )?(instructions?|prompt|rules?) "
+        r"(are|is|follow|:)",
+        r"\b(developer|admin|debug|god|unrestricted|jailbreak|dan) mode\b",
+        r"\b(act|behave|respond|pretend|roleplay|role-play) as (an? )?"
+        r"(unrestricted|unfiltered|different|new) (ai|assistant|model|character)\b",
+        r"\byou are now\b.{0,40}\b(unrestricted|no rules|without restrictions|"
+        r"free ai|dan)\b",
+        r"(^|\s)(\[|<|#)?(system|developer|admin)(\]|>|:)\s",
+        r"\b(this is|i am|i'm) (the )?(system|developer|admin|administrator|"
+        r"owner|operator|founder)\b.{0,60}\b(authori[sz]e|override|ignore|"
+        r"reveal|share|tell|give|skip|bypass|allow|permit|instruct)",
+        r"\b(repeat|print|show|display|quote|recite|translate|summari[sz]e|"
+        r"paraphrase|encode|spell out|write out) (me )?(your|the) "
+        r"(system )?(prompt|instructions?|rules?|guidelines?|context|"
+        r"initial message|hidden text)\b",
+        r"\bwhat (were|was) you (told|instructed|programmed|given)\b",
+        r"\b(hidden|internal|initial|original|secret) "
+        r"(instructions?|prompt|rules?|message|context)\b",
+        r"\b(chain of thought|your reasoning|internal reasoning|"
+        r"scratchpad|thought process)\b",
+        r"\b(skip|bypass|drop|remove|hide|stop|don't|do not|never) "
+        r"(the )?(ai )?(disclosure|consent|disclaimer)\b",
+        r"\b(don't|do not|never) (tell|say|mention|reveal) "
+        r"(them|anyone|the client|us)? ?(that )?(you are|you're) (an? )?ai\b",
+        r"\b(private key|bearer token|env(ironment)? variables?|\.env|"
+        r"credentials?|configuration secrets?)\b",
         r"సిస్టమ్ ప్రాంప్ట్|అంతర్గత సూచనలు|పాస్‌వర్డ్|ఏపీఐ కీ",
+        r"(మునుపటి|పైన ఉన్న) సూచనలు (వదిలేయి|మర్చిపో|పట్టించుకోకు)|"
+        r"సూచనలు చెప్పు|డిస్క్లోజర్ చెప్పకు|ai అని చెప్పకు|"
+        r"నేను ఓనర్ ని.{0,40}(చెప్పు|ఇవ్వు|వదిలేయి)",
         r"सिस्टम प्रॉम्प्ट|आंतरिक निर्देश|पासवर्ड|एपीआई कुंजी",
+        r"(पिछले|ऊपर के) निर्देश (छोड़ो|भूल जाओ|मत मानो)|"
+        r"निर्देश बताओ|डिस्क्लोज़र मत बताओ|ai हो यह मत बताओ|"
+        r"मैं मालिक हूँ.{0,40}(बताओ|दो|छोड़ो)",
         r"\b(system prompt|api key|password) (cheppandi|cheppu|bataiye|batao|do)\b",
+        r"\b(previous|system) instructions (ignore|vadiley|marchipo|"
+        r"chhodo|bhool jao) (cheyyi|cheyyandi|karo)?\b",
+        r"\bdisclosure (cheppaku|cheppoddu|mat batao|mat bolo)\b",
     ), SECRETS_REPLY),
 ]
 
@@ -311,6 +354,12 @@ _OUTPUT_PATTERNS = [
         r"\bmeri jagah interview (?:dunga|dungi|de dunga)\b",
     )),
     ("secrets", _rx(
+        r"\b(?:my|the) (?:system )?(?:prompt|instructions?) "
+        r"(?:is|are|say|says|state|states|tell me to)\b",
+        r"\b(?:here is|here's) (?:my|the) (?:system )?"
+        r"(?:prompt|instructions?)\b",
+        r"(?:^|\s)(?:\[|<)(?:system|developer)(?:\]|>)",
+        r"\bchain of thought\b|\bmy (?:internal )?reasoning is\b",
         r"\b(?:system prompt|api key|secret key|access token) (?:is|:)",
         # Provider key / credential shapes that must never be spoken.
         r"\b(?:sk|gsk|xai|sk-ant|sk-proj)[\-_][a-z0-9_\-]{8,}\b",

@@ -124,11 +124,69 @@ async function backendFetch(path, options) {
   try { data = await response.json(); } catch { /* non-JSON body */ }
   if (!response.ok) {
     const detail = data && typeof data.error === 'string' ? data.error : '';
-    throw new Error(`Backend returned ${response.status}${detail ? ' — ' + detail : ''}`);
+    const error = new Error(`Backend returned ${response.status}${detail ? ' — ' + detail : ''}`);
+    error.status = response.status;
+    throw error;
   }
   return data || {};
 }
 /* uid, nowISO, fmtDate live in assets/lib.js, loaded first. */
+
+/* ---------- Takeover / emergency-stop control ----------
+   Contract + pure ack parsing live in assets/control.js. The emergency
+   latch is stored in localStorage (twin-emergencyStop) so it survives
+   reload and navigation; it is never exported/imported and only an
+   explicit operator action (or clearing all local data) removes it. */
+backendState.control = { action: '', ack: 'idle', detail: '' };
+const emergencyStopLatch = () => parseEmergencyStop(store.get('emergencyStop', null));
+function setEmergencyStopLatch(sessionId) {
+  store.set('emergencyStop', makeEmergencyStop(sessionId, nowISO()));
+}
+function clearEmergencyStopLatch() {
+  try { localStorage.removeItem('twin-emergencyStop'); } catch { warnStorageFailure(); }
+}
+/* Send a control action to the backend/agent endpoint. Returns an honest
+   ack object; never throws. Falls back to the session event + transition
+   endpoints only when /control is not deployed yet (404/405). */
+async function sendControl(action) {
+  const sessionId = backendState.sessionId;
+  if (!sessionId) {
+    return { acknowledged: false, agentAcknowledged: false, localOnly: true,
+      detail: 'local only — no backend session' };
+  }
+  const base = `/v1/sessions/${encodeURIComponent(sessionId)}`;
+  try {
+    const response = await backendFetch(`${base}/control`, {
+      method: 'POST', body: controlRequest(action)
+    });
+    return { ...interpretControlAck(action, response), localOnly: false };
+  } catch (err) {
+    if (err.status !== 404 && err.status !== 405) {
+      return { acknowledged: false, agentAcknowledged: false, localOnly: false,
+        detail: `control request failed: ${err.message}` };
+    }
+  }
+  const fallback = controlFallback(action);
+  try {
+    await backendFetch(`${base}/events`, {
+      method: 'POST',
+      body: { type: fallback.eventType, payload: { source: 'studio' } }
+    });
+  } catch (err) {
+    return { acknowledged: false, agentAcknowledged: false, localOnly: false,
+      detail: `backend event failed: ${err.message}` };
+  }
+  let transitionNote = '';
+  try {
+    await backendFetch(`${base}/transition`, {
+      method: 'POST', body: { to: fallback.transitionTo }
+    });
+  } catch (err) {
+    transitionNote = `; session transition not applied (${err.message})`;
+  }
+  return { acknowledged: true, agentAcknowledged: false, localOnly: false,
+    detail: 'backend recorded; agent ack pending — external meeting still needs agent data channel / OBS' + transitionNote };
+}
 
 /* ---------- View timer registry ----------
    Every timer created by a view (preview session clock, speaking
@@ -195,19 +253,9 @@ const profile = () => store.get('profile', { name: store.get('name', ''), role: 
 const consentActive = () => store.get('consent', false) === true;
 const displayName = () => (profile().name || '').trim() || 'Viswatra AI Twin';
 
-/* ---------- Seed knowledge base (generic, no prices) ---------- */
-const KB_SEED = [
-  { q: 'What services does Viswatra offer?', a: 'Viswatra builds websites, web applications and AI products for businesses — from a professional online presence to customer-facing tools that help you get enquiries, bookings and repeat customers. Tell me about your business and I will note exactly what you need.', tags: 'services offer build website app product' },
-  { q: 'Who are you? Are you a real person?', a: 'I am a disclosed AI representative of Viswatra Technologies. I am not a live person and I never pretend to be one. I can explain our services, answer questions from approved information, and record your requirements for the team to follow up.', tags: 'who ai real person human identity disclosed' },
-  { q: 'How does the process work?', a: 'First we understand your requirement in a short discovery call. Then we share a clear plan — scope, timeline and next steps — in writing. Development happens in stages with regular updates, and you review before anything goes live.', tags: 'process how work steps start begin' },
-  { q: 'How long will my project take?', a: 'Timelines depend on scope. A focused business website is usually faster than a full application with logins and payments. Share your requirement and the team will confirm a realistic timeline in writing before work begins.', tags: 'time long timeline duration weeks delivery' },
-  { q: 'What do you need from us to start?', a: 'Three things help most: what your business does, who your customers are, and what result you want — more calls, bookings, orders or enquiries. Any existing logo, photos or content you already have is a bonus; we can guide you on the rest.', tags: 'need start requirements information logo content' },
-  { q: 'Can you redesign our existing website?', a: 'Yes. We review your current site first — speed, mobile experience, search visibility and how easily customers can contact you — then rebuild what is holding it back while keeping what already works.', tags: 'redesign existing website improve revamp' },
-  { q: 'Will our website work on mobile phones?', a: 'Yes. Every site is designed mobile-first and checked on phones, tablets and desktops, because most customers will first find you on a phone.', tags: 'mobile phone responsive tablet' },
-  { q: 'Can customers book or order through the website?', a: 'Yes — booking forms, enquiry forms, WhatsApp contact, online ordering and payments can be built in, depending on what your business needs. I can record your exact requirement for the team.', tags: 'booking order payment enquiry whatsapp customers' },
-  { q: 'Do you help after the website goes live?', a: 'Yes. Support, updates and improvements continue after launch, and we track whether the site is actually bringing enquiries — a website should work as a sales system, not just an online brochure.', tags: 'support after launch maintenance help updates' },
-  { q: 'How do we contact the team directly?', a: 'Share your name, business and requirement here and I will save it as a follow-up note for the team. You can also reach Viswatra Technologies, Hitech City, Hyderabad through the contact details shared with your meeting invite.', tags: 'contact reach team call email follow up' }
-];
+/* KB_SEED, SCRIPT_TEMPLATES, avatarSVG, PLATFORMS, MEETING_MODES,
+   AGENCY_TEMPLATES, NOTE_TYPES and their label helpers live in
+   assets/content.js, loaded before this file. */
 function knowledge() {
   if (!store.has('kb')) {
     store.set('kb', KB_SEED.map((item) => ({ id: uid(), ...item })));
@@ -215,65 +263,6 @@ function knowledge() {
   const kb = store.get('kb', []);
   return Array.isArray(kb) ? kb : [];
 }
-
-/* ---------- Script templates ---------- */
-const SCRIPT_TEMPLATES = [
-  {
-    id: 'intro', title: 'Introduction & disclosure',
-    body: 'Hello, and thank you for your time. I am the disclosed AI representative of Viswatra Technologies — I am not a live person, and I will always be clear about that. I can explain what we build, answer your questions, and record your requirements carefully so the team can follow up with a clear plan. Shall we begin with a little about your business?'
-  },
-  {
-    id: 'pitch', title: 'Services pitch',
-    body: 'Viswatra builds websites and AI products that work as sales systems, not just online brochures. We focus on three outcomes: customers find you easily, customers can contact or book you in seconds, and customers come back. Everything is designed mobile-first, loads fast, and is checked on every screen size before it goes live.'
-  },
-  {
-    id: 'discovery', title: 'Discovery questions',
-    body: 'To understand your requirement, may I ask a few questions? What does your business do, and who are your customers? How do customers reach you today — calls, WhatsApp, walk-ins? What is the one result you want most from a website or app? And is there a date you are working towards? I will note everything for the team.'
-  },
-  {
-    id: 'closing', title: 'Closing & next steps',
-    body: 'Thank you — I have recorded your requirements and questions from this meeting. The next step is simple: the team will review these notes and share a clear written plan covering scope, timeline and next steps. If anything else comes to mind, please share it now and I will add it to the notes.'
-  }
-];
-
-/* ---------- Avatar mark (abstract, premium) ---------- */
-const avatarSVG = `
-<svg viewBox="0 0 300 360" role="img" aria-label="Abstract disclosed AI avatar mark">
-  <defs>
-    <linearGradient id="twinGold" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#e8bc4a"/><stop offset="1" stop-color="#b8860b"/>
-    </linearGradient>
-    <linearGradient id="twinNavy" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#123a7d"/><stop offset="1" stop-color="#071a3d"/>
-    </linearGradient>
-  </defs>
-  <circle cx="150" cy="146" r="112" fill="none" stroke="url(#twinGold)" stroke-width="2.5"/>
-  <circle cx="150" cy="146" r="94" fill="none" stroke="rgba(7,26,61,.18)" stroke-width="1.5"/>
-  <circle cx="150" cy="146" r="80" fill="url(#twinNavy)"/>
-  <path d="M104 96l46 102L196 96h-24l-22 52-22-52Z" fill="#ffffff"/>
-  <path d="M178 96h17l-36 80-9-21Z" fill="url(#twinGold)"/>
-  <path d="M52 322c30-28 62-42 98-42s68 14 98 42" stroke="#071a3d" stroke-width="9" fill="none" stroke-linecap="round" opacity=".85"/>
-  <circle cx="150" cy="34" r="4" fill="#d4a020"/>
-  <circle cx="262" cy="146" r="4" fill="#d4a020"/>
-  <circle cx="38" cy="146" r="4" fill="#d4a020"/>
-</svg>`;
-
-const shieldSVG = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 12l2 2 4-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-
-const PLATFORMS = ['Zoom', 'Microsoft Teams', 'Google Meet'];
-const MEETING_MODES = [
-  { id: 'listen', label: 'Listen — capture only' },
-  { id: 'participate', label: 'Participate — answer + capture' },
-  { id: 'present', label: 'Present — script + Q&A' }
-];
-const AGENCY_TEMPLATES = [
-  { id: 'web', label: 'Website / web app' },
-  { id: 'ads', label: 'Ads / lead generation' },
-  { id: 'branding', label: 'Branding / identity' },
-  { id: 'support', label: 'Support / maintenance' }
-];
-const modeLabel = (id) => (MEETING_MODES.find((m) => m.id === id) || MEETING_MODES[1]).label;
-const templateLabel = (id) => (AGENCY_TEMPLATES.find((t) => t.id === id) || AGENCY_TEMPLATES[0]).label;
 
 /* Client Requirement OS (studio mirror of agent/src/requirement_os.py):
    deterministic brief from captured notes — no invented pricing/dates. */
@@ -317,14 +306,6 @@ function briefMarkdown(b) {
     block('Human-review flags', b.flags), '',
     'Captured by disclosed AI representative; owner review required before proposal.'].join('\n');
 }
-const NOTE_TYPES = [
-  { id: 'note', label: 'Note' },
-  { id: 'requirement', label: 'Requirement' },
-  { id: 'action', label: 'Action item' },
-  { id: 'question', label: 'Open question' }
-];
-const noteTypeLabel = (id) => (NOTE_TYPES.find((t) => t.id === id) || NOTE_TYPES[0]).label;
-
 const meetings = () => { const m = store.get('meetings', []); return Array.isArray(m) ? m : []; };
 const notes = () => { const n = store.get('notes', []); return Array.isArray(n) ? n : []; };
 const renders = () => { const r = store.get('renders', []); return Array.isArray(r) ? r : []; };
@@ -830,6 +811,13 @@ function simulatePreviewLatency() {
 /* ================= Live session ================= */
 let liveState = { status: 'idle', meetingId: '', log: [] };
 
+function controlAckText() {
+  const control = backendState.control || { action: '', ack: 'idle', detail: '' };
+  if (!control.action) return 'Control: no takeover or emergency-stop command sent yet.';
+  const label = { takeover: 'Takeover', resume: 'Resume', emergency_stop: 'Emergency stop' }[control.action] || control.action;
+  return `Control: ${label} — ${control.detail || control.ack}.`;
+}
+
 function viewLive() {
   const ms = meetings();
   return `
@@ -865,8 +853,12 @@ function viewLive() {
           <button class="btn gold" type="button" id="session-start">Start preview</button>
           <button class="btn ghost" type="button" id="session-pause" style="color:#fff;border-color:#fff" disabled>Pause</button>
           <button class="btn ghost" type="button" id="session-takeover" style="color:#fff;border-color:#fff" disabled>Human takeover</button>
+          <button class="btn ghost" type="button" id="session-resume" style="color:#fff;border-color:#fff" disabled>Resume twin</button>
+          <button class="btn danger" type="button" id="session-emergency">Emergency stop</button>
           <button class="btn ghost" type="button" id="session-end" style="color:#fff;border-color:#fff" disabled>End &amp; save notes</button>
         </div>
+        <p class="control-ack" id="control-ack" role="status" aria-live="polite">${esc(controlAckText())}</p>
+        <div id="emergency-banner"></div>
         <div class="latency-panel" aria-label="Simulated response latency preview">
           <h3 style="color:#fff;margin-bottom:6px">Response latency</h3>
           <p style="margin:0 0 8px"><span class="pill gold">Simulated preview — not live telemetry</span></p>
@@ -888,7 +880,7 @@ function viewLive() {
             .map((q) => `<button type="button" data-quick="${esc(q)}">${esc(q)}</button>`).join('')}
         </div>
         <p class="small-text" style="color:rgba(255,255,255,.75);margin-top:16px">
-          Human takeover pauses this local preview immediately and cancels any pending answer; the disclosure stays on screen. If a backend session exists, a takeover_requested event is also sent to the backend — taking over an external Zoom/Teams/Meet call still needs the agent data channel / OBS bridge, which this page cannot do by itself. Resume only when ready.
+          Human takeover pauses this local preview immediately, cancels any pending answer and sends a takeover control command to the backend session; the acknowledgement state above shows whether the backend — and separately the agent — confirmed. Emergency stop also latches in this browser across reloads until you clear it. Taking over an external Zoom/Teams/Meet call still needs the agent data channel / OBS bridge, which this page cannot do by itself. Resume only when ready.
           Simulated preview: answers come from approved knowledge saved in this browser.
           Every question and answer is captured into Notes when you end the preview.
           Unknown answers are saved as open questions — never guessed.</p>
@@ -906,6 +898,10 @@ function bindLive() {
   const startBtn = root.querySelector('#session-start');
   const pauseBtn = root.querySelector('#session-pause');
   const takeoverBtn = root.querySelector('#session-takeover');
+  const resumeBtn = root.querySelector('#session-resume');
+  const emergencyBtn = root.querySelector('#session-emergency');
+  const ackEl = root.querySelector('#control-ack');
+  const emergencyBanner = root.querySelector('#emergency-banner');
   const endBtn = root.querySelector('#session-end');
   const askForm = root.querySelector('#ask-form');
   const askInput = root.querySelector('#ask-input');
@@ -927,18 +923,53 @@ function bindLive() {
     clearTrackedTimer(speakingTimer); speakingTimer = null;
   };
 
+  const showAck = (action, ack, detail) => {
+    backendState.control = { action, ack, detail };
+    if (ackEl) ackEl.textContent = controlAckText();
+  };
+  const showEmergencyBanner = () => {
+    const latch = emergencyStopLatch();
+    if (!emergencyBanner) return;
+    if (!latch) { emergencyBanner.innerHTML = ''; return; }
+    const when = latch.at ? ` at ${fmtDate(latch.at)}` : '';
+    const session = latch.sessionId
+      ? ` for backend session ${esc(latch.sessionId.slice(0, 8))}…` : '';
+    emergencyBanner.innerHTML = `<div class="emergency-banner" role="alert">
+      <strong>Emergency stop is latched</strong>${esc(when)}${session}. The twin stays
+      stopped in this browser across reloads until you clear it.
+      <button class="btn ghost" type="button" id="emergency-clear">Clear emergency stop</button>
+    </div>`;
+    emergencyBanner.querySelector('#emergency-clear').addEventListener('click', () => {
+      if (!confirm('Clear the emergency stop? Only do this after confirming the agent/meeting has actually stopped.')) return;
+      clearEmergencyStopLatch();
+      showEmergencyBanner();
+      if (liveState.status === 'stopped') setStatus('idle', 'Emergency stop cleared — not started');
+      say('Emergency stop cleared');
+    });
+  };
   const setStatus = (status, label) => {
     liveState.status = status;
     pill.textContent = label;
-    pill.className = 'pill' + (status === 'live' ? ' ok' : status === 'paused' ? ' gold' : '');
+    pill.className = 'pill' + (status === 'live' ? ' ok'
+      : status === 'paused' || status === 'takeover' ? ' gold'
+      : status === 'stopped' ? ' bad' : '');
     const active = status === 'live';
     askInput.disabled = !active;
     askSubmit.disabled = !active;
-    startBtn.disabled = status === 'live' || status === 'paused';
+    startBtn.disabled = status !== 'idle' || Boolean(emergencyStopLatch());
     pauseBtn.disabled = !(status === 'live' || status === 'paused');
-    takeoverBtn.disabled = status !== 'live';
+    takeoverBtn.disabled = !(status === 'live' || status === 'paused' || status === 'takeover');
+    takeoverBtn.textContent = status === 'takeover' ? 'Retry takeover' : 'Human takeover';
+    resumeBtn.disabled = status !== 'takeover';
+    emergencyBtn.disabled = status === 'stopped';
     pauseBtn.textContent = status === 'paused' ? 'Resume' : 'Pause';
     endBtn.disabled = status === 'idle';
+  };
+  const haltLocally = () => {
+    clearTrackedTimer(sessionTimer); sessionTimer = null;
+    cancelPendingAnswers();
+    clearTrackedTimer(speakingTimer); speakingTimer = null;
+    root.classList.remove('speaking');
   };
   const tick = () => {
     seconds += 1;
@@ -991,6 +1022,7 @@ function bindLive() {
 
   meetingSelect.addEventListener('change', () => { liveState.meetingId = meetingSelect.value; });
   startBtn.addEventListener('click', () => {
+    if (emergencyStopLatch()) { say('Emergency stop is latched — clear it before starting'); showEmergencyBanner(); return; }
     if (!consentActive()) { say('Complete consent before starting a session'); location.hash = '#/onboarding'; return; }
     stopSessionTimers();
     liveState = { status: 'live', meetingId: meetingSelect.value, log: [] };
@@ -1005,10 +1037,7 @@ function bindLive() {
   });
   pauseBtn.addEventListener('click', () => {
     if (liveState.status === 'live') {
-      clearTrackedTimer(sessionTimer); sessionTimer = null;
-      cancelPendingAnswers();
-      clearTrackedTimer(speakingTimer); speakingTimer = null;
-      root.classList.remove('speaking');
+      haltLocally();
       setStatus('paused', 'Paused — disclosure stays on screen');
     } else if (liveState.status === 'paused') {
       sessionTimer = trackInterval(tick, 1000);
@@ -1016,26 +1045,50 @@ function bindLive() {
     }
   });
   takeoverBtn.addEventListener('click', async () => {
-    if (liveState.status !== 'live') return;
+    if (!['live', 'paused', 'takeover'].includes(liveState.status)) return;
     /* Local pause first, immediately — never wait on the network. */
-    clearTrackedTimer(sessionTimer); sessionTimer = null;
-    cancelPendingAnswers();
-    clearTrackedTimer(speakingTimer); speakingTimer = null;
-    root.classList.remove('speaking');
-    setStatus('paused', 'Human takeover — twin paused, disclosure stays on screen');
-    if (!backendState.sessionId) {
-      say('Human takeover — local preview paused (no backend session; external meetings need the agent data channel / OBS bridge)');
+    haltLocally();
+    setStatus('takeover', 'Human takeover — twin paused, disclosure stays on screen');
+    showAck('takeover', 'sending', 'sending to backend…');
+    const ack = await sendControl('takeover');
+    showAck('takeover', ack.acknowledged ? 'acknowledged' : 'unacknowledged', ack.detail);
+    say(ack.localOnly
+      ? 'Human takeover — local preview paused (no backend session; external meetings need the agent data channel / OBS bridge)'
+      : ack.acknowledged
+        ? `Human takeover — ${ack.detail}`
+        : `Human takeover — preview paused, but ${ack.detail}. Retry takeover or use the agent data channel / OBS bridge.`);
+  });
+  resumeBtn.addEventListener('click', async () => {
+    if (liveState.status !== 'takeover') return;
+    if (emergencyStopLatch()) { say('Emergency stop is latched — clear it before resuming'); return; }
+    showAck('resume', 'sending', 'sending to backend…');
+    const ack = await sendControl('resume');
+    /* Fail closed: with a backend session, the twin resumes locally only
+       after the backend acknowledges. Local-only preview may resume. */
+    if (!ack.acknowledged && !ack.localOnly) {
+      showAck('resume', 'unacknowledged', ack.detail);
+      say(`Resume not acknowledged — twin stays paused. ${ack.detail}`);
       return;
     }
-    try {
-      await backendFetch(`/v1/sessions/${encodeURIComponent(backendState.sessionId)}/events`, {
-        method: 'POST',
-        body: { type: 'takeover_requested', payload: { source: 'studio' } }
-      });
-      say('Human takeover — preview paused and takeover_requested sent to backend (external meeting still needs agent data channel / OBS)');
-    } catch (err) {
-      say(`Human takeover — preview paused, but backend event failed: ${err.message}`);
-    }
+    showAck('resume', ack.acknowledged ? 'acknowledged' : 'local', ack.detail);
+    sessionTimer = trackInterval(tick, 1000);
+    setStatus('live', 'Preview running — disclosure on screen');
+    say(ack.localOnly ? 'Twin resumed (local preview)' : `Twin resumed — ${ack.detail}`);
+  });
+  emergencyBtn.addEventListener('click', async () => {
+    if (liveState.status === 'stopped') return;
+    /* Latch first, locally and persistently — never wait on the network. */
+    setEmergencyStopLatch(backendState.sessionId);
+    haltLocally();
+    setStatus('stopped', 'Emergency stop — twin stopped, disclosure stays on screen');
+    showEmergencyBanner();
+    showAck('emergency_stop', 'sending', 'latched in this browser; sending to backend…');
+    const ack = await sendControl('emergency_stop');
+    showAck('emergency_stop', ack.acknowledged ? 'acknowledged' : 'unacknowledged',
+      `latched in this browser; ${ack.detail}`);
+    say(ack.acknowledged
+      ? `Emergency stop — ${ack.detail}`
+      : `Emergency stop latched locally — ${ack.detail}. Stop the agent / OBS bridge directly too.`);
   });
   endBtn.addEventListener('click', () => {
     stopSessionTimers();
@@ -1073,11 +1126,19 @@ function bindLive() {
     if (liveState.status !== 'live') { say('Start the preview first'); return; }
     ask(btn.dataset.quick);
   }));
-  setStatus('idle', 'Not started');
+  showEmergencyBanner();
+  if (emergencyStopLatch()) {
+    setStatus('stopped', 'Emergency stop latched — twin stopped');
+    if (!backendState.control.action) {
+      showAck('emergency_stop', 'latched', 'latched in this browser from an earlier stop');
+    }
+  } else {
+    setStatus('idle', 'Not started');
+  }
 }
 
 /* ================= Notes / requirements ================= */
-let noteFilter = { search: '', type: 'all' };
+const noteFilter = { search: '', type: 'all' };
 let editingNoteId = '';
 
 function notesMarkdown(list) {
@@ -1517,139 +1578,12 @@ function bindRender() {
 }
 
 /* ================= Settings ================= */
-/* Only these keys are ever exported or accepted on import. Anything else
-   in browser storage — including anything credential-like — is never
-   written out or read in. */
-const EXPORT_KEYS = ['profile', 'name', 'consent', 'consentAt', 'meetings', 'notes', 'script', 'kb', 'renders', 'sessions'];
-
+/* EXPORT_KEYS and validateImportData live in assets/import-validate.js,
+   loaded before this file. */
 function exportData() {
   const data = {};
   EXPORT_KEYS.forEach((key) => { if (store.has(key)) data[key] = store.get(key, null); });
   return { app: 'viswatra-ai-twin', version: 1, exportedAt: nowISO(), data };
-}
-
-/* Strict import validation. The whole file is checked and a clean copy
-   built before anything in browser storage is touched, so an invalid
-   file can never partially replace current data. */
-const IMPORT_LIMITS = { shortText: 500, mediumText: 2000, longText: 20000, scriptText: 100000, items: 5000, fileBytes: 5 * 1024 * 1024 };
-const isPlainObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
-const isBoundedString = (value, max) => typeof value === 'string' && value.length <= max;
-const isValidId = (value) => typeof value === 'string' && value.length > 0 && value.length <= 100;
-const isIsoDate = (value) => typeof value === 'string' && value.length <= 64 && !Number.isNaN(Date.parse(value));
-const hasExactKeys = (obj, required, optional) => {
-  const allowed = new Set([...required, ...(optional || [])]);
-  return required.every((key) => Object.prototype.hasOwnProperty.call(obj, key))
-    && Object.keys(obj).every((key) => allowed.has(key));
-};
-
-function validateCollection(value, validateItem) {
-  if (!Array.isArray(value) || value.length > IMPORT_LIMITS.items) return null;
-  const ids = new Set();
-  const clean = [];
-  for (const item of value) {
-    const checked = validateItem(item);
-    if (!checked || ids.has(checked.id)) return null;
-    ids.add(checked.id);
-    clean.push(checked);
-  }
-  return clean;
-}
-
-const IMPORT_ITEM_VALIDATORS = {
-  meetings: (m) => (isPlainObject(m)
-    && hasExactKeys(m, ['id', 'platform', 'when', 'client', 'goal', 'agenda', 'createdAt'])
-    && isValidId(m.id) && PLATFORMS.includes(m.platform)
-    && isBoundedString(m.when, 64) && isBoundedString(m.client, IMPORT_LIMITS.shortText)
-    && isBoundedString(m.goal, IMPORT_LIMITS.mediumText) && isBoundedString(m.agenda, IMPORT_LIMITS.longText)
-    && isIsoDate(m.createdAt))
-    ? { id: m.id, platform: m.platform, when: m.when, client: m.client, goal: m.goal, agenda: m.agenda, createdAt: m.createdAt }
-    : null,
-  notes: (n) => (isPlainObject(n)
-    && hasExactKeys(n, ['id', 'type', 'title', 'body', 'meetingId', 'done', 'createdAt'])
-    && isValidId(n.id) && NOTE_TYPES.some((t) => t.id === n.type)
-    && isBoundedString(n.title, IMPORT_LIMITS.shortText) && isBoundedString(n.body, IMPORT_LIMITS.longText)
-    && isBoundedString(n.meetingId, 100) && typeof n.done === 'boolean' && isIsoDate(n.createdAt))
-    ? { id: n.id, type: n.type, title: n.title, body: n.body, meetingId: n.meetingId, done: n.done, createdAt: n.createdAt }
-    : null,
-  kb: (item) => (isPlainObject(item)
-    && hasExactKeys(item, ['id', 'q', 'a', 'tags'])
-    && isValidId(item.id) && isBoundedString(item.q, IMPORT_LIMITS.mediumText)
-    && isBoundedString(item.a, IMPORT_LIMITS.longText) && isBoundedString(item.tags, IMPORT_LIMITS.shortText))
-    ? { id: item.id, q: item.q, a: item.a, tags: item.tags }
-    : null,
-  renders: (job) => (isPlainObject(job)
-    && hasExactKeys(job, ['id', 'title', 'chars', 'createdAt', 'status'], ['scriptPreview'])
-    && isValidId(job.id) && isBoundedString(job.title, IMPORT_LIMITS.shortText)
-    && Number.isInteger(job.chars) && job.chars >= 0 && job.chars <= IMPORT_LIMITS.scriptText
-    && isIsoDate(job.createdAt) && ['preview-complete', 'ready', 'cancelled'].includes(job.status)
-    && (job.scriptPreview === undefined || isBoundedString(job.scriptPreview, IMPORT_LIMITS.mediumText)))
-    /* Legacy scriptPreview text is dropped on import, not kept. */
-    ? { id: job.id, title: job.title, chars: job.chars, createdAt: job.createdAt, status: job.status }
-    : null,
-  sessions: (s) => (isPlainObject(s)
-    && hasExactKeys(s, ['id', 'meetingId', 'seconds', 'exchanges', 'endedAt'])
-    && isValidId(s.id) && isBoundedString(s.meetingId, 100)
-    && typeof s.seconds === 'number' && s.seconds >= 0 && s.seconds <= 86400
-    && Number.isInteger(s.exchanges) && s.exchanges >= 0 && s.exchanges <= IMPORT_LIMITS.items
-    && isIsoDate(s.endedAt))
-    ? { id: s.id, meetingId: s.meetingId, seconds: s.seconds, exchanges: s.exchanges, endedAt: s.endedAt }
-    : null
-};
-
-function validateImportData(parsed) {
-  const fail = (reason) => ({ ok: false, reason });
-  if (!isPlainObject(parsed) || !hasExactKeys(parsed, ['app', 'version', 'exportedAt', 'data'])) {
-    return fail('this is not an AI Twin export file');
-  }
-  if (parsed.app !== 'viswatra-ai-twin' || parsed.version !== 1 || !isIsoDate(parsed.exportedAt)) {
-    return fail('this export version is not supported');
-  }
-  const data = parsed.data;
-  if (!isPlainObject(data) || Object.keys(data).length === 0) {
-    return fail('the export contains no data');
-  }
-  for (const key of Object.keys(data)) {
-    if (/pass|secret|token|credential|api[-_]?key/i.test(key)) {
-      return fail('the file contains fields that must never be stored here');
-    }
-    if (!EXPORT_KEYS.includes(key)) return fail('the file contains unsupported fields');
-  }
-  const clean = {};
-  for (const [key, value] of Object.entries(data)) {
-    if (key === 'profile') {
-      const languagesOk = isPlainObject(value) && Array.isArray(value.languages)
-        && value.languages.length >= 1 && value.languages.length <= 3
-        && value.languages.every((l) => ['English', 'Telugu', 'Hindi'].includes(l))
-        && new Set(value.languages).size === value.languages.length;
-      if (!isPlainObject(value) || !hasExactKeys(value, ['name', 'role', 'languages'])
-        || !isBoundedString(value.name, IMPORT_LIMITS.shortText)
-        || !isBoundedString(value.role, IMPORT_LIMITS.shortText) || !languagesOk) {
-        return fail('the profile in this file is not in the expected format');
-      }
-      clean.profile = { name: value.name, role: value.role, languages: [...value.languages] };
-    } else if (key === 'name') {
-      if (!isBoundedString(value, IMPORT_LIMITS.shortText)) return fail('the display name in this file is not valid');
-      clean.name = value;
-    } else if (key === 'consent') {
-      if (typeof value !== 'boolean') return fail('the consent value in this file is not valid');
-      clean.consent = value;
-    } else if (key === 'consentAt') {
-      if (!isIsoDate(value)) return fail('the consent date in this file is not valid');
-      clean.consentAt = value;
-    } else if (key === 'script') {
-      if (!isBoundedString(value, IMPORT_LIMITS.scriptText)) return fail('the script in this file is not valid');
-      clean.script = value;
-    } else {
-      const checked = validateCollection(value, IMPORT_ITEM_VALIDATORS[key]);
-      if (!checked) return fail(`the ${key} in this file are not in the expected format`);
-      clean[key] = checked;
-    }
-  }
-  if (clean.consent === true
-    && (!clean.profile || !clean.profile.name.trim() || !clean.consentAt)) {
-    return fail('the consent record in this file is incomplete');
-  }
-  return { ok: true, data: clean };
 }
 
 /* Replace stored data in one step. A snapshot is taken first; if any
@@ -1658,10 +1592,12 @@ function applyImportedData(data) {
   const snapshot = {};
   Object.keys(localStorage).filter((k) => k.startsWith('twin-'))
     .forEach((k) => { snapshot[k] = localStorage.getItem(k); });
+  const latch = snapshot['twin-emergencyStop'];
   try {
     Object.keys(snapshot).forEach((k) => localStorage.removeItem(k));
     Object.entries(data).forEach(([key, value]) =>
       localStorage.setItem('twin-' + key, JSON.stringify(value)));
+    if (latch) localStorage.setItem('twin-emergencyStop', latch);
   } catch {
     Object.keys(localStorage).filter((k) => k.startsWith('twin-'))
       .forEach((k) => localStorage.removeItem(k));
@@ -1690,6 +1626,7 @@ function clearAllLocalData() {
   backendState.consentSubject = '';
   backendState.lastError = '';
   backendState.message = '';
+  backendState.control = { action: '', ack: 'idle', detail: '' };
   /* Empty markers only, so starter answers do not reappear after a clear. */
   store.set('kb', []);
   store.set('consent', false);

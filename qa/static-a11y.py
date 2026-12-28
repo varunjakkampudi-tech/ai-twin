@@ -14,7 +14,9 @@ import sys
 ROOT = pathlib.Path(__file__).parent.parent
 html = (ROOT / "index.html").read_text(encoding="utf-8")
 js = (ROOT / "assets" / "app.js").read_text(encoding="utf-8")
-lib = (ROOT / "assets" / "lib.js").read_text(encoding="utf-8")
+lib = "".join(
+    (ROOT / "assets" / name).read_text(encoding="utf-8")
+    for name in ("lib.js", "content.js", "control.js", "import-validate.js"))
 css = (ROOT / "assets" / "app.css").read_text(encoding="utf-8")
 
 
@@ -72,6 +74,12 @@ checks = {
     "no-fixed-body-width": not re.search(r"body\{[^}]*width:\d+px", css),
     "preview-banner-all-routes": js.count("previewBanner()") >= 12,
     "takeover-control": 'id="session-takeover"' in js,
+    "resume-and-emergency-controls": 'id="session-resume"' in js
+    and 'id="session-emergency"' in js,
+    "control-ack-live-region": 'id="control-ack"' in js
+    and 'aria-live="polite"' in js.split('id="control-ack"')[1][:120],
+    "emergency-banner-alert": 'role="alert"' in js
+    and "Emergency stop is latched" in js,
     # Skip link must focus <main>, never hash-route to a 404.
     "skip-link-focuses-main": "main.focus(" in js
     and "event.preventDefault()" in js

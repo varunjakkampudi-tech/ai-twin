@@ -212,3 +212,10 @@ footer{display:flex;justify-content:space-between;gap:14px 24px;flex-wrap:wrap;
   *,*::before,*::after{transition:none!important;animation:none!important}
   html{scroll-behavior:auto}
 }
+
+/* Takeover / emergency-stop control */
+#session-emergency{background:#b3261e;color:#fff;border:1px solid #f2b8b2}
+#session-emergency:hover:not(:disabled){background:#8c1d18}
+.control-ack{color:rgba(255,255,255,.85);font-size:14px;margin:12px 0 0}
+.emergency-banner{background:#fdecea;color:#7a1710;border:1px solid #f2b8b2;border-radius:12px;padding:14px 16px;margin-top:14px;line-height:1.55}
+.emergency-banner .btn{margin-top:10px;color:#7a1710;border-color:#7a1710}

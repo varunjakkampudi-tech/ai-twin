@@ -82,11 +82,19 @@ class Config:
     consent_subject: str = ""         # operator-set subject for this deployment
     notes_encryption_key: str = field(default="", repr=False)  # base64 32-byte key; required live
     notes_retention_days: int = 30
-    # Optional backend sync (audit #3): all three or none. BACKEND_URL
-    # is the API base; events/notes POST under /sessions/<id>/...
+    # Backend sync + authoritative consent (audit 2026-12-28).
+    # BACKEND_URL is the API base. BACKEND_SESSION_ID is only a
+    # fallback: the session is normally mapped from room/participant
+    # metadata or a backend room lookup. BACKEND_AGENT_SECRET signs
+    # agent session events (X-Agent-Signature HMAC-SHA256 of
+    # session_id + "+" + event_type; see src/backend_sync.py).
+    # BACKEND_OUTBOX_PATH overrides the durable sync queue file
+    # (default <SESSIONS_DIR>/backend-outbox.jsonl).
     backend_url: str = ""
     backend_api_token: str = field(default="", repr=False)
     backend_session_id: str = ""
+    backend_agent_secret: str = field(default="", repr=False)
+    backend_outbox_path: str = ""
     meeting_mode: str = "participate"  # listen | participate | present
     # Identities allowed to send takeover/resume control messages.
     # Empty = nobody (fail closed); a client participant can never
@@ -135,6 +143,8 @@ class Config:
             backend_url=get("BACKEND_URL").rstrip("/"),
             backend_api_token=get("BACKEND_API_TOKEN"),
             backend_session_id=get("BACKEND_SESSION_ID"),
+            backend_agent_secret=get("BACKEND_AGENT_SECRET"),
+            backend_outbox_path=get("BACKEND_OUTBOX_PATH"),
             meeting_mode=get("MEETING_MODE", "participate").lower(),
             agency_template=get("AGENCY_TEMPLATE").lower(),
             operator_identities=tuple(
@@ -168,6 +178,9 @@ class Config:
             raise ConfigError("LLM_BASE_URL must be https:// (keys in transit)")
         if cfg.livekit_url and not cfg.livekit_url.startswith(("wss://", "https://")):
             raise ConfigError("LIVEKIT_URL must be wss:// or https://")
+        if cfg.backend_agent_secret and len(cfg.backend_agent_secret) < 16:
+            raise ConfigError(
+                "BACKEND_AGENT_SECRET must be at least 16 characters")
         if cfg.backend_url:
             # The API token rides in the Authorization header: https
             # everywhere except a local development backend.

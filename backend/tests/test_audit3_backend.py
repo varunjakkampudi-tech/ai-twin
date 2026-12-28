@@ -27,7 +27,8 @@ from backend.app import (  # noqa: E402
     parse_cors_origins, route_template, validate_framing,
 )
 from backend.tests.test_backend import (  # noqa: E402
-    CONSENT_SUBJECT, TOKEN_A, TOKEN_B, call, create_session, grant_consent,
+    AGENT_TOKEN, CONSENT_SUBJECT, TOKEN_A, TOKEN_B, call,
+    create_session, grant_consent,
     make_app,
 )
 
@@ -58,6 +59,14 @@ class Audit3Case(unittest.TestCase):
                             token=token)
         self.assertEqual(status, 200, body)
         return body
+
+    def confirm_disclosure(self, session_id):
+        status, event = call(
+            self.app, "POST", f"/v1/sessions/{session_id}/events",
+            token=AGENT_TOKEN,
+            payload={"type": "disclosure_playback_confirmed"})
+        self.assertEqual(status, 201, event)
+        return event
 
     def transition(self, session_id, to, token=TOKEN_A):
         return call(self.app, "POST",
@@ -238,8 +247,12 @@ class ConsentTests(Audit3Case):
 class LifecycleTests(Audit3Case):
     def test_valid_transition_chain(self):
         sid = self.session()["session_id"]
-        for target in ("consented", "active", "paused", "active",
-                       "completed"):
+        self.assertEqual(self.transition(sid, "consented")[0], 200)
+        # P0: no active before agent-confirmed disclosure.
+        self.assertEqual(self.transition(sid, "active")[0], 409)
+        self.confirm_disclosure(sid)
+        self.assertEqual(self.get_session(sid)["status"], "active")
+        for target in ("paused", "active", "completed"):
             status, body = self.transition(sid, target)
             self.assertEqual(status, 200, body)
             self.assertEqual(body["status"], target)
@@ -258,8 +271,9 @@ class LifecycleTests(Audit3Case):
                 self.assertEqual(self.transition(sid, target)[0], 409)
         # Paused can terminate/complete too.
         sid = self.session()["session_id"]
-        for target in ("consented", "active", "paused"):
-            self.transition(sid, target)
+        self.transition(sid, "consented")
+        self.confirm_disclosure(sid)
+        self.transition(sid, "paused")
         self.assertEqual(self.transition(sid, "terminated")[0], 200)
 
     def test_invalid_transitions_are_409(self):
@@ -271,7 +285,8 @@ class LifecycleTests(Audit3Case):
         self.transition(sid, "consented")
         self.assertEqual(self.transition(sid, "paused")[0], 409)
         self.assertEqual(self.transition(sid, "created")[0], 409)
-        self.transition(sid, "active")
+        self.assertEqual(self.transition(sid, "active")[0], 409)
+        self.confirm_disclosure(sid)
         self.assertEqual(self.transition(sid, "consented")[0], 409)
         self.assertEqual(self.transition(sid, "active")[0], 409)
 
@@ -293,6 +308,7 @@ class LifecycleTests(Audit3Case):
                 self.transition(sid, "consented")
             status, event = call(
                 self.app, "POST", f"/v1/sessions/{sid}/events",
+                token=AGENT_TOKEN,
                 payload={"type": "disclosure_playback_confirmed",
                          "payload": {"channel": "voice"}})
             self.assertEqual(status, 201, event)
@@ -320,6 +336,7 @@ class LifecycleTests(Audit3Case):
         self.transition(sid, "terminated")
         status, event = call(
             self.app, "POST", f"/v1/sessions/{sid}/events",
+            token=AGENT_TOKEN,
             payload={"type": "disclosure_playback_confirmed"})
         self.assertEqual(status, 201, event)  # event still recorded
         record = self.get_session(sid)

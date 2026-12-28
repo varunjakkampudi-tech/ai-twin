@@ -2,8 +2,8 @@ from src.meeting_link import parse_meeting_link
 
 
 def test_meet_link():
-    p = parse_meeting_link("Join: https://meet.google.com/urg-nwyp-uez please")
-    assert p.valid and p.platform == "google_meet" and p.meeting_id == "urg-nwyp-uez"
+    p = parse_meeting_link("Join: https://meet.google.com/abc-defg-hij please")
+    assert p.valid and p.platform == "google_meet" and p.meeting_id == "abc-defg-hij"
     assert "disclosed AI" in p.display_name and p.consent_gates
 
 

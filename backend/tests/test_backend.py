@@ -24,6 +24,10 @@ from backend.app import (  # noqa: E402
 
 TOKEN_A = "test-token-owner-a-0123456789"
 TOKEN_B = "test-token-owner-b-0123456789"
+# Separate agent service credential (audit 2026-12-28): the only
+# credential that may confirm disclosure playback.
+AGENT_TOKEN = "test-agent-token-a-0123456789"
+AGENT_TOKEN_B = "test-agent-token-b-0123456789"
 KEY = bytes(range(32))
 
 
@@ -40,6 +44,7 @@ class FakeMinter:
 def make_app(tmp_path, minter=None, **overrides):
     config = BackendConfig(
         tokens={TOKEN_A: "owner-a", TOKEN_B: "owner-b"},
+        agent_tokens={AGENT_TOKEN: "owner-a", AGENT_TOKEN_B: "owner-b"},
         encryption_key=KEY,
         data_dir=tmp_path / "data",
         livekit_url="wss://example.livekit.cloud",

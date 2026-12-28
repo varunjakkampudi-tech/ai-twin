@@ -57,6 +57,14 @@ class DisclosureError(RuntimeError):
     """Conversation attempted before disclosure playback was confirmed."""
 
 
+class AudioSuppressedError(DisclosureError):
+    """Turn attempted while agent audio is suppressed (consent revoked).
+
+    Subclasses DisclosureError so the turn handler drops the turn
+    fail-closed through the same path as takeover/disclosure blocks.
+    """
+
+
 class HumanTakeoverError(DisclosureError):
     """User turn attempted while a human has taken over the meeting.
 
@@ -121,20 +129,35 @@ class TwinRuntime:
         self.disclosure_state = "pending"  # pending|confirmed|failed
         self._disclosure_gate_armed = False
         self._disclosure_in_progress = False
-        # Human takeover (audit #3): while active the TTS guard
-        # suppresses all speech and user turns are blocked. Toggled
-        # by the room data_received handler in src/main.py.
+        # Human takeover (audit #3) + external audio control (audit
+        # 2026-12-28): operator room-data takeover and backend session
+        # "paused" state are tracked separately so releasing one never
+        # cancels the other; takeover_active is their union and the
+        # TTS guard suppresses all speech while it is set.
+        self._operator_takeover = False
+        self._external_takeover = False
         self.takeover_active = False
-        # Optional backend sync (audit #3); inert unless BACKEND_URL,
-        # BACKEND_API_TOKEN and BACKEND_SESSION_ID are all set.
+        self._pending_external_ack = None
+        # Consent revocation suppression: set the moment consent is
+        # found revoked/unverifiable, before any stop/ack completes,
+        # so no further audio can be generated or played.
+        self.consent_revoked = False
+        self.audio_suppressed = False
+        self._suppression_reason = ""
+        self._consent_ack_sent = False
+        # Backend sync + authoritative consent (audit 2026-12-28):
+        # BACKEND_URL + credential makes the backend the consent
+        # authority; the session is mapped from room/participant
+        # metadata or backend lookup, BACKEND_SESSION_ID is fallback.
         self.backend = backend_sync or BackendSyncClient.from_config(config)
-        if self.backend.partially_configured:
+        if getattr(self.backend, "partially_configured", False):
             log.warning("Backend sync partially configured (need "
-                        "BACKEND_URL, BACKEND_API_TOKEN and "
-                        "BACKEND_SESSION_ID); sync disabled")
+                        "BACKEND_URL and BACKEND_API_TOKEN and/or "
+                        "BACKEND_AGENT_SECRET); backend sync disabled, "
+                        "local consent store remains authority")
 
     # -- lifecycle --------------------------------------------------------
-    def start(self, participants=None):
+    def start(self, participants=None, room=None):
         """Verify consent + reserve minutes. Raise before any paid call.
 
         ``participants`` (live room roster) is authenticated one by one:
@@ -148,6 +171,10 @@ class TwinRuntime:
         # Startup reconcile (audit #2 item 7): a previous crashed
         # session's checkpointed minutes count before new minutes are
         # reserved, never silently refunded.
+        # Map the backend session first (room metadata / participant
+        # metadata / backend room lookup; env is only a fallback) so
+        # authoritative consent polling targets the right session.
+        self.bind_backend_session(participants=participants, room=room)
         counted = self.cost.reconcile_expired()
         if counted:
             log.warning("Reconciled %d expired reservation(s), %.1f "
@@ -159,14 +186,24 @@ class TwinRuntime:
                 self.verify_participants(
                     participants, allow_config_fallback=True)
             if not self._participant_subjects:
-                if not self.consent_subject:
+                if self.consent_subject:
+                    self._require_consent({self.consent_subject},
+                                          force=True)
+                elif self._backend_authoritative() \
+                        and getattr(self.backend, "session_id", ""):
+                    # Mapped backend session carries its own consent
+                    # subject; the backend record is authoritative.
+                    session = self._require_consent(set(), force=True)
+                    self.consent_subject = str(
+                        session.get("consent_subject")
+                        or session.get("subject") or "").strip()
+                else:
                     raise ConsentError(
                         "No consent subject for this session (participant "
                         "metadata or CONSENT_SUBJECT); refusing to start")
-                for scope in ("meeting", "notes"):
-                    self.consent_store.require(self.consent_subject, scope)
             self.notes.consent_scope = "meeting,notes"
         reservation = self.cost.reserve_session()
+        self._flush_backend_outbox()
         self._started = True
         self.started_monotonic = time.monotonic()
         log.info("Session reserved %.1f minutes (cap %.0f, monthly %.0f)",
@@ -187,6 +224,7 @@ class TwinRuntime:
             return dict(self._participant_subjects)
         humans = [p for p in (participants or [])
                   if not is_agent_participant(p)]
+        pending = {}
         for participant in humans:
             identity = str(getattr(participant, "identity", "") or "")
             known = self._participant_subjects.get(identity) if identity else None
@@ -199,9 +237,14 @@ class TwinRuntime:
                 raise ConsentError(
                     "Participant without authenticated consent subject "
                     f"(identity={identity or 'unknown'}); refusing session")
-            for scope in ("meeting", "notes"):
-                self.consent_store.require(subject, scope)
-            self._participant_subjects[identity or subject] = subject
+            pending[identity or subject] = subject
+        self._last_verified_subjects = set(pending.values())
+        if pending:
+            # One unified check: backend-authoritative when configured
+            # (revocation there overrides any local grant), else the
+            # local consent store for every subject/scope.
+            self._require_consent(set(pending.values()))
+            self._participant_subjects.update(pending)
         return dict(self._participant_subjects)
 
     def verify_participant(self, participant) -> dict:
@@ -212,21 +255,146 @@ class TwinRuntime:
     def check_live_limits(self, participants=None) -> None:
         """Per-turn/poll gate: all consent active + inside allowance.
 
+        Consent is backend-authoritative when the backend is
+        configured (polled by the 2s watchdog in src/main.py, so a
+        backend revocation suppresses audio and stops the session
+        without waiting for a turn); otherwise the local store is
+        checked. Any consent failure suppresses audio immediately,
+        before the caller stops the session and acknowledges.
         Also checkpoints elapsed usage into the reservation (throttled)
         so a crash cannot refund spent minutes (audit #2 item 7).
         """
-        if participants is not None:
-            self.verify_participants(participants)
-        if self.config.consent_required:
-            subjects = set(self._participant_subjects.values())
-            if not subjects and self.consent_subject:
-                subjects = {self.consent_subject}
-            for subject in subjects:
-                for scope in ("meeting", "notes"):
-                    self.consent_store.require(subject, scope)
+        try:
+            verified = set()
+            if participants is not None:
+                self.verify_participants(participants)
+                # Only subjects checked in THIS call count as verified;
+                # known subjects absent from the roster are re-checked
+                # below (revocation during silence / empty roster).
+                verified = set(getattr(
+                    self, "_last_verified_subjects", set()))
+            if self.config.consent_required:
+                subjects = set(self._participant_subjects.values())
+                if not subjects and self.consent_subject:
+                    subjects = {self.consent_subject}
+                remaining = subjects - verified
+                if remaining or (not subjects
+                                 and self._backend_authoritative()
+                                 and getattr(self.backend,
+                                             "session_id", "")):
+                    self._require_consent(remaining)
+        except ConsentError:
+            self.suppress_audio("consent_revoked")
+            raise
         elapsed = self.elapsed_minutes()
         self.cost.check_session(elapsed)
         self._checkpoint(elapsed)
+
+    # -- unified consent authority ---------------------------------------
+    def _backend_authoritative(self) -> bool:
+        return bool(getattr(self.backend, "authoritative", False)
+                    and callable(getattr(self.backend,
+                                         "require_consent", None)))
+
+    def _require_consent(self, subjects, force=False) -> dict:
+        """Require active meeting+notes consent for every subject.
+
+        Backend-authoritative when configured: a backend revocation
+        or unverifiable backend state fails closed even if the local
+        store still shows a grant, and a backend grant is sufficient
+        without a duplicate local record. Returns the backend session
+        record ({} for local checks).
+        """
+        subjects = {str(s).strip() for s in subjects or ()
+                    if str(s).strip()}
+        if self._backend_authoritative():
+            session = self.backend.require_consent(
+                subjects, force=force)
+            self._sync_external_takeover(session)
+            return session or {}
+        for subject in subjects:
+            for scope in ("meeting", "notes"):
+                self.consent_store.require(subject, scope)
+        return {}
+
+    def bind_backend_session(self, participants=None, room=None) -> str:
+        """Map the backend session from room/participant metadata or
+        backend room lookup; BACKEND_SESSION_ID is only a fallback."""
+        resolve = getattr(self.backend, "resolve_session", None)
+        if not callable(resolve):
+            return getattr(self.backend, "session_id", "") or ""
+        try:
+            return resolve(participants=participants, room=room) or ""
+        except Exception:
+            log.warning("Backend session mapping failed",
+                        exc_info=True)
+            return getattr(self.backend, "session_id", "") or ""
+
+    def _flush_backend_outbox(self) -> None:
+        flush = getattr(self.backend, "flush_outbox", None)
+        if not callable(flush):
+            return
+        try:
+            remaining = flush()
+            if remaining:
+                log.warning("Backend outbox still has %d queued "
+                            "item(s)", remaining)
+        except Exception:
+            log.warning("Backend outbox flush failed", exc_info=True)
+
+    # -- audio suppression / acknowledgements ------------------------------
+    def suppress_audio(self, reason="consent_revoked") -> None:
+        """Suppress all agent audio immediately (idempotent)."""
+        if reason.startswith("consent"):
+            self.consent_revoked = True
+        if not self.audio_suppressed:
+            self.audio_suppressed = True
+            self._suppression_reason = reason
+            log.warning("Agent audio suppressed immediately: %s", reason)
+            self.notes.add_follow_up(
+                "Session stopped: consent not active")
+
+    def is_audio_suppressed(self) -> bool:
+        return bool(self.audio_suppressed or self.is_takeover_active())
+
+    def ack_consent_revocation(self) -> bool:
+        """Backend ack event for revocation + suppression (once)."""
+        if self._consent_ack_sent:
+            return True
+        if not getattr(self.backend, "configured", False):
+            return False
+        payload = {"agent_session_id": self.notes.session_id,
+                   "audio_suppressed": True,
+                   "reason": self._suppression_reason
+                   or "consent_revoked"}
+        try:
+            ack = getattr(self.backend, "consent_revocation_ack", None)
+            ok = ack(payload) if callable(ack) else \
+                self.backend.post_event("consent_revocation_ack", payload)
+        except Exception:
+            log.warning("Backend consent-revocation ack failed",
+                        exc_info=True)
+            return False
+        self._consent_ack_sent = bool(ok)
+        return bool(ok)
+
+    def ack_takeover(self, active: bool, source="operator") -> bool:
+        """Backend ack event for external audio control."""
+        if not getattr(self.backend, "configured", False):
+            return False
+        payload = {"agent_session_id": self.notes.session_id,
+                   "audio_suppressed": bool(active)
+                   or self.is_audio_suppressed()}
+        try:
+            ack = getattr(self.backend, "takeover_ack", None)
+            if callable(ack):
+                return bool(ack(active, source=source, payload=payload))
+            return bool(self.backend.post_event(
+                "takeover_ack",
+                {"takeover": bool(active), "source": source, **payload}))
+        except Exception:
+            log.warning("Backend takeover ack failed", exc_info=True)
+            return False
 
     def _checkpoint(self, elapsed_minutes=None, force=False) -> None:
         if not self._started or self.cost.reservation is None:
@@ -286,20 +454,67 @@ class TwinRuntime:
         """True while live conversation must wait for disclosure."""
         return self._disclosure_gate_armed and not self.disclosure_confirmed
 
-    # -- human takeover (audit #3) ---------------------------------------
+    # -- human takeover / external audio control --------------------------
+    def _sync_takeover_flag(self) -> None:
+        self.takeover_active = bool(self._operator_takeover
+                                    or self._external_takeover)
+
     def set_takeover(self, active: bool) -> bool:
-        """Set human-takeover state; returns True when it changed."""
+        """Operator takeover; returns True when it changed."""
         active = bool(active)
-        changed = active != self.takeover_active
-        self.takeover_active = active
+        changed = active != self._operator_takeover
+        self._operator_takeover = active
+        self._sync_takeover_flag()
         if changed:
             log.warning("Human takeover %s",
                         "ACTIVE: agent speech/turns suppressed"
                         if active else "ended: agent resumed")
         return changed
 
+    def set_external_takeover(self, active: bool,
+                              source="backend_session_paused") -> bool:
+        """External (backend) audio control; ack on every transition.
+
+        A backend session status of "paused" suppresses agent audio
+        exactly like operator takeover; returning to an active status
+        releases only the external hold. Each transition is
+        acknowledged to the backend immediately and queued for a room
+        ack by the watchdog (consume_external_takeover_ack).
+        """
+        active = bool(active)
+        changed = active != self._external_takeover
+        if not changed:
+            return False
+        self._external_takeover = active
+        self._sync_takeover_flag()
+        log.warning("External audio control %s (%s)",
+                    "ACTIVE: agent speech/turns suppressed"
+                    if active else "released", source)
+        self._pending_external_ack = {
+            "takeover": active,
+            "state": "takeover" if active else "resumed",
+            "audio_suppressed": self.is_audio_suppressed(),
+            "source": source,
+        }
+        self.ack_takeover(active, source=source)
+        return True
+
+    def _sync_external_takeover(self, session) -> None:
+        status = str((session or {}).get("status") or "")
+        if status == "paused":
+            self.set_external_takeover(True)
+        elif status in ("created", "consented", "active"):
+            self.set_external_takeover(False)
+
+    def consume_external_takeover_ack(self):
+        ack, self._pending_external_ack = \
+            self._pending_external_ack, None
+        return ack
+
     def is_takeover_active(self) -> bool:
-        return bool(self.takeover_active)
+        return bool(getattr(self, "_operator_takeover", False)
+                    or getattr(self, "_external_takeover", False)
+                    or getattr(self, "takeover_active", False))
 
     async def deliver_disclosure(self, say) -> bool:
         """Speak the disclosure greeting; confirm only after playback.
@@ -313,9 +528,9 @@ class TwinRuntime:
         self.arm_disclosure_gate()
         self._disclosure_in_progress = True
         try:
-            if self.takeover_active:
+            if self.is_audio_suppressed():
                 raise DisclosureError(
-                    "Human takeover active; disclosure not delivered")
+                    "Audio suppressed; disclosure not delivered")
             handle = say(self.handle_agent_text(
                 greeting(self.config.display_name)))
             wait = getattr(handle, "wait_for_playout", None)
@@ -327,7 +542,7 @@ class TwinRuntime:
                     await handle
             if getattr(handle, "interrupted", False):
                 raise DisclosureError("Disclosure playback was interrupted")
-            if self.takeover_active:
+            if self.is_audio_suppressed():
                 # Speech was suppressed mid-disclosure: playback of
                 # silence must never count as confirmed disclosure.
                 raise DisclosureError(
@@ -407,7 +622,10 @@ class TwinRuntime:
         Consent revocation or cost-cap expiry returns a stop reply instead
         of letting the LLM continue; the caller ends the session after it.
         """
-        if self.takeover_active:
+        if self.audio_suppressed:
+            raise AudioSuppressedError(
+                "Agent audio suppressed; consent not active")
+        if self.is_takeover_active():
             raise HumanTakeoverError(
                 "Human takeover active; agent turn blocked")
         if self.conversation_blocked():
@@ -430,7 +648,7 @@ class TwinRuntime:
             self.check_live_limits()
         except ConsentError as exc:
             log.warning("Consent gate stopped session: %s", exc)
-            self.notes.add_follow_up("Session stopped: consent not active")
+            self.suppress_audio("consent_revoked")
             return self._canned("consent")
         except CostCapExceeded as exc:
             log.warning("Cost gate stopped session: %s", exc)
@@ -567,6 +785,7 @@ class TwinRuntime:
                 log.info("Retention purge deleted %d expired note "
                          "file(s)", len(deleted))
         finally:
+            self._flush_backend_outbox()
             # Backend sync (audit #3) runs even if local notes write
             # failed; the client never raises and is inert unless
             # fully configured. Note first, then the finished event.
@@ -581,7 +800,9 @@ class TwinRuntime:
                         "agent_session_id": self.notes.session_id,
                         "minutes_used": round(minutes, 2),
                         "disclosure_given": self.notes.disclosure_given,
-                        "takeover_active": self.takeover_active,
+                        "takeover_active": self.is_takeover_active(),
+                        "audio_suppressed": self.is_audio_suppressed(),
+                        "consent_revoked": self.consent_revoked,
                         "credits": self.credits.summary(),
                         "latency": {**self.latency.summary(),
                                     "gate": self.latency.gate_verdict()},
@@ -821,8 +1042,12 @@ async def guard_tts_text_stream(chunks, runtime: TwinRuntime):
     stream_token = credits.begin_stream() if credits is not None else None
     try:
         async for chunk in chunks:
-            if getattr(runtime, "takeover_active", False):
-                log.warning("Suppressing speech during human takeover")
+            suppressed = getattr(runtime, "is_audio_suppressed", None)
+            if callable(suppressed) and suppressed() or \
+                    getattr(runtime, "takeover_active", False) or \
+                    getattr(runtime, "audio_suppressed", False):
+                log.warning("Suppressing speech: audio suppressed "
+                            "(takeover or consent revoked)")
                 continue
             if runtime.conversation_blocked() \
                     and not runtime._disclosure_in_progress:
@@ -945,8 +1170,9 @@ def make_agent_class(runtime: TwinRuntime):
         async def on_user_turn_completed(self, turn_ctx, new_message):
             # Signature + StopResponse verified on livekit-agents 1.8.13.
             text = getattr(new_message, "text_content", "") or ""
-            if runtime.takeover_active:
-                # Human has the meeting: no reply, no notes, no LLM.
+            if runtime.is_audio_suppressed():
+                # Human has the meeting / consent revoked: no reply,
+                # no notes, no LLM.
                 log.warning("User turn blocked during human takeover")
                 try:
                     from livekit.agents import StopResponse

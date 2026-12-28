@@ -5,7 +5,8 @@ as a **disclosed** AI representative. Face/voice clone stays final step.
 
 ## Validation meeting created
 - Google Meet, 2026-12-28 11:00–12:00 IST, organiser only:
-  https://meet.google.com/urg-nwyp-uez
+  https://meet.google.com/xxx-xxxx-xxx (placeholder — the real link is
+  shared privately, never committed to this repo)
 - Purpose: OBS-rig validation first (free, operator-controlled).
 
 ## Options
@@ -39,6 +40,6 @@ before any payment; INR billing/GST unconfirmed for bot vendors.
 - `scripts/windows/obs-rig-check.ps1`, `obs-rig-start.ps1`.
 
 ## Remaining (needs Varun laptop, ~1 hr)
-Install OBS + VB-CABLE, run rig check, join the Meet link above as operator,
+Install OBS + VB-CABLE, run rig check, join the validation Meet link (shared privately) as operator,
 6-turn en/te/hi script, takeover test, participant-view evidence. Then Zoom,
 then Teams. Native Recall trial only after that + Muse/ChatGPT payment gate.

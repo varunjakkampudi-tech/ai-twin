@@ -1,0 +1,98 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "serialNumber": "urn:uuid:5e2aff0c-fd77-7594-cb11-19d1574f7cd6",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "type": "application",
+      "name": "viswatra-ai-twin",
+      "properties": [
+        {
+          "name": "ai-twin:note",
+          "value": "Direct pins only for Python; see docs/SBOM.md"
+        }
+      ]
+    },
+    "tools": [
+      {
+        "vendor": "ai-twin",
+        "name": "generate_sbom.py"
+      }
+    ]
+  },
+  "components": [
+    {
+      "type": "library",
+      "name": "eslint",
+      "version": "10.17.0",
+      "purl": "pkg:npm/eslint@10.17.0",
+      "properties": [
+        {
+          "name": "ai-twin:scope",
+          "value": "devDependencies"
+        },
+        {
+          "name": "ai-twin:source",
+          "value": "package.json"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "cryptography",
+      "version": "51.0.1",
+      "purl": "pkg:pypi/cryptography@51.0.1",
+      "properties": [
+        {
+          "name": "ai-twin:source",
+          "value": "agent/requirements.txt"
+        },
+        {
+          "name": "ai-twin:source",
+          "value": "backend/requirements.txt"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "livekit-agents",
+      "version": "1.8.13",
+      "purl": "pkg:pypi/livekit-agents@1.8.13",
+      "properties": [
+        {
+          "name": "ai-twin:extras",
+          "value": "simli,deepgram,cartesia,openai,silero,turn-detector"
+        },
+        {
+          "name": "ai-twin:source",
+          "value": "agent/requirements.txt"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "livekit-api",
+      "version": "1.2.3",
+      "purl": "pkg:pypi/livekit-api@1.2.3",
+      "properties": [
+        {
+          "name": "ai-twin:source",
+          "value": "backend/requirements.txt"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "python-dotenv",
+      "version": "1.2.4",
+      "purl": "pkg:pypi/python-dotenv@1.2.4",
+      "properties": [
+        {
+          "name": "ai-twin:source",
+          "value": "agent/requirements.txt"
+        }
+      ]
+    }
+  ]
+}
