@@ -21,11 +21,12 @@ jobs:
   validate:
     name: validate
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth:  0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -60,6 +61,18 @@ jobs:
           # fixed pillow resolves; check on every dependency bump.
           /tmp/pip-audit-venv/bin/pip-audit -r agent/requirements.txt --ignore-vuln CVE-2026-137940
           /tmp/pip-audit-venv/bin/pip-audit -r backend/requirements.txt
+      - name: Repository gates
+        run: |
+          python3 -m pip install ruff coverage
+          python3 qa/secret-scan.py --history
+          python3 qa/dependency-gate.py
+          python3 qa/openapi-contract-check.py
+          python3 qa/sast-check.py
+          python3 qa/coverage-check.py --fail-under 0 --per-file-floor 0
+          python3 scripts/load_test.py
+          python3 qa/env-leak-check.py
+          python3 qa/overflow-check.py
+            python3 qa/public-assets-check.py
       - name: Run agent unit tests
         working-directory: agent
         run: python3 -m unittest discover -s tests
@@ -89,3 +102,19 @@ jobs:
             echo "smoke_test.py --live exited $code; expected 2 (fail-closed, no keys)"
             exit 1
           fi
+      - name: Install Playwright Chromium (axe-core via npm ci above)
+        run: |
+          python3 -m pip install playwright
+          python3 -m playwright install --with-deps chromium
+          npm ci
+          npm audit --audit-level=high
+      - name: Playwright end-to-end and axe accessibility gate
+        env:
+          AI_TWIN_REQUIRE_BROWSER_E2E: "1"
+        run: python3 qa/playwright-e2e.py
+      - name: Ops tests
+        run: python3 -m unittest discover -s ops/tests -v
+      - name: SBOM check
+        run: python3 scripts/generate_sbom.py --check
+      - name: CI gates check
+        run: python3 qa/ci-gates-check.py
