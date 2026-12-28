@@ -1,0 +1,589 @@
+"""Multi-user SaaS layer: auth, workspaces, metering, billing hooks.
+
+Stdlib-only. Persistence is SQLite (file or :memory:) with a
+Postgres-ready schema/migration list (same table/column names; the
+SQL dialect differences are isolated in ``POSTGRES_DDL``). No live
+payment/email keys: Resend/Razorpay/Stripe are interfaces with
+fail-closed defaults.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import sqlite3
+import threading
+import time
+import uuid
+
+PLANS = {
+    "trial": {"price_inr": 0, "minutes": 10, "seats": 1},
+    "starter": {"price_inr": 3499, "minutes": 250, "seats": 3},
+    "pro": {"price_inr": 9999, "minutes": 750, "seats": 10},
+    "team": {"price_inr": 24999, "minutes": 2000, "seats": 25},
+}
+ROLES = {"member": 1, "operator": 2, "admin": 3, "owner": 4}
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+MIGRATIONS = [
+    (1, """
+    CREATE TABLE IF NOT EXISTS users(
+      id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL,
+      display_name TEXT DEFAULT '', created_at REAL, deleted_at REAL);
+    CREATE TABLE IF NOT EXISTS otp_codes(
+      id TEXT PRIMARY KEY, email TEXT, code_hash TEXT, expires_at REAL,
+      attempts INTEGER DEFAULT 0, used_at REAL);
+    CREATE TABLE IF NOT EXISTS auth_tokens(
+      token_hash TEXT PRIMARY KEY, user_id TEXT, expires_at REAL,
+      revoked_at REAL, created_at REAL);
+    CREATE TABLE IF NOT EXISTS workspaces(
+      id TEXT PRIMARY KEY, name TEXT, owner_id TEXT, plan TEXT DEFAULT 'trial',
+      created_at REAL, deleted_at REAL);
+    CREATE TABLE IF NOT EXISTS memberships(
+      workspace_id TEXT, user_id TEXT, role TEXT,
+      PRIMARY KEY(workspace_id, user_id));
+    CREATE TABLE IF NOT EXISTS invites(
+      id TEXT PRIMARY KEY, workspace_id TEXT, email TEXT, role TEXT,
+      token_hash TEXT, expires_at REAL, accepted_at REAL);
+    CREATE TABLE IF NOT EXISTS tenant_config(
+      workspace_id TEXT PRIMARY KEY, config_json TEXT DEFAULT '{}');
+    CREATE TABLE IF NOT EXISTS usage_events(
+      id TEXT PRIMARY KEY, workspace_id TEXT, kind TEXT, minutes REAL,
+      idempotency_key TEXT UNIQUE, created_at REAL, meta_json TEXT DEFAULT '{}');
+    CREATE TABLE IF NOT EXISTS subscriptions(
+      workspace_id TEXT PRIMARY KEY, plan TEXT, status TEXT DEFAULT 'active',
+      provider TEXT DEFAULT '', provider_ref TEXT DEFAULT '',
+      current_period_end REAL);
+    CREATE TABLE IF NOT EXISTS billing_events(
+      id TEXT PRIMARY KEY, workspace_id TEXT, provider TEXT, event TEXT,
+      amount_inr INTEGER, idempotency_key TEXT UNIQUE, created_at REAL);
+    CREATE TABLE IF NOT EXISTS privacy_settings(
+      user_id TEXT PRIMARY KEY, settings_json TEXT DEFAULT '{}');
+    CREATE TABLE IF NOT EXISTS schema_migrations(
+      version INTEGER PRIMARY KEY, applied_at REAL);
+    """),
+]
+POSTGRES_DDL = MIGRATIONS[0][1].replace("REAL", "DOUBLE PRECISION")
+
+
+def _hash(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+class EmailSender:
+    """Resend hook interface; default fail-closed (no send)."""
+
+    def __init__(self, api_key: str = "", sender: str = ""):
+        self.api_key, self.sender = api_key, sender
+
+    def send_otp(self, email: str, code: str) -> bool:
+        return False  # wired by deployment with Resend; never logs code
+
+
+class BillingProvider:
+    name = "none"
+
+    def create_checkout(self, workspace_id, plan):
+        return None  # no live keys -> no checkout, fail closed
+
+    def verify_webhook(self, body: bytes, signature: str) -> bool:
+        return False
+
+
+class RazorpayProvider(BillingProvider):
+    name = "razorpay"
+
+    def __init__(self, key_id="", key_secret="", webhook_secret=""):
+        self.key_id, self.key_secret = key_id, key_secret
+        self.webhook_secret = webhook_secret
+
+    def create_checkout(self, workspace_id, plan):
+        if not (self.key_id and self.key_secret):
+            return None
+        return {"provider": self.name, "workspace_id": workspace_id,
+                "plan": plan, "amount_inr": PLANS[plan]["price_inr"],
+                "status": "requires_provider_call"}
+
+    def verify_webhook(self, body, signature):
+        if not self.webhook_secret:
+            return False
+        expected = hmac.new(self.webhook_secret.encode(), body,
+                            hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, signature or "")
+
+
+class StripeProvider(BillingProvider):
+    name = "stripe"
+
+    def __init__(self, secret_key="", webhook_secret=""):
+        self.secret_key, self.webhook_secret = secret_key, webhook_secret
+
+    def create_checkout(self, workspace_id, plan):
+        if not self.secret_key:
+            return None
+        return {"provider": self.name, "workspace_id": workspace_id,
+                "plan": plan, "amount_inr": PLANS[plan]["price_inr"],
+                "status": "requires_provider_call"}
+
+    def verify_webhook(self, body, signature):
+        if not self.webhook_secret or not signature:
+            return False
+        parts = dict(p.split("=", 1) for p in signature.split(",")
+                     if "=" in p)
+        ts, sig = parts.get("t", ""), parts.get("v1", "")
+        expected = hmac.new(self.webhook_secret.encode(),
+                            f"{ts}.".encode() + body,
+                            hashlib.sha256).hexdigest()
+        return bool(sig) and hmac.compare_digest(expected, sig)
+
+
+class SaaSService:
+    def __init__(self, db_path=":memory:", email_sender=None,
+                 billing=None, otp_ttl=600, token_ttl=7 * 86400,
+                 expose_otp_for_tests=False):
+        self.db = sqlite3.connect(db_path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.lock = threading.Lock()
+        self.email_sender = email_sender or EmailSender()
+        self.billing = billing or {"razorpay": RazorpayProvider(),
+                                    "stripe": StripeProvider()}
+        self.otp_ttl, self.token_ttl = otp_ttl, token_ttl
+        self.expose_otp = expose_otp_for_tests
+        with self.lock:
+            for version, ddl in MIGRATIONS:
+                self.db.executescript(ddl)
+                self.db.execute(
+                    "INSERT OR IGNORE INTO schema_migrations VALUES(?,?)",
+                    (version, time.time()))
+            self.db.commit()
+
+    # -- helpers ------------------------------------------------------
+    def _one(self, sql, args=()):
+        return self.db.execute(sql, args).fetchone()
+
+    def _all(self, sql, args=()):
+        return [dict(r) for r in self.db.execute(sql, args).fetchall()]
+
+    def _user(self, token):
+        if not token:
+            return None
+        row = self._one(
+            "SELECT u.* FROM auth_tokens t JOIN users u ON u.id=t.user_id "
+            "WHERE t.token_hash=? AND t.revoked_at IS NULL "
+            "AND t.expires_at>? AND u.deleted_at IS NULL",
+            (_hash(token), time.time()))
+        return dict(row) if row else None
+
+    def _member_role(self, workspace_id, user_id):
+        row = self._one(
+            "SELECT role FROM memberships WHERE workspace_id=? AND user_id=?",
+            (workspace_id, user_id))
+        return row["role"] if row else None
+
+    def _require(self, token, workspace_id=None, min_role="member"):
+        user = self._user(token)
+        if not user:
+            return None, (401, {"error": "unauthorized"})
+        if workspace_id:
+            role = self._member_role(workspace_id, user["id"])
+            if not role or ROLES[role] < ROLES[min_role]:
+                return None, (403, {"error": "insufficient workspace role"})
+            user["_role"] = role
+        return user, None
+
+    # -- auth ---------------------------------------------------------
+    def request_otp(self, email):
+        email = str(email or "").strip().lower()
+        if not EMAIL_RE.match(email):
+            return 400, {"error": "valid email required"}
+        code = f"{secrets.randbelow(1000000):06d}"
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO otp_codes VALUES(?,?,?,?,0,NULL)",
+                (uuid.uuid4().hex, email, _hash(email + code),
+                 time.time() + self.otp_ttl))
+            self.db.commit()
+        sent = self.email_sender.send_otp(email, code)
+        out = {"ok": True, "email_sent": bool(sent),
+               "expires_in": self.otp_ttl}
+        if self.expose_otp:
+            out["_test_code"] = code
+        return 200, out
+
+    def verify_otp(self, email, code, display_name=""):
+        email = str(email or "").strip().lower()
+        with self.lock:
+            row = self._one(
+                "SELECT * FROM otp_codes WHERE email=? AND used_at IS NULL "
+                "ORDER BY expires_at DESC", (email,))
+            if not row or row["expires_at"] < time.time():
+                return 401, {"error": "code expired or missing"}
+            if row["attempts"] >= 5:
+                return 429, {"error": "too many attempts"}
+            if not hmac.compare_digest(row["code_hash"],
+                                       _hash(email + str(code))):
+                self.db.execute(
+                    "UPDATE otp_codes SET attempts=attempts+1 WHERE id=?",
+                    (row["id"],))
+                self.db.commit()
+                return 401, {"error": "invalid code"}
+            self.db.execute("UPDATE otp_codes SET used_at=? WHERE id=?",
+                            (time.time(), row["id"]))
+            user = self._one("SELECT * FROM users WHERE email=?", (email,))
+            if user is None:
+                uid = uuid.uuid4().hex
+                self.db.execute(
+                    "INSERT INTO users VALUES(?,?,?,?,NULL)",
+                    (uid, email, display_name, time.time()))
+                wid = uuid.uuid4().hex
+                self.db.execute(
+                    "INSERT INTO workspaces VALUES(?,?,?,'trial',?,NULL)",
+                    (wid, "My workspace", uid, time.time()))
+                self.db.execute("INSERT INTO memberships VALUES(?,?,'owner')",
+                                (wid, uid))
+                self.db.execute(
+                    "INSERT INTO subscriptions VALUES(?,'trial','active','',"
+                    "'',?)", (wid, time.time() + 30 * 86400))
+            elif user["deleted_at"]:
+                return 403, {"error": "account deleted"}
+            else:
+                uid = user["id"]
+            token = secrets.token_urlsafe(32)
+            self.db.execute(
+                "INSERT INTO auth_tokens VALUES(?,?,?,?,?)",
+                (_hash(token), uid, time.time() + self.token_ttl, None,
+                 time.time()))
+            self.db.commit()
+        return 200, {"token": token, "user_id": uid,
+                     "expires_in": self.token_ttl}
+
+    def logout(self, token):
+        with self.lock:
+            self.db.execute(
+                "UPDATE auth_tokens SET revoked_at=? WHERE token_hash=?",
+                (time.time(), _hash(token or "")))
+            self.db.commit()
+        return 200, {"ok": True}
+
+    # -- workspaces / teams -------------------------------------------
+    def list_workspaces(self, token):
+        user, err = self._require(token)
+        if err:
+            return err
+        return 200, {"workspaces": self._all(
+            "SELECT w.*, m.role FROM workspaces w JOIN memberships m "
+            "ON m.workspace_id=w.id WHERE m.user_id=? "
+            "AND w.deleted_at IS NULL", (user["id"],))}
+
+    def create_workspace(self, token, name):
+        user, err = self._require(token)
+        if err:
+            return err
+        wid = uuid.uuid4().hex
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO workspaces VALUES(?,?,?,'trial',?,NULL)",
+                (wid, str(name or "Workspace")[:120], user["id"],
+                 time.time()))
+            self.db.execute("INSERT INTO memberships VALUES(?,?,'owner')",
+                            (wid, user["id"]))
+            self.db.execute(
+                "INSERT INTO subscriptions VALUES(?,'trial','active','','',?)",
+                (wid, time.time() + 30 * 86400))
+            self.db.commit()
+        return 201, {"id": wid, "name": name, "plan": "trial"}
+
+    def invite(self, token, workspace_id, email, role="member"):
+        user, err = self._require(token, workspace_id, "admin")
+        if err:
+            return err
+        if role not in ROLES or role == "owner":
+            return 400, {"error": "invalid role"}
+        email = str(email or "").strip().lower()
+        if not EMAIL_RE.match(email):
+            return 400, {"error": "valid email required"}
+        raw = secrets.token_urlsafe(24)
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO invites VALUES(?,?,?,?,?,?,NULL)",
+                (uuid.uuid4().hex, workspace_id, email, role, _hash(raw),
+                 time.time() + 7 * 86400))
+            self.db.commit()
+        return 201, {"invite_token": raw, "email": email, "role": role}
+
+    def accept_invite(self, token, invite_token):
+        user, err = self._require(token)
+        if err:
+            return err
+        with self.lock:
+            row = self._one(
+                "SELECT * FROM invites WHERE token_hash=? "
+                "AND accepted_at IS NULL AND expires_at>?",
+                (_hash(invite_token or ""), time.time()))
+            if not row or row["email"] != user["email"]:
+                return 403, {"error": "invite invalid for this account"}
+            self.db.execute(
+                "INSERT OR REPLACE INTO memberships VALUES(?,?,?)",
+                (row["workspace_id"], user["id"], row["role"]))
+            self.db.execute(
+                "UPDATE invites SET accepted_at=? WHERE id=?",
+                (time.time(), row["id"]))
+            self.db.commit()
+        return 200, {"workspace_id": row["workspace_id"],
+                     "role": row["role"]}
+
+    def members(self, token, workspace_id):
+        user, err = self._require(token, workspace_id)
+        if err:
+            return err
+        return 200, {"members": self._all(
+            "SELECT u.id,u.email,u.display_name,m.role FROM memberships m "
+            "JOIN users u ON u.id=m.user_id WHERE m.workspace_id=?",
+            (workspace_id,))}
+
+    # -- tenant config / dispatch --------------------------------------
+    def put_tenant_config(self, token, workspace_id, config):
+        user, err = self._require(token, workspace_id, "admin")
+        if err:
+            return err
+        if not isinstance(config, dict):
+            return 400, {"error": "config must be object"}
+        with self.lock:
+            self.db.execute(
+                "INSERT OR REPLACE INTO tenant_config VALUES(?,?)",
+                (workspace_id, json.dumps(config)))
+            self.db.commit()
+        return 200, {"ok": True}
+
+    def dispatch_config(self, token, workspace_id):
+        """Per-tenant agent dispatch: config + plan + remaining minutes."""
+        user, err = self._require(token, workspace_id, "operator")
+        if err:
+            return err
+        ws = self._one("SELECT * FROM workspaces WHERE id=?",
+                       (workspace_id,))
+        cfg = self._one(
+            "SELECT config_json FROM tenant_config WHERE workspace_id=?",
+            (workspace_id,))
+        usage = self.usage_summary(workspace_id)
+        return 200, {
+            "workspace_id": workspace_id, "plan": ws["plan"],
+            "config": json.loads(cfg["config_json"]) if cfg else {},
+            "knowledge_scope": f"workspace:{workspace_id}",
+            "usage": usage,
+            "dispatch_allowed": usage["remaining_minutes"] > 0,
+        }
+
+    # -- metering / billing --------------------------------------------
+    def usage_summary(self, workspace_id):
+        ws = self._one("SELECT plan FROM workspaces WHERE id=?",
+                       (workspace_id,))
+        plan = PLANS.get(ws["plan"], PLANS["trial"]) if ws else PLANS["trial"]
+        row = self._one(
+            "SELECT COALESCE(SUM(minutes),0) m FROM usage_events "
+            "WHERE workspace_id=?", (workspace_id,))
+        used = float(row["m"])
+        return {"plan": ws["plan"] if ws else "trial",
+                "included_minutes": plan["minutes"], "used_minutes": used,
+                "remaining_minutes": max(0.0, plan["minutes"] - used)}
+
+    def record_usage(self, token, workspace_id, minutes, kind="meeting",
+                     idempotency_key=None):
+        user, err = self._require(token, workspace_id, "operator")
+        if err:
+            return err
+        try:
+            minutes = float(minutes)
+        except (TypeError, ValueError):
+            return 400, {"error": "minutes must be numeric"}
+        if minutes <= 0 or minutes > 10000:
+            return 400, {"error": "minutes out of range"}
+        key = idempotency_key or uuid.uuid4().hex
+        with self.lock:
+            existing = self._one(
+                "SELECT id FROM usage_events WHERE idempotency_key=?",
+                (key,))
+            if existing:
+                return 200, {"ok": True, "deduplicated": True,
+                             "usage": self.usage_summary(workspace_id)}
+            if self.usage_summary(workspace_id)["remaining_minutes"] < minutes:
+                return 402, {"error": "plan minutes exhausted",
+                             "usage": self.usage_summary(workspace_id)}
+            self.db.execute(
+                "INSERT INTO usage_events VALUES(?,?,?,?,?,?,?)",
+                (uuid.uuid4().hex, workspace_id, kind, minutes, key,
+                 time.time(), "{}"))
+            self.db.commit()
+        return 201, {"ok": True, "usage": self.usage_summary(workspace_id)}
+
+    def checkout(self, token, workspace_id, plan, provider="razorpay"):
+        user, err = self._require(token, workspace_id, "owner")
+        if err:
+            return err
+        if plan not in PLANS or plan == "trial":
+            return 400, {"error": "invalid plan"}
+        prov = self.billing.get(provider)
+        if prov is None:
+            return 400, {"error": "unknown provider"}
+        result = prov.create_checkout(workspace_id, plan)
+        if result is None:
+            return 503, {"error": "billing not configured",
+                         "provider": provider, "plan": plan,
+                         "amount_inr": PLANS[plan]["price_inr"]}
+        return 200, result
+
+    def billing_webhook(self, provider, body: bytes, signature, payload):
+        prov = self.billing.get(provider)
+        if prov is None or not prov.verify_webhook(body, signature):
+            return 401, {"error": "invalid webhook signature"}
+        workspace_id = payload.get("workspace_id")
+        plan = payload.get("plan")
+        key = payload.get("idempotency_key") or _hash(body.decode(
+            "utf-8", "ignore"))
+        if plan not in PLANS or not workspace_id:
+            return 400, {"error": "workspace_id and valid plan required"}
+        with self.lock:
+            if self._one("SELECT id FROM billing_events "
+                         "WHERE idempotency_key=?", (key,)):
+                return 200, {"ok": True, "deduplicated": True}
+            self.db.execute(
+                "INSERT INTO billing_events VALUES(?,?,?,?,?,?,?)",
+                (uuid.uuid4().hex, workspace_id, provider,
+                 payload.get("event", "subscription.activated"),
+                 PLANS[plan]["price_inr"], key, time.time()))
+            self.db.execute(
+                "UPDATE workspaces SET plan=? WHERE id=?",
+                (plan, workspace_id))
+            self.db.execute(
+                "INSERT OR REPLACE INTO subscriptions VALUES(?,?,'active',"
+                "?,?,?)", (workspace_id, plan, provider,
+                           payload.get("provider_ref", ""),
+                           time.time() + 30 * 86400))
+            self.db.commit()
+        return 200, {"ok": True, "plan": plan}
+
+    # -- admin / privacy -------------------------------------------------
+    def admin_analytics(self, token, workspace_id):
+        user, err = self._require(token, workspace_id, "admin")
+        if err:
+            return err
+        return 200, {
+            "workspace_id": workspace_id,
+            "members": self._one(
+                "SELECT COUNT(*) c FROM memberships WHERE workspace_id=?",
+                (workspace_id,))["c"],
+            "usage": self.usage_summary(workspace_id),
+            "usage_by_kind": self._all(
+                "SELECT kind, SUM(minutes) minutes, COUNT(*) events "
+                "FROM usage_events WHERE workspace_id=? GROUP BY kind",
+                (workspace_id,)),
+            "billing_events": self._all(
+                "SELECT provider,event,amount_inr,created_at "
+                "FROM billing_events WHERE workspace_id=?",
+                (workspace_id,)),
+        }
+
+    def privacy(self, token, settings=None):
+        user, err = self._require(token)
+        if err:
+            return err
+        if settings is not None:
+            with self.lock:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO privacy_settings VALUES(?,?)",
+                    (user["id"], json.dumps(settings)))
+                self.db.commit()
+            return 200, {"ok": True, "settings": settings}
+        row = self._one(
+            "SELECT settings_json FROM privacy_settings WHERE user_id=?",
+            (user["id"],))
+        return 200, {"settings": json.loads(row["settings_json"])
+                     if row else {"training_opt_out": True,
+                                  "retention_days": 90}}
+
+    def export_user(self, token):
+        user, err = self._require(token)
+        if err:
+            return err
+        return 200, {
+            "user": {k: user[k] for k in
+                     ("id", "email", "display_name", "created_at")},
+            "workspaces": self.list_workspaces(token)[1]["workspaces"],
+            "privacy": self.privacy(token)[1]["settings"],
+        }
+
+    def delete_user(self, token):
+        user, err = self._require(token)
+        if err:
+            return err
+        with self.lock:
+            self.db.execute(
+                "UPDATE users SET deleted_at=?, email=? WHERE id=?",
+                (time.time(), f"deleted-{user['id']}@invalid", user["id"]))
+            self.db.execute(
+                "UPDATE auth_tokens SET revoked_at=? WHERE user_id=?",
+                (time.time(), user["id"]))
+            self.db.execute("DELETE FROM memberships WHERE user_id=?",
+                            (user["id"],))
+            self.db.commit()
+        return 200, {"ok": True, "deleted": True}
+
+    # -- HTTP-ish router ---------------------------------------------------
+    def handle(self, method, parts, payload, token="", headers=None,
+               raw_body=b""):
+        """parts after /v1/saas"""
+        p = payload or {}
+        if parts == ["auth", "otp"] and method == "POST":
+            return self.request_otp(p.get("email"))
+        if parts == ["auth", "verify"] and method == "POST":
+            return self.verify_otp(p.get("email"), p.get("code"),
+                                   p.get("display_name", ""))
+        if parts == ["auth", "logout"] and method == "POST":
+            return self.logout(token)
+        if parts == ["plans"] and method == "GET":
+            return 200, {"plans": PLANS}
+        if parts == ["workspaces"] and method == "GET":
+            return self.list_workspaces(token)
+        if parts == ["workspaces"] and method == "POST":
+            return self.create_workspace(token, p.get("name"))
+        if parts == ["invites", "accept"] and method == "POST":
+            return self.accept_invite(token, p.get("invite_token"))
+        if parts == ["privacy"] and method in ("GET", "PUT", "POST"):
+            return self.privacy(token, p.get("settings")
+                                if method != "GET" else None)
+        if parts == ["export"] and method == "GET":
+            return self.export_user(token)
+        if parts == ["account"] and method == "DELETE":
+            return self.delete_user(token)
+        if len(parts) >= 2 and parts[0] == "billing" \
+                and parts[1] == "webhook" and method == "POST":
+            provider = parts[2] if len(parts) > 2 else "razorpay"
+            sig = (headers or {}).get("x-razorpay-signature") or \
+                (headers or {}).get("stripe-signature") or ""
+            return self.billing_webhook(provider, raw_body, sig, p)
+        if len(parts) >= 2 and parts[0] == "workspaces":
+            wid, rest = parts[1], parts[2:]
+            if rest == ["members"] and method == "GET":
+                return self.members(token, wid)
+            if rest == ["invites"] and method == "POST":
+                return self.invite(token, wid, p.get("email"),
+                                   p.get("role", "member"))
+            if rest == ["config"] and method in ("PUT", "POST"):
+                return self.put_tenant_config(token, wid, p.get("config"))
+            if rest == ["dispatch"] and method == "GET":
+                return self.dispatch_config(token, wid)
+            if rest == ["usage"] and method == "POST":
+                return self.record_usage(token, wid, p.get("minutes"),
+                                         p.get("kind", "meeting"),
+                                         p.get("idempotency_key"))
+            if rest == ["usage"] and method == "GET":
+                user, err = self._require(token, wid)
+                return err or (200, self.usage_summary(wid))
+            if rest == ["checkout"] and method == "POST":
+                return self.checkout(token, wid, p.get("plan"),
+                                     p.get("provider", "razorpay"))
+            if rest == ["analytics"] and method == "GET":
+                return self.admin_analytics(token, wid)
+        return 404, {"error": "not found"}
