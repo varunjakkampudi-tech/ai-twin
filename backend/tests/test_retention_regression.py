@@ -14,10 +14,11 @@ class RetentionRegressionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store = EncryptedStore(Path(directory), b"x" * 32)
             live = [store.put("owner", "sessions",
-                              {"status": status, "created_at": old})
+                              {"status": status, "created_at": old,
+                               "disclosure_given": True})
                     for status in LIVE_SESSION_STATUSES]
             ended = store.put("owner", "sessions",
-                              {"status": "ended", "created_at": old})
+                              {"status": "completed", "created_at": old})
             result = store.cleanup_expired("owner", 7, now)
             self.assertEqual(result["deleted"]["sessions"], 1)
             for record in live:
