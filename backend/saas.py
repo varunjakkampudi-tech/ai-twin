@@ -23,8 +23,10 @@ import urllib.error
 import urllib.request
 import uuid
 try:
+    from .admin import AdminConsole
     from .email_templates import render as render_email
 except ImportError:
+    from admin import AdminConsole
     from email_templates import render as render_email
 
 PLANS = {
@@ -229,7 +231,8 @@ class StripeProvider(BillingProvider):
 class SaaSService:
     def __init__(self, db_path=":memory:", email_sender=None,
                  billing=None, otp_ttl=600, token_ttl=7 * 86400,
-                 expose_otp_for_tests=False):
+                 expose_otp_for_tests=False, admin_emails=None,
+                 health_provider=None):
         self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.lock = threading.RLock()  # shared sqlite conn: all DB access serialized
@@ -245,6 +248,9 @@ class SaaSService:
                     "INSERT OR IGNORE INTO schema_migrations VALUES(?,?)",
                     (version, time.time()))
             self.db.commit()
+        self.admin = AdminConsole(self.db, self.lock,
+                                  admin_emails=admin_emails,
+                                  health_provider=health_provider)
 
     # -- helpers ------------------------------------------------------
     def _one(self, sql, args=()):
@@ -566,6 +572,12 @@ class SaaSService:
                            payload.get("provider_ref", ""),
                            time.time() + 30 * 86400))
             self.db.commit()
+        order = None
+        if "fail" not in str(payload.get("event", "")):
+            order = self.admin.create_order(
+                workspace_id, plan, PLANS[plan]["price_inr"],
+                provider=provider,
+                provider_ref=payload.get("provider_ref", ""))
         owner = self._one("SELECT u.email,u.display_name FROM workspaces w JOIN users u ON u.id=w.owner_id WHERE w.id=?", (workspace_id,))
         if owner:
             amount = f"₹{PLANS[plan]['price_inr']:,}"
@@ -574,7 +586,7 @@ class SaaSService:
                                             name=owner["display_name"] or "there", plan=plan.title(),
                                             amount=amount, receipt_id=str(key)[:12], date=time.strftime("%d %b %Y", time.gmtime()),
                                             method=provider.title(), renewal=time.strftime("%d %b %Y", time.gmtime(time.time()+30*86400)))
-        return 200, {"ok": True, "plan": plan}
+        return 200, {"ok": True, "plan": plan, "order": order}
 
     # -- admin / privacy -------------------------------------------------
     def admin_analytics(self, token, workspace_id):
@@ -642,6 +654,111 @@ class SaaSService:
             self.db.commit()
         return 200, {"ok": True, "deleted": True}
 
+
+    def _admin_support_routes(self, method, parts, p, token, headers):
+        """Admin console + support + analytics + cookie consent."""
+        query = {}
+        if headers:
+            query = headers.get("_query") or {}
+        def q(name):
+            return str(p.get(name) or query.get(name) or "")
+        if parts == ["errors"] and method == "POST":
+            user = self._user(token)
+            eid = self.admin.record_error(
+                p.get("kind", "frontend"), p.get("message", "error"),
+                route=p.get("route", ""), status=p.get("status", 0),
+                user_id=(user or {}).get("id", ""),
+                workspace_id=p.get("workspace_id", ""),
+                client_id=p.get("client_id", ""))
+            return 201, {"ok": True, "error_id": eid}
+        if parts == ["analytics", "events"] and method == "POST":
+            return self.admin.record_analytics(self._user(token), p)
+        if parts == ["consent", "cookies"] and method == "POST":
+            return self.admin.record_cookie_consent(self._user(token), p)
+        if parts[:1] == ["support"]:
+            user, err = self._require(token)
+            if err:
+                return err
+            if parts == ["support", "tickets"] and method == "POST":
+                return self.admin.create_ticket(user, p)
+            if parts == ["support", "tickets"] and method == "GET":
+                return self.admin.list_tickets(user)
+            if len(parts) == 3 and parts[1] == "tickets":
+                if method == "GET":
+                    return self.admin.ticket_detail(user, parts[2])
+                if method in ("POST", "PATCH"):
+                    return self.admin.update_ticket(user, parts[2], p)
+            return 404, {"error": "not found"}
+        if parts == ["announcements"] and method == "GET":
+            return self.admin.announcements()
+        if parts == ["flags"] and method == "GET":
+            return self.admin.feature_flags()
+        if parts[:1] != ["admin"]:
+            return None
+        user, err = self._require(token)
+        if err:
+            return err
+        if not self.admin.is_admin(user):
+            return 403, {"error": "admin access only"}
+        rest = parts[1:]
+        if rest == ["overview"] and method == "GET":
+            return self.admin.overview(user)
+        if rest == ["metrics"] and method == "GET":
+            return 200, self.admin.metrics(int(q("window_hours") or 24))
+        if rest == ["errors"] and method == "GET":
+            return self.admin.list_errors(user, q=q("q"), date=q("date"),
+                                          state=q("state"))
+        if len(rest) == 2 and rest[0] == "errors" and method in ("PATCH", "POST"):
+            return self.admin.update_error(user, rest[1], p)
+        if rest == ["lookup"] and method == "GET":
+            return self.admin.lookup(user, q("q"))
+        if rest == ["orders"] and method == "GET":
+            return self.admin.list_orders(user, q=q("q"))
+        if len(rest) == 3 and rest[0] == "orders" and rest[2] == "invoice" and method == "GET":
+            return self.admin.invoice(user, rest[1])
+        if rest == ["tickets"] and method == "GET":
+            return self.admin.list_tickets(user, admin=True, status=q("status"))
+        if len(rest) == 2 and rest[0] == "tickets":
+            if method == "GET":
+                return self.admin.ticket_detail(user, rest[1], admin=True)
+            if method in ("POST", "PATCH"):
+                return self.admin.update_ticket(user, rest[1], p, admin=True)
+        if rest == ["analytics"] and method == "GET":
+            return self.admin.analytics(user, int(q("days") or 30))
+        if rest == ["alerts"] and method == "GET":
+            return self.admin.alerts(user)
+        if rest == ["audit"] and method == "GET":
+            return self.admin.audit_log(user)
+        if rest == ["system"] and method == "GET":
+            return self.admin.system_info(user)
+        if rest == ["users"] and method == "GET":
+            return self.admin.list_users(user, q=q("q"))
+        if rest == ["users", "export"] and method == "GET":
+            return self.admin.export_users_csv(user)
+        if len(rest) == 3 and rest[0] == "users" and method == "POST":
+            if rest[2] == "suspend":
+                return self.admin.suspend_user(user, rest[1], True)
+            if rest[2] == "restore":
+                return self.admin.suspend_user(user, rest[1], False)
+            if rest[2] == "revoke-sessions":
+                return self.admin.revoke_sessions(user, rest[1])
+        if len(rest) == 2 and rest[0] == "orders" and method in ("PATCH", "POST"):
+            return self.admin.update_order(user, rest[1], p)
+        if rest == ["announcements"]:
+            if method == "GET":
+                return self.admin.announcements()
+            if method == "POST":
+                return self.admin.announcements(user, p)
+        if rest == ["flags"]:
+            if method == "GET":
+                return self.admin.feature_flags()
+            if method in ("POST", "PUT"):
+                return self.admin.feature_flags(user, p)
+        if rest == ["logs"] and method == "GET":
+            return self.admin.logs_download(user, fmt=q("format") or "json",
+                                            date=q("date"))
+        return 404, {"error": "not found"}
+
     # -- HTTP-ish router ---------------------------------------------------
     def handle(self, method, parts, payload, token="", headers=None,
                raw_body=b""):
@@ -650,8 +767,11 @@ class SaaSService:
         if parts == ["auth", "otp"] and method == "POST":
             return self.request_otp(p.get("email"))
         if parts == ["auth", "verify"] and method == "POST":
-            return self.verify_otp(p.get("email"), p.get("code"),
-                                   p.get("display_name", ""))
+            status, out = self.verify_otp(p.get("email"), p.get("code"),
+                                          p.get("display_name", ""))
+            self.admin.record_signin(p.get("email"), status == 200,
+                                     out.get("error", ""))
+            return status, out
         if parts == ["auth", "logout"] and method == "POST":
             return self.logout(token)
         if parts == ["plans"] and method == "GET":
@@ -675,6 +795,9 @@ class SaaSService:
             sig = (headers or {}).get("x-razorpay-signature") or \
                 (headers or {}).get("stripe-signature") or ""
             return self.billing_webhook(provider, raw_body, sig, p)
+        routed = self._admin_support_routes(method, parts, p, token, headers)
+        if routed is not None:
+            return routed
         if len(parts) >= 2 and parts[0] == "workspaces":
             wid, rest = parts[1], parts[2:]
             if rest == ["members"] and method == "GET":
