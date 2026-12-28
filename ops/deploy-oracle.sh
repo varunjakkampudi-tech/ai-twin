@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Deploy AI Twin backend + agent on the Oracle VM from the main branch.
+# Run ON the VM as the service user. Idempotent; preserves .env files,
+# sessions and backend-data. Never touches other projects on the VM.
+# Usage: ops/deploy-oracle.sh [--dry-run]
+set -euo pipefail
+
+REPO_URL="${AI_TWIN_REPO_URL:-https://github.com/varunjakkampudi-tech/ai-twin.git}"
+BRANCH="${AI_TWIN_BRANCH:-main}"
+SRC="${AI_TWIN_SRC:-$HOME/ai-twin-src}"
+APP="${AI_TWIN_APP:-$HOME/ai-twin}"
+HEALTH_URL="${AI_TWIN_HEALTH_URL:-http://127.0.0.1:18787/health}"
+DRY_RUN=0
+[ "${1:-}" = "--dry-run" ] && DRY_RUN=1
+
+log() { printf '[deploy] %s\n' "$*"; }
+
+if [ ! -d "$SRC/.git" ]; then
+  log "cloning $REPO_URL ($BRANCH) -> $SRC"
+  [ "$DRY_RUN" = 1 ] || git clone --branch "$BRANCH" --depth 1 "$REPO_URL" "$SRC"
+else
+  log "fetching $BRANCH in $SRC"
+  if [ "$DRY_RUN" = 0 ]; then
+    git -C "$SRC" fetch --depth 1 origin "$BRANCH"
+    git -C "$SRC" checkout -B "$BRANCH" "origin/$BRANCH"
+  fi
+fi
+[ "$DRY_RUN" = 0 ] && log "deploying commit $(git -C "$SRC" rev-parse --short HEAD)"
+
+# Sync code only; secrets/data/logs on the VM are never overwritten.
+for dir in backend agent ops scripts assets docs; do
+  log "sync $dir/"
+  if [ "$DRY_RUN" = 0 ]; then
+    mkdir -p "$APP/$dir"
+    rsync -a --delete \
+      --exclude '.env' --exclude 'sessions/' --exclude '__pycache__/' \
+      --exclude '*.log' --exclude 'backend-data/' \
+      "$SRC/$dir/" "$APP/$dir/"
+  fi
+done
+[ "$DRY_RUN" = 0 ] && cp "$SRC/index.html" "$APP/index.html"
+
+if [ "$DRY_RUN" = 1 ]; then log "dry-run complete, nothing changed"; exit 0; fi
+
+log "restarting services"
+systemctl --user restart ai-twin-backend ai-twin-agent
+sleep 3
+systemctl --user is-active ai-twin-backend ai-twin-agent
+
+log "health check $HEALTH_URL"
+curl -fsS -m 10 "$HEALTH_URL"
+echo
+log "deploy complete"

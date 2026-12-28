@@ -97,3 +97,34 @@ Verified 2026-12-24 by grep over the repo (excluding `.git`):
 2. One Allow tap for repo creation/push/Pages workflow via browser, when queued.
 3. Later: domain/subdomain + re-adding AI Twin under Viswatra once complete.
 No spending is required for the artifact preview or public Pages path.
+
+## Current state (2026-12-28)
+
+- **Frontend (live):** https://varunjakkampudi-tech.github.io/ai-twin/ —
+  GitHub Pages, auto-deploys on every push to `main`
+  (`.github/workflows/pages.yml`, studio files only: `index.html` + `assets/`).
+  Always deploy `main`; `develop` is integration only.
+- **Backend + agent (live, private):** Oracle Hyderabad VM, isolated
+  `~/ai-twin`, systemd user services `ai-twin-backend` (localhost
+  `127.0.0.1:18787`) and `ai-twin-agent` (LiveKit worker). No public
+  backend URL until a domain is bought and connected (TLS + reverse
+  proxy then; backend already sends full security headers).
+- **Redeploy backend from main:** on the VM run
+  `ops/deploy-oracle.sh` (clones/fetches `main`, syncs code only —
+  `.env`, sessions and data preserved — restarts both services,
+  health-checks). `--dry-run` previews.
+- **Security:** backend headers in `backend/security.py` (CSP, HSTS,
+  nosniff, frame deny, referrer, permissions); Pages studio carries CSP
+  + referrer meta (Pages cannot set response headers). CI gates:
+  secret scan, SAST, Ruff/mypy, ESLint, pip-audit, SBOM, OpenAPI
+  contract, coverage ≥85%.
+- **Error/console/log monitoring:** studio `assets/error-monitor.js`
+  captures window errors, unhandled rejections and console.error/warn
+  into a capped local ring buffer (`window.__aiTwinErrors()`), nothing
+  sent over the network. Backend/agent logs: `journalctl --user -u
+  ai-twin-backend -u ai-twin-agent` on the VM; ops health/backup/
+  retention/usage timers in `ops/` (see OPS-AUTOMATION.md).
+- **Domain:** deferred by owner decision 2026-12-28 until the app is
+  complete (candidate meetrep.in ~₹648/yr was available then). On
+  purchase: point DNS, add TLS reverse proxy to `127.0.0.1:18787`,
+  set studio backend URL, re-verify headers + CORS allowlist.
