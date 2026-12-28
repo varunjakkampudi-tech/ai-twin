@@ -174,6 +174,9 @@ MIGRATIONS.append((5, """
     CREATE INDEX IF NOT EXISTS idx_refund_ledger_checkout
       ON checkout_refund_ledger(checkout_ref);
     """))
+MIGRATIONS.append((6, """
+    ALTER TABLE outbox_events ADD COLUMN claim_idempotent INTEGER DEFAULT 0;
+    """))
 POSTGRES_DDL = "\n".join(d.replace("REAL", "DOUBLE PRECISION") for _, d in MIGRATIONS) + POSTGRES_RLS_DDL
 
 
@@ -1564,43 +1567,80 @@ class SaaSService:
             # attempt counts, else a crash-looping handler redelivers
             # forever and never reaches the DLQ.
             if idempotent_handler:
-                dead+=self._one("SELECT COUNT(*) c FROM outbox_events WHERE status='processing' AND claimed_at<? AND attempts+1>=?",(now-stale,max_attempts))["c"]
-                self.db.execute("UPDATE outbox_events SET attempts=attempts+1,status=CASE WHEN attempts+1>=? THEN 'dead' ELSE 'pending' END,claim_token='',claimed_at=NULL,last_error=CASE WHEN attempts+1>=? THEN 'worker died mid-delivery' ELSE last_error END WHERE status='processing' AND claimed_at<?",(max_attempts,max_attempts,now-stale))
-            else:
-                # Delivery may already have happened. Do not blindly retry
-                # a non-idempotent side effect. Reconcile before manual retry.
-                cur=self.db.execute("UPDATE outbox_events SET attempts=attempts+1,status='dead',claim_token='',claimed_at=NULL,last_error='delivery outcome unknown; reconcile before retry' WHERE status='processing' AND claimed_at<?",(now-stale,))
+                # Both the original claimant and the reaper must explicitly
+                # promise idempotency. Historical claims default to unsafe.
+                cur=self.db.execute("UPDATE outbox_events SET attempts=attempts+1,status='dead',claim_token='',claimed_at=NULL,claim_idempotent=0,last_error='worker died mid-delivery' WHERE status='processing' AND claimed_at<? AND claim_idempotent=1 AND attempts+1>=?",(now-stale,max_attempts))
                 dead+=cur.rowcount
+                self.db.execute("UPDATE outbox_events SET attempts=attempts+1,status='pending',claim_token='',claimed_at=NULL,claim_idempotent=0 WHERE status='processing' AND claimed_at<? AND claim_idempotent=1 AND attempts+1<?",(now-stale,max_attempts))
+            # Unknown delivery cannot be replayed automatically, even by
+            # a reaper whose own handler is idempotent.
+            cur=self.db.execute("UPDATE outbox_events SET attempts=attempts+1,status='dead',claim_token='',claimed_at=NULL,claim_idempotent=0,last_error='delivery outcome unknown; reconcile before retry' WHERE status='processing' AND claimed_at<?",(now-stale,))
+            dead+=cur.rowcount
             ids=[r[0] for r in self.db.execute("SELECT id FROM outbox_events WHERE status IN ('pending','failed') AND next_attempt_at<=? ORDER BY created_at LIMIT ?",(now,_bounded_int(limit,50,1,500)))]
             for oid in ids:
                 # Guarded claim: concurrent worker that already claimed wins;
                 # never overwrite its token and double-deliver (Postgres).
-                self.db.execute("UPDATE outbox_events SET status='processing',claimed_at=?,claim_token=? WHERE id=? AND status IN ('pending','failed')",(now,claim,oid))
+                self.db.execute("UPDATE outbox_events SET status='processing',claimed_at=?,claim_token=?,claim_idempotent=? WHERE id=? AND status IN ('pending','failed')",(now,claim,int(idempotent_handler),oid))
             self.db.commit()
         rows=self._all("SELECT * FROM outbox_events WHERE claim_token=? AND status='processing'",(claim,))
-        for row in rows:
-            # Refresh only the currently owned claim before starting a
-            # side effect; a stale/invalidated batch row is never delivered.
-            with self.lock:
-                cur=self.db.execute("UPDATE outbox_events SET claimed_at=? WHERE id=? AND claim_token=? AND status='processing'",(time.time(),row["id"],claim))
-                self.db.commit()
-                if cur.rowcount != 1:
-                    continue
-            try:
-                handler(row["kind"], json.loads(row["payload_json"] or "{}"))
-            except Exception as exc:
-                attempts=int(row["attempts"])+1
-                status="dead" if attempts>=max_attempts else "failed"
-                nxt=now+min(3600, 30*(2**(attempts-1)))
+        lost_claim=0
+        stop=threading.Event()
+
+        def heartbeat():
+            # Extend the whole batch while a slow handler runs. A reaper
+            # can reclaim only after a real gap in ownership heartbeats.
+            while not stop.wait(max(1.0, stale / 3.0)):
                 with self.lock:
-                    safe=re.sub(r"(?i)(bearer\s+\S+|re_[A-Za-z0-9_\-]{8,}|sk-[A-Za-z0-9_\-]{8,}|(?:secret|password|api[_-]?key|token)\s*[:=]\s*\S+)","[redacted]",f"{type(exc).__name__}: {exc}")[:300]
-                    self.db.execute("UPDATE outbox_events SET status=?,attempts=?,next_attempt_at=?,last_error=?,claim_token='',updated_at=? WHERE id=? AND claim_token=?",(status,attempts,nxt,safe,time.time(),row["id"],claim)); self.db.commit()
-                failed+=1; dead+= 1 if status=="dead" else 0
-            else:
+                    if stop.is_set():
+                        return
+                    try:
+                        self.db.execute("UPDATE outbox_events SET claimed_at=? WHERE claim_token=? AND status='processing'",(time.time(),claim))
+                        self.db.commit()
+                    except Exception:
+                        self.db.rollback()
+                        return
+
+        lease=threading.Thread(target=heartbeat, name="outbox-lease", daemon=True) if rows else None
+        if lease:
+            lease.start()
+        try:
+            for row in rows:
+                # Confirm ownership before the side effect; the heartbeat
+                # cannot renew a claim that another worker invalidated.
                 with self.lock:
-                    self.db.execute("UPDATE outbox_events SET status='delivered',attempts=attempts+1,claim_token='',updated_at=? WHERE id=? AND claim_token=?",(time.time(),row["id"],claim)); self.db.commit()
-                done+=1
-        return {"delivered":done,"failed":failed,"dead":dead}
+                    cur=self.db.execute("UPDATE outbox_events SET claimed_at=? WHERE id=? AND claim_token=? AND status='processing'",(time.time(),row["id"],claim))
+                    self.db.commit()
+                    if cur.rowcount != 1:
+                        lost_claim+=1
+                        continue
+                try:
+                    handler(row["kind"], json.loads(row["payload_json"] or "{}"))
+                except Exception as exc:
+                    attempts=int(row["attempts"])+1
+                    status="dead" if attempts>=max_attempts else "failed"
+                    nxt=time.time()+min(3600, 30*(2**(attempts-1)))
+                    with self.lock:
+                        safe=re.sub(r"(?i)(bearer\s+\S+|re_[A-Za-z0-9_\-]{8,}|sk-[A-Za-z0-9_\-]{8,}|(?:secret|password|api[_-]?key|token)\s*[:=]\s*\S+)","[redacted]",f"{type(exc).__name__}: {exc}")[:300]
+                        cur=self.db.execute("UPDATE outbox_events SET status=?,attempts=?,next_attempt_at=?,last_error=?,claim_token='',claim_idempotent=0,updated_at=? WHERE id=? AND claim_token=? AND status='processing'",(status,attempts,nxt,safe,time.time(),row["id"],claim)); self.db.commit()
+                    if cur.rowcount == 1:
+                        failed+=1
+                        dead+=int(status=="dead")
+                    else:
+                        lost_claim+=1
+                else:
+                    with self.lock:
+                        cur=self.db.execute("UPDATE outbox_events SET status='delivered',attempts=attempts+1,claim_token='',claim_idempotent=0,updated_at=? WHERE id=? AND claim_token=? AND status='processing'",(time.time(),row["id"],claim)); self.db.commit()
+                    if cur.rowcount == 1:
+                        done+=1
+                    else:
+                        # A worker that lost ownership cannot claim success.
+                        # The durable row requires provider reconciliation.
+                        lost_claim+=1
+        finally:
+            stop.set()
+            if lease:
+                lease.join(timeout=1)
+        return {"delivered":done,"failed":failed,"dead":dead,"lost_claim":lost_claim}
     def admin_outbox(self, user, action="", outbox_id="", reconciled=False):
         self.admin._audit(user,"outbox."+(action or "list"),outbox_id)
         if action=="retry" and outbox_id:
@@ -1608,7 +1648,7 @@ class SaaSService:
                 row=self._one("SELECT last_error FROM outbox_events WHERE id=?", (outbox_id,))
                 if row and "delivery outcome unknown" in (row["last_error"] or "") and reconciled is not True:
                     return 409, {"error":"confirm provider non-delivery before retrying; reconciled=true required"}
-                cur=self.db.execute("UPDATE outbox_events SET status='pending',attempts=0,next_attempt_at=?,last_error='',claim_token='',claimed_at=NULL,updated_at=? WHERE id=? AND status IN ('dead','failed')",(time.time(),time.time(),outbox_id)); self.db.commit()
+                cur=self.db.execute("UPDATE outbox_events SET status='pending',attempts=0,next_attempt_at=?,last_error='',claim_token='',claimed_at=NULL,claim_idempotent=0,updated_at=? WHERE id=? AND status IN ('dead','failed')",(time.time(),time.time(),outbox_id)); self.db.commit()
             return (200,{"ok":True,"retried":cur.rowcount}) if cur.rowcount else (404,{"error":"dead/failed outbox event not found"})
         return 200,{"outbox":self._all("SELECT id,kind,status,attempts,next_attempt_at,last_error,created_at,updated_at FROM outbox_events ORDER BY created_at DESC LIMIT 200"),
                     "dead_letter":self._all("SELECT id,kind,attempts,last_error,created_at FROM outbox_events WHERE status='dead' ORDER BY created_at DESC LIMIT 200")}
