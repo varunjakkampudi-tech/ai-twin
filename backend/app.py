@@ -345,7 +345,7 @@ def route_template(raw_path: str) -> str:
                     "invoice", "tickets", "logs", "support", "events",
                     "consent", "cookies", "announcements",
                     "flags", "users", "system", "alerts", "audit",
-                    "suspend", "restore", "revoke-sessions", "reconciliation", "retention-purge", "refunds") else "{id}" for x in parts[2:]]
+                    "suspend", "restore", "revoke-sessions", "reconciliation", "retention-purge", "refunds", "bookings", "feedback", "outbox", "retry") else "{id}" for x in parts[2:]]
             return "/v1/saas" + ("/" + "/".join(rest) if rest else "")
     return "unmatched"
 
@@ -1287,6 +1287,8 @@ class BackendApp:
                 "livekit_configured": self._mint is not None,
                 "email_configured": self.config.email_configured,
                 "cache_backend": self.cache.backend,
+                "deploy_sha": (os.environ.get("AI_TWIN_DEPLOY_SHA","").strip().lower()
+                               if re.fullmatch(r"[0-9a-f]{7,64}", os.environ.get("AI_TWIN_DEPLOY_SHA","").strip().lower()) else None),
             }
         if path == "/v1/saas" or path.startswith("/v1/saas/"):
             if len(body) > MAX_BODY_BYTES:
@@ -1324,9 +1326,16 @@ class BackendApp:
             # from rotating IPs are both bounded (evasion resistant).
             client_ip = str(headers.get("x-remote-addr") or "anon")
             ip_identity = "saas:ip:" + hashlib.sha256(client_ip.encode()).hexdigest()[:24]
-            if self._rate_limited(identity) or self._rate_limited(ip_identity):
-                return 429, {"error": "rate limit exceeded", "retry_after_seconds": 60}
             parts = [x for x in path.split("/") if x][2:]
+            # Signed provider webhooks are exempt from the user bucket
+            # (signature + idempotency are the control; dropping retries
+            # loses payment state). Everything else dual-buckets, and
+            # both buckets always count (no short-circuit evasion).
+            is_webhook = len(parts) >= 2 and parts[:2] == ["billing", "webhook"]
+            limited_user = self._rate_limited(identity)
+            limited_ip = self._rate_limited(ip_identity)
+            if not is_webhook and (limited_user or limited_ip):
+                return 429, {"error": "rate limit exceeded", "retry_after_seconds": 60}
             try:
                 hdrs = {str(k).lower(): v for k, v in headers.items()}
                 hdrs["_query"] = {k: v[0] for k, v in

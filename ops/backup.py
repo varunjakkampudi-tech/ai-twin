@@ -35,7 +35,9 @@ import io
 import json
 import os
 import sys
+import sqlite3
 import tarfile
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -102,11 +104,37 @@ def collect(sources: list[tuple[str, Path]]) -> list[tuple[str, Path]]:
     return found
 
 
+def _sqlite_snapshot(path: Path) -> bytes:
+    """Consistent snapshot via SQLite backup API (never copy a live
+    WAL database file-by-file: that can archive a torn state)."""
+    with tempfile.TemporaryDirectory() as td:
+        dest = Path(td) / "snapshot.sqlite3"
+        src = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            dst = sqlite3.connect(str(dest))
+            try:
+                src.backup(dst)
+                ok = dst.execute("PRAGMA integrity_check").fetchone()
+                if not ok or ok[0] != "ok":
+                    raise BackupError(f"SQLite integrity_check failed for {path.name}")
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        return dest.read_bytes()
+
 def build_tar(files: list[tuple[str, Path]]) -> bytes:
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
         for arcname, path in files:
-            tar.add(path, arcname=arcname, recursive=False)
+            if path.suffix.lower() in (".sqlite3", ".sqlite", ".db"):
+                data = _sqlite_snapshot(path)
+                info = tarfile.TarInfo(arcname); info.size = len(data); info.mode = 0o600
+                tar.addfile(info, io.BytesIO(data))
+            elif path.name.endswith(("-wal", "-shm", "-journal")):
+                continue  # covered by the snapshot; raw WAL is torn state
+            else:
+                tar.add(path, arcname=arcname, recursive=False)
     data = buffer.getvalue()
     if len(data) > MAX_ARCHIVE_BYTES:
         raise BackupError(

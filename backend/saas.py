@@ -153,6 +153,30 @@ MIGRATIONS.append((2, """
     ALTER TABLE billing_events ADD COLUMN payload_hash TEXT DEFAULT '';
     ALTER TABLE billing_events ADD COLUMN provider_ref TEXT DEFAULT '';
     """))
+MIGRATIONS.append((3, """
+    CREATE TABLE IF NOT EXISTS bookings(
+      id TEXT PRIMARY KEY, workspace_id TEXT, user_id TEXT,
+      slot_start REAL, slot_end REAL, status TEXT DEFAULT 'held',
+      token_hash TEXT, expires_at REAL, idempotency_key TEXT UNIQUE,
+      created_at REAL, updated_at REAL);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_booking_slot_active
+      ON bookings(workspace_id, slot_start)
+      WHERE status IN ('held','confirmed');
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_booking_user_slot_active
+      ON bookings(user_id, slot_start)
+      WHERE status IN ('held','confirmed');
+    CREATE TABLE IF NOT EXISTS outbox_events(
+      id TEXT PRIMARY KEY, kind TEXT, payload_json TEXT DEFAULT '{}',
+      status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0,
+      next_attempt_at REAL, last_error TEXT DEFAULT '',
+      idempotency_key TEXT UNIQUE, created_at REAL, updated_at REAL);
+    CREATE TABLE IF NOT EXISTS feedback(
+      id TEXT PRIMARY KEY, user_id TEXT, workspace_id TEXT DEFAULT '',
+      rating INTEGER, message TEXT DEFAULT '', status TEXT DEFAULT 'new',
+      created_at REAL);
+    ALTER TABLE refund_requests ADD COLUMN failure_reason TEXT DEFAULT '';
+    ALTER TABLE refund_requests ADD COLUMN provider_ref TEXT DEFAULT '';
+    """))
 # Postgres row-level security: tenant tables fail closed unless the
 # app sets app.workspace_id (service role bypass must be explicit).
 POSTGRES_RLS_DDL = """
@@ -164,6 +188,8 @@ ALTER TABLE subscriptions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE billing_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE checkout_orders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE refund_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE bookings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE feedback ENABLE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON workspaces USING (id = current_setting('app.workspace_id', true));
 CREATE POLICY tenant_isolation ON memberships USING (workspace_id = current_setting('app.workspace_id', true));
 CREATE POLICY tenant_isolation ON tenant_config USING (workspace_id = current_setting('app.workspace_id', true));
@@ -172,6 +198,8 @@ CREATE POLICY tenant_isolation ON subscriptions USING (workspace_id = current_se
 CREATE POLICY tenant_isolation ON billing_events USING (workspace_id = current_setting('app.workspace_id', true));
 CREATE POLICY tenant_isolation ON checkout_orders USING (workspace_id = current_setting('app.workspace_id', true));
 CREATE POLICY tenant_isolation ON refund_requests USING (workspace_id = current_setting('app.workspace_id', true));
+CREATE POLICY tenant_isolation ON bookings USING (workspace_id = current_setting('app.workspace_id', true));
+CREATE POLICY tenant_isolation ON feedback USING (workspace_id = current_setting('app.workspace_id', true));
 """
 POSTGRES_DDL = "\n".join(d.replace("REAL", "DOUBLE PRECISION") for _, d in MIGRATIONS) + POSTGRES_RLS_DDL
 
@@ -449,7 +477,12 @@ class SaaSService:
             for k in [k for k,v in hits.items() if not v or now-max(v)>=600]:
                 hits.pop(k,None)
             canon = email.split("@")[0].split("+")[0] + "@" + email.split("@",1)[1]
-            bucket = canon + "|" + str(client_id or "")[:64]
+            bucket = "email:" + canon
+            client_bucket = "client:" + str(client_id or "anon")[:64]
+            client_recent = [t for t in hits.get(client_bucket, []) if now - t < 600]
+            if len(client_recent) >= 20:
+                return 429, {"error": "too many codes requested; try later",
+                             "retry_after_seconds": int(600-(now-client_recent[0]))+1}
             recent = [t for t in hits.get(bucket, []) if now - t < 600]
             if len(recent) >= 3:
                 return 429, {"error": "too many codes requested; try later",
@@ -458,6 +491,7 @@ class SaaSService:
                 return 429, {"error": "too many codes requested; try later",
                              "retry_after_seconds": 60}
             hits[bucket] = recent + [now]
+            hits[client_bucket] = client_recent + [now]
             code = f"{secrets.randbelow(1000000):06d}"
             self.db.execute("UPDATE otp_codes SET used_at=? WHERE email=? AND used_at IS NULL", (now, email))
             self.db.execute(
@@ -1007,24 +1041,25 @@ class SaaSService:
             existing=self._one("SELECT * FROM refund_requests WHERE idempotency_key=?",(key,))
             if existing: return 200, {"ok":True,"deduplicated":True,"refund":existing}
             rid=uuid.uuid4().hex; now=time.time()
-            self.db.execute("INSERT INTO refund_requests VALUES(?,?,?,?,?,'requested',?,?,?)",
+            self.db.execute("INSERT INTO refund_requests(id,workspace_id,order_id,amount_paise,reason,status,idempotency_key,created_at,updated_at) VALUES(?,?,?,?,?,'requested',?,?,?)",
                 (rid,workspace_id,order_id,amount_paise,str(reason or "")[:500],key,now,now))
             self.db.commit()
         return 201, {"ok":True,"refund":self._one("SELECT * FROM refund_requests WHERE id=?",(rid,))}
 
-    def decide_refund(self, admin_user, refund_id, action):
-        if action not in ("approve","reject","process"):
-            return 400, {"error":"action must be approve/reject/process"}
+    def decide_refund(self, admin_user, refund_id, action, failure_reason="", provider_ref=""):
+        if action not in ("approve","reject","process","fail","retry"):
+            return 400, {"error":"action must be approve/reject/process/fail/retry"}
         with self.lock:
             row=self._one("SELECT * FROM refund_requests WHERE id=?",(refund_id,))
             if not row: return 404, {"error":"refund not found"}
-            transitions={"requested":{"approve":"approved","reject":"rejected"},
-                         "approved":{"process":"processed","reject":"rejected"}}
+            transitions={"requested":{"approve":"approved","reject":"rejected","fail":"failed"},
+                         "approved":{"process":"processed","reject":"rejected","fail":"failed"},
+                         "failed":{"retry":"requested"}}
             nxt=transitions.get(row["status"],{}).get(action)
             if not nxt: return 409, {"error":f"cannot {action} a {row['status']} refund"}
             try:
                 self.db.execute("BEGIN IMMEDIATE")
-                self.db.execute("UPDATE refund_requests SET status=?,updated_at=? WHERE id=?",(nxt,time.time(),refund_id))
+                self.db.execute("UPDATE refund_requests SET status=?,updated_at=?,failure_reason=?,provider_ref=CASE WHEN ?='' THEN provider_ref ELSE ? END WHERE id=?",(nxt,time.time(),str(failure_reason or "")[:300] if nxt=="failed" else "",str(provider_ref or "")[:200],str(provider_ref or "")[:200],refund_id))
                 if nxt=="processed":
                     order=self._one("SELECT * FROM orders WHERE id=?",(row["order_id"],))
                     total=self._one("SELECT COALESCE(SUM(amount_paise),0) s FROM refund_requests WHERE order_id=? AND status='processed'",(row["order_id"],))
@@ -1040,6 +1075,119 @@ class SaaSService:
         self.admin._audit(admin_user,"refunds."+action,refund_id)
         return 200, {"ok":True,"refund":self._one("SELECT * FROM refund_requests WHERE id=?",(refund_id,))}
 
+    # -- bookings / slot reservation ----------------------------------
+    def _release_expired_bookings(self, now=None):
+        now = now or time.time()
+        with self.lock:
+            cur=self.db.execute("UPDATE bookings SET status='expired',updated_at=? WHERE status='held' AND expires_at<=?",(now,now))
+            self.db.commit(); return cur.rowcount
+    def create_booking(self, token, workspace_id, slot_start, slot_end=None,
+                       ttl_seconds=900, idempotency_key=None):
+        user, err=self._require(token, workspace_id, "member")
+        if err: return err
+        try: start=float(slot_start)
+        except (TypeError,ValueError): return 400,{"error":"slot_start must be epoch seconds"}
+        end=float(slot_end) if slot_end is not None else start+3600
+        now=time.time()
+        if not math.isfinite(start) or not math.isfinite(end) or end<=start or end-start>86400 or start<now-300 or start>now+366*86400:
+            return 400,{"error":"invalid slot window"}
+        ttl=_bounded_int(ttl_seconds,900,60,86400)
+        key=f"{workspace_id}:{str(idempotency_key or uuid.uuid4().hex)[:160]}"
+        self._release_expired_bookings(now)
+        with self.lock:
+            existing=self._one("SELECT * FROM bookings WHERE idempotency_key=?",(key,))
+            if existing:
+                if existing["user_id"]!=user["id"]: return 409,{"error":"idempotency key conflict"}
+                return 200,{"ok":True,"deduplicated":True,"booking":{k:existing[k] for k in existing.keys() if k!="token_hash"}}
+            # Duplicate-session guard: same user/workspace overlapping active slot.
+            dup=self._one("SELECT id FROM bookings WHERE workspace_id=? AND user_id=? AND status IN ('held','confirmed') AND slot_start<? AND slot_end>?",(workspace_id,user["id"],end,start))
+            if dup: return 409,{"error":"duplicate active booking for this slot","booking_id":dup["id"]}
+            bid=uuid.uuid4().hex; raw=secrets.token_urlsafe(24)
+            try:
+                self.db.execute("INSERT INTO bookings VALUES(?,?,?,?,?,'held',?,?,?,?,?)",
+                    (bid,workspace_id,user["id"],start,end,_hash(raw),now+ttl,key,now,now))
+                self.db.commit()
+            except Exception:
+                self.db.rollback(); return 409,{"error":"slot already reserved"}
+        row=self._one("SELECT * FROM bookings WHERE id=?",(bid,))
+        return 201,{"ok":True,"booking_token":raw,"booking":{k:row[k] for k in row.keys() if k!="token_hash"}}
+    def booking_action(self, token, workspace_id, booking_id, action, booking_token=""):
+        user, err=self._require(token, workspace_id, "member")
+        if err: return err
+        if action not in ("confirm","cancel","release"): return 400,{"error":"invalid booking action"}
+        self._release_expired_bookings()
+        with self.lock:
+            row=self._one("SELECT * FROM bookings WHERE id=? AND workspace_id=?",(booking_id,workspace_id))
+            if not row: return 404,{"error":"booking not found"}
+            if row["user_id"]!=user["id"] and ROLES.get(user.get("_role") or "",0)<ROLES["admin"]:
+                return 403,{"error":"not your booking"}
+            if booking_token and not hmac.compare_digest(row["token_hash"] or "",_hash(booking_token)):
+                return 403,{"error":"invalid booking token"}
+            if action=="confirm":
+                if row["status"]=="confirmed": nxt="confirmed"
+                elif row["status"]!="held": return 409,{"error":f"cannot confirm a {row['status']} booking"}
+                else: nxt="confirmed"
+            else:
+                if row["status"] not in ("held","confirmed"): return 409,{"error":f"cannot cancel a {row['status']} booking"}
+                nxt="cancelled"
+            self.db.execute("UPDATE bookings SET status=?,updated_at=? WHERE id=?",(nxt,time.time(),booking_id)); self.db.commit()
+        row=self._one("SELECT * FROM bookings WHERE id=?",(booking_id,))
+        return 200,{"ok":True,"booking":{k:row[k] for k in row.keys() if k!="token_hash"}}
+    def list_bookings(self, token, workspace_id):
+        user, err=self._require(token, workspace_id, "member")
+        if err: return err
+        self._release_expired_bookings()
+        return 200,{"bookings":self._all("SELECT id,workspace_id,user_id,slot_start,slot_end,status,expires_at,created_at,updated_at FROM bookings WHERE workspace_id=? ORDER BY slot_start DESC LIMIT 200",(workspace_id,))}
+    # -- feedback -------------------------------------------------------
+    def submit_feedback(self, token, rating, message="", workspace_id=""):
+        user, err=self._require(token)
+        if err: return err
+        if isinstance(rating,bool): return 400,{"error":"rating must be 1..5"}
+        try: rating=int(rating)
+        except (TypeError,ValueError): return 400,{"error":"rating must be 1..5"}
+        if rating<1 or rating>5: return 400,{"error":"rating must be 1..5"}
+        if workspace_id and not self._member_role(workspace_id,user["id"]): workspace_id=""
+        fid=uuid.uuid4().hex
+        with self.lock:
+            self.db.execute("INSERT INTO feedback VALUES(?,?,?,?,?,'new',?)",(fid,user["id"],workspace_id or "",rating,str(message or "")[:2000],time.time())); self.db.commit()
+        return 201,{"ok":True,"feedback_id":fid}
+    # -- durable outbox + DLQ ------------------------------------------
+    def enqueue_outbox(self, kind, payload=None, idempotency_key=None):
+        if _nested_secret(payload or {}): return 400,{"error":"secrets must not enter outbox"}
+        key=str(idempotency_key or uuid.uuid4().hex)[:200]; now=time.time()
+        with self.lock:
+            ex=self._one("SELECT id,status FROM outbox_events WHERE idempotency_key=?",(key,))
+            if ex: return 200,{"ok":True,"deduplicated":True,"outbox":ex}
+            oid=uuid.uuid4().hex
+            self.db.execute("INSERT INTO outbox_events VALUES(?,?,?,'pending',0,?,'',?,?,?)",(oid,str(kind)[:60],json.dumps(payload or {}),now,key,now,now)); self.db.commit()
+        return 201,{"ok":True,"outbox_id":oid}
+    def process_outbox(self, handler, max_attempts=5, limit=50):
+        """Deliver due events; exponential backoff, DLQ after max_attempts."""
+        now=time.time(); done=failed=dead=0
+        rows=self._all("SELECT * FROM outbox_events WHERE status IN ('pending','failed') AND next_attempt_at<=? ORDER BY created_at LIMIT ?",(now,_bounded_int(limit,50,1,500)))
+        for row in rows:
+            try:
+                handler(row["kind"], json.loads(row["payload_json"] or "{}"))
+            except Exception as exc:
+                attempts=int(row["attempts"])+1
+                status="dead" if attempts>=max_attempts else "failed"
+                nxt=now+min(3600, 30*(2**(attempts-1)))
+                with self.lock:
+                    self.db.execute("UPDATE outbox_events SET status=?,attempts=?,next_attempt_at=?,last_error=?,updated_at=? WHERE id=?",(status,attempts,nxt,str(exc)[:300],time.time(),row["id"])); self.db.commit()
+                failed+=1; dead+= 1 if status=="dead" else 0
+            else:
+                with self.lock:
+                    self.db.execute("UPDATE outbox_events SET status='delivered',attempts=attempts+1,updated_at=? WHERE id=?",(time.time(),row["id"])); self.db.commit()
+                done+=1
+        return {"delivered":done,"failed":failed,"dead":dead}
+    def admin_outbox(self, user, action="", outbox_id=""):
+        self.admin._audit(user,"outbox."+(action or "list"),outbox_id)
+        if action=="retry" and outbox_id:
+            with self.lock:
+                cur=self.db.execute("UPDATE outbox_events SET status='pending',attempts=0,next_attempt_at=?,last_error='',updated_at=? WHERE id=? AND status IN ('dead','failed')",(time.time(),time.time(),outbox_id)); self.db.commit()
+            return (200,{"ok":True,"retried":cur.rowcount}) if cur.rowcount else (404,{"error":"dead/failed outbox event not found"})
+        return 200,{"outbox":self._all("SELECT id,kind,status,attempts,next_attempt_at,last_error,created_at,updated_at FROM outbox_events ORDER BY created_at DESC LIMIT 200"),
+                    "dead_letter":self._all("SELECT id,kind,attempts,last_error,created_at FROM outbox_events WHERE status='dead' ORDER BY created_at DESC LIMIT 200")}
     # -- admin / privacy -------------------------------------------------
     def admin_analytics(self, token, workspace_id):
         user, err = self._require(token, workspace_id, "admin")
@@ -1138,6 +1286,8 @@ class SaaSService:
                 "SELECT * FROM analytics_events WHERE user_id=?", (uid,)),
             "cookie_consents": self._all(
                 "SELECT * FROM cookie_consents WHERE user_id=?", (uid,)),
+            "bookings": scoped("SELECT id,workspace_id,user_id,slot_start,slot_end,status,expires_at,created_at FROM bookings WHERE workspace_id=?"),
+            "feedback": self._all("SELECT * FROM feedback WHERE user_id=?", (uid,)),
             "privacy": self.privacy(token)[1]["settings"],
         }
 
@@ -1158,7 +1308,7 @@ class SaaSService:
                 self.db.execute("UPDATE refund_requests SET workspace_id='deleted',reason='' WHERE workspace_id=?",(wid,))
                 for table in ("usage_events", "billing_events",
                               "tenant_config", "invites", "memberships",
-                              "subscriptions"):
+                              "subscriptions", "bookings"):
                     self.db.execute(
                         f"DELETE FROM {table} WHERE workspace_id=?",
                         (wid,))
@@ -1178,6 +1328,8 @@ class SaaSService:
                 "DELETE FROM analytics_events WHERE user_id=?", (uid,))
             self.db.execute(
                 "DELETE FROM cookie_consents WHERE user_id=?", (uid,))
+            self.db.execute("DELETE FROM feedback WHERE user_id=?", (uid,))
+            self.db.execute("DELETE FROM bookings WHERE user_id=?", (uid,))
             self.db.execute(
                 "DELETE FROM privacy_settings WHERE user_id=?", (uid,))
             self.db.execute("DELETE FROM invites WHERE email=?", (email,))
@@ -1276,7 +1428,14 @@ class SaaSService:
         if rest == ["refunds"] and method == "GET":
             return 200, {"refunds": self._all("SELECT * FROM refund_requests ORDER BY created_at DESC LIMIT 200")}
         if len(rest)==2 and rest[0]=="refunds" and method in ("POST","PATCH"):
-            return self.decide_refund(user, rest[1], str(p.get("action") or ""))
+            return self.decide_refund(user, rest[1], str(p.get("action") or ""), p.get("failure_reason",""), p.get("provider_ref",""))
+        if rest == ["outbox"] and method == "GET":
+            return self.admin_outbox(user)
+        if len(rest)==3 and rest[0]=="outbox" and rest[2]=="retry" and method=="POST":
+            return self.admin_outbox(user,"retry",rest[1])
+        if rest == ["feedback"] and method == "GET":
+            self.admin._audit(user,"feedback.list")
+            return 200, {"feedback": self._all("SELECT * FROM feedback ORDER BY created_at DESC LIMIT 200")}
         if rest == ["reconciliation"] and method == "GET":
             return self.admin.billing_reconciliation(user)
         if rest == ["retention-purge"] and method == "POST":
@@ -1338,6 +1497,8 @@ class SaaSService:
             return self.create_workspace(token, p.get("name"))
         if parts == ["invites", "accept"] and method == "POST":
             return self.accept_invite(token, p.get("invite_token"))
+        if parts == ["feedback"] and method == "POST":
+            return self.submit_feedback(token, p.get("rating"), p.get("message",""), p.get("workspace_id",""))
         if parts == ["privacy"] and method in ("GET", "PUT", "POST"):
             return self.privacy(token, p.get("settings")
                                 if method != "GET" else None)
@@ -1384,4 +1545,10 @@ class SaaSService:
                                      p.get("cancel_url", ""))
             if rest == ["analytics"] and method == "GET":
                 return self.admin_analytics(token, wid)
+            if rest == ["bookings"] and method == "POST":
+                return self.create_booking(token, wid, p.get("slot_start"), p.get("slot_end"), p.get("ttl_seconds",900), p.get("idempotency_key"))
+            if rest == ["bookings"] and method == "GET":
+                return self.list_bookings(token, wid)
+            if len(rest)==3 and rest[0]=="bookings" and method=="POST":
+                return self.booking_action(token, wid, rest[1], str(p.get("action") or ""), p.get("booking_token",""))
         return 404, {"error": "not found"}
