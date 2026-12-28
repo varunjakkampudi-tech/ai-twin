@@ -94,6 +94,27 @@ checks = {
     and 'for="backend-url"' in js and 'for="backend-token"' in js
     and 'for="backend-consent-subject"' in js
     and 'aria-live="polite"' in js,
+    # Live status / usage / participant consent / persistent panel
+    # (audit 2026-12-28): phase is a live region, panel is labelled
+    # and outside the routed view, helpers load before app.js.
+    "live-phase-live-region": 'id="live-phase"' in js
+    and 'aria-live="polite"' in js.split('id="live-phase"')[1][:160],
+    "live-phase-states": all(
+        f"{phase}:" in (ROOT / "assets" / "live-status.js").read_text(encoding="utf-8")
+        for phase in ("listening", "thinking", "speaking", "paused")),
+    "usage-panel": 'id="usage-panel"' in js and "Remaining minutes" in js
+    and "Estimated cost" in js,
+    "participant-consent-panel": 'id="participant-list"' in js
+    and "data-participant-consent" in js
+    and "declined consent" in js,
+    "takeover-panel-persistent": 'id="takeover-panel"' in html
+    and 'aria-label="Session control"' in html
+    and 'id="panel-takeover"' in html and 'id="panel-emergency"' in html
+    and "updateTakeoverPanel()" in js,
+    "live-status-loaded-before-app": 0 < html.find("assets/live-status.js")
+    < html.find("assets/app.js"),
+    "confidential-sync-note": "Confidential data: browser storage" in js
+    and "no automatic or background sync" in js,
     **{f"contrast-aa-{n}": contrast(fg, bg) >= 4.5 for n, (fg, bg) in pairs.items()},
 }
 

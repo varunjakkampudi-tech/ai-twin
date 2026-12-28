@@ -8,6 +8,8 @@
    token live in sessionStorage only — never localStorage, never export. */
 
 const main = document.querySelector('#main');
+/* Live phase / usage / participant-consent helpers: assets/live-status.js */
+const TwinLive = window.TwinLive;
 const toast = document.querySelector('#toast');
 
 /* Safe-rendering helpers (esc, nl2br) live in assets/lib.js, loaded first. */
@@ -598,6 +600,15 @@ function disclosureMessage(m) {
     + `Your questions and requirements will be recorded as notes so the team can follow up with a clear written plan.`;
 }
 
+function participantSummaryHtml(meeting) {
+  const summary = TwinLive.participantSummary(meeting && meeting.participants);
+  if (!summary.total) {
+    return '<p class="small-text">Participants: none recorded — add participants so consent can be tracked per person.</p>';
+  }
+  return `<p class="small-text">Participant consent: ${summary.given} given · ${summary.pending} pending`
+    + ` · ${summary.declined} declined · disclosure sent to ${summary.disclosureSent}/${summary.total}</p>`;
+}
+
 function viewMeeting() {
   const ms = [...meetings()].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
   return `
@@ -647,6 +658,12 @@ function viewMeeting() {
       <textarea id="m-invite" name="invite" placeholder="Title: Website discussion&#10;Attendees: client@example.com&#10;Agenda: understand requirement on Google Meet"></textarea>
       <div class="form-actions"><button class="btn ghost" type="button" id="gen-prebrief">Generate pre-brief</button></div>
       <div class="readonly-box" id="prebrief-preview" aria-live="polite">Pre-brief will appear here.</div>
+      <label for="m-participants">Participants (one per line — name and/or email)</label>
+      <textarea id="m-participants" name="participants" placeholder="Asha Rao &lt;asha@example.com&gt;&#10;bala@example.com"></textarea>
+      <p class="hint">Each participant starts as consent <strong>pending</strong> with disclosure
+      not sent. Record consent per participant in the live preview before the twin joins;
+      a declined participant blocks the session. Participant details stay in this browser
+      unless you sync to a backend you connected.</p>
       <label for="m-agenda">Agenda</label>
       <textarea id="m-agenda" name="agenda" placeholder="1. Introduction and disclosure&#10;2. Their business and customers&#10;3. Requirement and timeline&#10;4. Next steps"></textarea>
       ${storageNotice()}
@@ -678,6 +695,7 @@ function viewMeeting() {
         <p class="small-text">${esc(modeLabel(m.mode))} · ${esc(templateLabel(m.template))}</p>
         ${m.agenda ? `<p>${nl2br(m.agenda)}</p>` : ''}
         <p class="small-text">${m.when ? esc(fmtDate(m.when)) : 'Time not set'} · Disclosure message ready</p>
+        ${participantSummaryHtml(m)}
         <div class="item-actions">
           <button class="btn small ghost" type="button" data-copy-meeting="${esc(m.id)}">Copy disclosure</button>
           <a class="btn small ghost" href="#/live">Live preview</a>
@@ -702,6 +720,8 @@ function bindMeeting() {
     mode: form.querySelector('#m-mode').value,
     template: form.querySelector('#m-template').value,
     invite: form.querySelector('#m-invite').value.trim(),
+    participants: TwinLive.parseParticipants(
+      form.querySelector('#m-participants')?.value || ''),
     link: form.querySelector('#m-link')?.value.trim() || ''
   });
   const refresh = () => { preview.textContent = disclosureMessage(read()); };
@@ -809,7 +829,101 @@ function simulatePreviewLatency() {
 }
 
 /* ================= Live session ================= */
-let liveState = { status: 'idle', meetingId: '', log: [] };
+let liveState = { status: 'idle', activity: 'listening', meetingId: '', log: [] };
+
+/* Recorded session seconds in this browser (usage estimate input). */
+function recordedSessionSeconds() {
+  const sessions = store.get('sessions', []);
+  if (!Array.isArray(sessions)) return 0;
+  return sessions.reduce(
+    (sum, entry) => sum + (Number(entry && entry.seconds) || 0), 0);
+}
+function usageNow(sessionSeconds) {
+  return TwinLive.usage(
+    store.get('planPreference', ''), recordedSessionSeconds(), sessionSeconds || 0);
+}
+function usageHtml(sessionSeconds) {
+  const usage = usageNow(sessionSeconds);
+  const remaining = usage.remainingMinutes === null
+    ? 'choose a plan in Settings to see remaining minutes'
+    : `${TwinLive.formatMinutes(usage.remainingMinutes)} remaining of ${usage.includedMinutes} min`
+      + (usage.overMinutes > 0
+        ? ` (${TwinLive.formatMinutes(usage.overMinutes)} over the plan preference)` : '');
+  return `<div class="usage-grid">
+    <div><small>Plan preference</small><b>${esc(usage.planLabel)}</b></div>
+    <div><small>Used (recorded + this session)</small><b>${TwinLive.formatMinutes(usage.usedMinutes)}</b></div>
+    <div><small>Remaining minutes</small><b>${esc(remaining)}</b></div>
+    <div><small>Estimated cost this session</small><b>${TwinLive.formatCostInr(usage.sessionCostInr)}</b></div>
+  </div>
+  <p class="small-text usage-note">Estimate only: minutes are recorded in this browser and the
+  cost uses the provider planning rate. Billing is not enabled and nothing is charged from this page.</p>`;
+}
+
+/* Persistent takeover panel (index.html, outside the routed view):
+   visible on every route while a session is running, paused, taken
+   over, emergency-stopped, or an emergency latch exists, so control
+   is never buried in the live route. Emergency stop works from any
+   route; takeover/resume delegate to the live view controls. */
+function updateTakeoverPanel() {
+  const panel = document.querySelector('#takeover-panel');
+  if (!panel) return;
+  const latch = emergencyStopLatch();
+  const phase = TwinLive.phaseFor(
+    latch && liveState.status === 'idle' ? 'stopped' : liveState.status,
+    liveState.activity);
+  const visible = latch !== null
+    || ['live', 'paused', 'takeover', 'stopped'].includes(liveState.status);
+  panel.hidden = !visible;
+  if (!visible) return;
+  const phaseEl = panel.querySelector('#takeover-panel-phase');
+  phaseEl.textContent = TwinLive.PHASES[phase].label;
+  phaseEl.className = 'pill' + (phase === 'listening' || phase === 'speaking'
+    ? ' ok' : phase === 'stopped' ? ' bad' : ' gold');
+  panel.querySelector('#takeover-panel-detail').textContent =
+    `${TwinLive.PHASES[phase].detail} ${controlAckText()}`;
+  panel.querySelector('#panel-takeover').disabled =
+    !['live', 'paused', 'takeover'].includes(liveState.status);
+  panel.querySelector('#panel-resume').disabled = liveState.status !== 'takeover';
+  panel.querySelector('#panel-emergency').disabled =
+    liveState.status === 'stopped' && latch !== null;
+}
+function bindTakeoverPanel() {
+  const panel = document.querySelector('#takeover-panel');
+  if (!panel || panel.dataset.bound) return;
+  panel.dataset.bound = 'true';
+  const delegate = (selector, message) => {
+    const button = document.querySelector(selector);
+    if (button && !button.disabled) { button.click(); return; }
+    say(message);
+    location.hash = '#/live';
+  };
+  panel.querySelector('#panel-takeover').addEventListener('click', () =>
+    delegate('#session-takeover', 'Open the live preview to take over'));
+  panel.querySelector('#panel-resume').addEventListener('click', () =>
+    delegate('#session-resume', 'Open the live preview to resume the twin'));
+  panel.querySelector('#panel-emergency').addEventListener('click', async () => {
+    const button = document.querySelector('#session-emergency');
+    if (button && !button.disabled) { button.click(); return; }
+    /* Off the live route: latch first, then tell the backend. */
+    setEmergencyStopLatch(backendState.sessionId);
+    liveState = { ...liveState, status: 'stopped', activity: 'listening' };
+    backendState.control = {
+      action: 'emergency_stop', ack: 'sending',
+      detail: 'latched in this browser; sending to backend…'
+    };
+    updateTakeoverPanel();
+    const ack = await sendControl('emergency_stop');
+    backendState.control = {
+      action: 'emergency_stop',
+      ack: ack.acknowledged ? 'acknowledged' : 'unacknowledged',
+      detail: `latched in this browser; ${ack.detail}`
+    };
+    updateTakeoverPanel();
+    say(ack.acknowledged
+      ? `Emergency stop — ${ack.detail}`
+      : `Emergency stop latched locally — ${ack.detail}. Stop the agent / OBS bridge directly too.`);
+  });
+}
 
 function controlAckText() {
   const control = backendState.control || { action: '', ack: 'idle', detail: '' };
@@ -843,6 +957,21 @@ function viewLive() {
           <span class="pill" id="session-pill">Not started</span>
           <span class="pill gold">Simulated preview</span>
           <span id="session-timer" aria-label="Preview session time">00:00</span>
+        </div>
+        <div class="live-phase" id="live-phase" role="status" aria-live="polite">
+          <span class="live-phase-dot" aria-hidden="true"></span>
+          <span><strong id="live-phase-label">Not started</strong>
+          <span id="live-phase-detail">Start the preview to rehearse the session flow.</span></span>
+        </div>
+        <div class="usage-panel" id="usage-panel" aria-label="Minutes and estimated cost">
+          ${usageHtml(0)}
+        </div>
+        <div class="participant-panel" aria-label="Participant consent">
+          <h3 style="color:#fff;margin-bottom:6px">Participant consent</h3>
+          <p class="small-text" style="color:rgba(255,255,255,.75);margin:0 0 8px">
+            Disclosure and consent are tracked per participant. A declined participant
+            blocks the session; pending consent must be confirmed before a real meeting.</p>
+          <div id="participant-list"></div>
         </div>
         <label for="live-meeting-select" style="color:#fff">Linked meeting</label>
         <select id="live-meeting-select">
@@ -907,6 +1036,9 @@ function bindLive() {
   const askInput = root.querySelector('#ask-input');
   const askSubmit = root.querySelector('#ask-submit');
   const meetingSelect = root.querySelector('#live-meeting-select');
+  const phaseEl = root.querySelector('#live-phase');
+  const usageEl = root.querySelector('#usage-panel');
+  const participantEl = root.querySelector('#participant-list');
   let seconds = 0;
   let sessionTimer = null;
   let speakingTimer = null;
@@ -926,6 +1058,81 @@ function bindLive() {
   const showAck = (action, ack, detail) => {
     backendState.control = { action, ack, detail };
     if (ackEl) ackEl.textContent = controlAckText();
+    updateTakeoverPanel();
+  };
+  const showPhase = () => {
+    const phase = TwinLive.phaseFor(liveState.status, liveState.activity);
+    if (phaseEl) {
+      phaseEl.dataset.phase = phase;
+      phaseEl.querySelector('#live-phase-label').textContent =
+        TwinLive.PHASES[phase].label;
+      phaseEl.querySelector('#live-phase-detail').textContent =
+        TwinLive.PHASES[phase].detail;
+    }
+    updateTakeoverPanel();
+  };
+  const setActivity = (activity) => {
+    liveState.activity = activity;
+    showPhase();
+  };
+  const showUsage = () => {
+    if (usageEl) usageEl.innerHTML = usageHtml(seconds);
+  };
+  const linkedMeeting = () =>
+    meetings().find((m) => m.id === meetingSelect.value) || null;
+  const showParticipants = () => {
+    if (!participantEl) return;
+    const meeting = linkedMeeting();
+    const participants = TwinLive.normalizeParticipants(
+      meeting && meeting.participants);
+    if (!meeting) {
+      participantEl.innerHTML = '<p class="small-text" style="color:rgba(255,255,255,.75)">'
+        + 'Link a saved meeting to track participant consent, or add participants '
+        + 'when preparing the meeting.</p>';
+      return;
+    }
+    if (!participants.length) {
+      participantEl.innerHTML = '<p class="small-text" style="color:rgba(255,255,255,.75)">'
+        + 'No participants recorded for this meeting yet. Add them in Meetings so '
+        + 'disclosure and consent can be tracked per person.</p>';
+      return;
+    }
+    participantEl.innerHTML = participants.map((participant, index) => `
+      <div class="participant-row">
+        <span class="participant-name">${esc(participant.name)}${participant.email
+          ? ` <small>${esc(participant.email)}</small>` : ''}</span>
+        <span class="pill ${participant.consent === 'given' ? 'ok'
+          : participant.consent === 'declined' ? 'bad' : 'gold'}">
+          ${participant.consent === 'given' ? 'Consent given'
+            : participant.consent === 'declined' ? 'Consent declined' : 'Consent pending'}</span>
+        <label class="participant-check">
+          <input type="checkbox" data-participant-disclosure="${index}"
+            ${participant.disclosureSent ? 'checked' : ''}> Disclosure sent</label>
+        <select data-participant-consent="${index}"
+          aria-label="Consent for ${esc(participant.name)}">
+          ${TwinLive.CONSENT_STATES.map((state) =>
+            `<option value="${state}" ${participant.consent === state ? 'selected' : ''}>${state}</option>`).join('')}
+        </select>
+      </div>`).join('');
+    const saveParticipant = (index, patch) => {
+      const list = meetings();
+      const target = list.find((m) => m.id === meetingSelect.value);
+      if (!target) return;
+      const current = TwinLive.normalizeParticipants(target.participants);
+      if (!current[index]) return;
+      current[index] = { ...current[index], ...patch };
+      target.participants = current;
+      store.set('meetings', list);
+      showParticipants();
+    };
+    participantEl.querySelectorAll('[data-participant-consent]')
+      .forEach((select) => select.addEventListener('change', () =>
+        saveParticipant(Number(select.dataset.participantConsent),
+          { consent: select.value })));
+    participantEl.querySelectorAll('[data-participant-disclosure]')
+      .forEach((checkbox) => checkbox.addEventListener('change', () =>
+        saveParticipant(Number(checkbox.dataset.participantDisclosure),
+          { disclosureSent: checkbox.checked })));
   };
   const showEmergencyBanner = () => {
     const latch = emergencyStopLatch();
@@ -964,6 +1171,7 @@ function bindLive() {
     emergencyBtn.disabled = status === 'stopped';
     pauseBtn.textContent = status === 'paused' ? 'Resume' : 'Pause';
     endBtn.disabled = status === 'idle';
+    showPhase();
   };
   const haltLocally = () => {
     clearTrackedTimer(sessionTimer); sessionTimer = null;
@@ -974,6 +1182,7 @@ function bindLive() {
   const tick = () => {
     seconds += 1;
     timerEl.textContent = String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
+    showUsage();
   };
   const addBubble = (kind, who, text) => {
     const div = document.createElement('div');
@@ -987,8 +1196,12 @@ function bindLive() {
   };
   const speak = (ms) => {
     root.classList.add('speaking');
+    setActivity('speaking');
     clearTrackedTimer(speakingTimer);
-    speakingTimer = trackTimeout(() => root.classList.remove('speaking'), ms || 2600);
+    speakingTimer = trackTimeout(() => {
+      root.classList.remove('speaking');
+      if (liveState.status === 'live') setActivity('listening');
+    }, ms || 2600);
   };
   const showSimulatedLatency = ({ parts, total }) => {
     const withinTarget = total <= 1000;
@@ -1004,15 +1217,17 @@ function bindLive() {
     const q = question.trim();
     if (!q || liveState.status !== 'live') return;
     addBubble('client', 'Client', q);
+    setActivity('thinking');
     const started = performance.now();
     const answer = answerQuestion(q);
     const localAnswerMs = Math.max(1, Math.round(performance.now() - started));
     const simulatedLatency = simulatePreviewLatency();
-    speak(Math.min(4200, 1400 + answer.text.length * 9));
     const answerGeneration = generation;
     const answerTimer = trackTimeout(() => {
       pendingAnswerTimers.delete(answerTimer);
       if (answerGeneration !== generation || liveState.status !== 'live' || !root.isConnected) return;
+      /* Thinking until the answer lands, then speaking. */
+      speak(Math.min(4200, 1400 + answer.text.length * 9));
       addBubble('twin', `${displayName()} · Disclosed AI · ${answer.source}`, answer.text);
       showSimulatedLatency(simulatedLatency);
       liveState.log.push({ q, a: answer.text, source: answer.source, simulatedLatencyMs: simulatedLatency.total, localAnswerMs, at: nowISO() });
@@ -1020,13 +1235,26 @@ function bindLive() {
     pendingAnswerTimers.add(answerTimer);
   };
 
-  meetingSelect.addEventListener('change', () => { liveState.meetingId = meetingSelect.value; });
+  meetingSelect.addEventListener('change', () => {
+    liveState.meetingId = meetingSelect.value;
+    showParticipants();
+  });
   startBtn.addEventListener('click', () => {
     if (emergencyStopLatch()) { say('Emergency stop is latched — clear it before starting'); showEmergencyBanner(); return; }
     if (!consentActive()) { say('Complete consent before starting a session'); location.hash = '#/onboarding'; return; }
+    const summary = TwinLive.participantSummary(
+      linkedMeeting() && linkedMeeting().participants);
+    if (summary.anyDeclined) {
+      say('A participant declined consent — the twin must not join this meeting');
+      return;
+    }
+    if (summary.pending > 0 && !confirm(
+      `${summary.pending} participant(s) have not given consent yet. `
+      + 'This is a simulated preview only — continue rehearsing?')) return;
     stopSessionTimers();
-    liveState = { status: 'live', meetingId: meetingSelect.value, log: [] };
+    liveState = { status: 'live', activity: 'listening', meetingId: meetingSelect.value, log: [] };
     seconds = 0; timerEl.textContent = '00:00';
+    showUsage();
     sessionTimer = trackInterval(tick, 1000);
     setStatus('live', 'Preview running — disclosure on screen');
     const intro = SCRIPT_TEMPLATES[0].body;
@@ -1113,7 +1341,9 @@ function bindLive() {
     const sessions = store.get('sessions', []);
     sessions.push({ id: uid(), meetingId: liveState.meetingId, seconds, exchanges: qa.length, endedAt: nowISO() });
     store.set('sessions', sessions);
-    liveState = { status: 'idle', meetingId: meetingSelect.value, log: [] };
+    liveState = { status: 'idle', activity: 'listening', meetingId: meetingSelect.value, log: [] };
+    seconds = 0;
+    showUsage();
     setStatus('idle', 'Preview ended — notes saved');
     say(qa.length ? `${qa.length} exchange${qa.length === 1 ? '' : 's'} saved to Notes` : 'Preview ended');
   });
@@ -1127,6 +1357,8 @@ function bindLive() {
     ask(btn.dataset.quick);
   }));
   showEmergencyBanner();
+  showParticipants();
+  showUsage();
   if (emergencyStopLatch()) {
     setStatus('stopped', 'Emergency stop latched — twin stopped');
     if (!backendState.control.action) {
@@ -1631,7 +1863,7 @@ function clearAllLocalData() {
   store.set('kb', []);
   store.set('consent', false);
   editingNoteId = ''; editingKbId = '';
-  liveState = { status: 'idle', meetingId: '', log: [] };
+  liveState = { status: 'idle', activity: 'listening', meetingId: '', log: [] };
 }
 
 function viewSettings() {
@@ -1740,6 +1972,30 @@ function viewSettings() {
       : 'Not connected. Test the connection to verify health and metrics; until then everything stays a local preview.'))}</p>
   </section>
 
+  <section class="panel section" style="margin-top:36px" aria-labelledby="sync-title">
+    <h3 id="sync-title">Confidential data: browser storage and backend migration</h3>
+    <div class="privacy-warning" role="note">
+      <strong>Confidential meeting data lives unencrypted in this browser until you move it.</strong>
+      <p>Meetings (including participant names/emails, invite text and meeting links), notes,
+      scripts, knowledge, render previews, session history and your plan preference are stored
+      in this browser's local storage. Anyone with this browser profile could read them.</p>
+    </div>
+    <p class="mut"><strong>What syncs today, only when you press the button:</strong>
+    “Sync notes + knowledge” sends notes and knowledge answers to the backend you connected
+    above. Creating a backend session records consent and the session on that backend.
+    Meetings, participants, scripts and session history are <strong>not</strong> uploaded yet —
+    there is no automatic or background sync, and nothing is sent anywhere without a
+    connected backend and your explicit action. The backend token stays in session storage
+    for this tab only and is never exported.</p>
+    <p class="mut"><strong>Migration path when backend storage is ready:</strong>
+    1) export a JSON backup from “Your data” above and store it safely;
+    2) connect and test the backend, then sync notes + knowledge and check the counts match;
+    3) create a backend session to confirm consent records land correctly;
+    4) only after verifying, clear local data here so the browser copy is gone.
+    Until step 4, treat this browser as the confidential copy: use a locked device profile,
+    never enter passwords, API keys or payment details, and clear local data on shared machines.</p>
+  </section>
+
   <section class="panel section" style="margin-top:36px" aria-labelledby="plans-title">
     <h3 id="plans-title">Plan &amp; minutes</h3>
     <p class="mut">Plans are priced by meeting minutes. Billing is not enabled yet —
@@ -1759,6 +2015,9 @@ function viewSettings() {
           type="button" data-plan="${id}" aria-pressed="${store.get('planPreference', '') === id}">
           ${store.get('planPreference', '') === id ? 'Preferred plan' : 'Prefer ' + name}</button>
       </article>`).join('')}
+    </div>
+    <div class="usage-panel light" aria-label="Minutes and estimated cost">
+      ${usageHtml(0)}
     </div>
     <p class="hint" id="plan-status" aria-live="polite">${store.get('planPreference', '')
       ? 'Preference saved in this browser only. We will confirm in writing before any billing starts.'
@@ -1988,7 +2247,7 @@ function bindSettings() {
         return;
       }
       editingNoteId = ''; editingKbId = '';
-      liveState = { status: 'idle', meetingId: '', log: [] };
+      liveState = { status: 'idle', activity: 'listening', meetingId: '', log: [] };
       say('Data imported');
       render();
     } finally {
@@ -2063,7 +2322,7 @@ function render() {
      fires after the user has left the view that created it. */
   clearViewTimers();
   if (currentRoute === '/live' && route !== '/live') {
-    liveState = { status: 'idle', meetingId: liveState.meetingId, log: [] };
+    liveState = { status: 'idle', activity: 'listening', meetingId: liveState.meetingId, log: [] };
   }
   currentRoute = route;
   const entry = ROUTES[route];
@@ -2081,6 +2340,8 @@ function render() {
   menu.setAttribute('aria-expanded', 'false');
   menu.setAttribute('aria-label', 'Open menu');
   if (entry && entry.bind) entry.bind();
+  bindTakeoverPanel();
+  updateTakeoverPanel();
   window.scrollTo({ top: 0 });
 }
 

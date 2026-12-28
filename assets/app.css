@@ -219,3 +219,46 @@ footer{display:flex;justify-content:space-between;gap:14px 24px;flex-wrap:wrap;
 .control-ack{color:rgba(255,255,255,.85);font-size:14px;margin:12px 0 0}
 .emergency-banner{background:#fdecea;color:#7a1710;border:1px solid #f2b8b2;border-radius:12px;padding:14px 16px;margin-top:14px;line-height:1.55}
 .emergency-banner .btn{margin-top:10px;color:#7a1710;border-color:#7a1710}
+
+/* Live phase, usage, participant consent, persistent takeover panel */
+.live-phase{display:flex;gap:12px;align-items:flex-start;background:rgba(255,255,255,.07);
+  border:1px solid rgba(255,255,255,.18);border-radius:14px;padding:14px 16px;margin:14px 0}
+.live-phase strong{display:block;font-size:17px}
+.live-phase #live-phase-detail{color:rgba(255,255,255,.78);font-size:14px}
+.live-phase-dot{width:14px;height:14px;border-radius:50%;background:#9aa3b2;flex:none;margin-top:5px}
+.live-phase[data-phase="listening"] .live-phase-dot{background:#2fbf71}
+.live-phase[data-phase="thinking"] .live-phase-dot{background:var(--gold);animation:pulse 1s ease-in-out infinite}
+.live-phase[data-phase="speaking"] .live-phase-dot{background:#2fbf71;animation:pulse .7s ease-in-out infinite}
+.live-phase[data-phase="paused"] .live-phase-dot,
+.live-phase[data-phase="takeover"] .live-phase-dot{background:var(--gold)}
+.live-phase[data-phase="stopped"] .live-phase-dot{background:var(--bad)}
+.usage-panel{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.18);
+  border-radius:14px;padding:16px;margin:14px 0}
+.usage-panel.light{background:var(--ivory);border-color:var(--line);margin:18px 0}
+.usage-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px}
+.usage-grid small{display:block;letter-spacing:.1em;text-transform:uppercase;
+  font-size:11px;font-weight:650;opacity:.75}
+.usage-grid b{display:block;margin-top:4px;font-size:16px}
+.usage-note{margin:12px 0 0}
+.usage-panel:not(.light) .usage-note{color:rgba(255,255,255,.75)}
+.participant-panel{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.18);
+  border-radius:14px;padding:16px;margin:14px 0}
+.participant-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;
+  padding:10px 0;border-bottom:1px solid rgba(255,255,255,.14)}
+.participant-row:last-child{border-bottom:0}
+.participant-name{flex:1 1 160px;overflow-wrap:anywhere}
+.participant-name small{display:block;color:rgba(255,255,255,.7)}
+.participant-check{display:flex;gap:6px;align-items:center;margin:0;font-weight:500;font-size:14px}
+.participant-check input{width:auto;accent-color:var(--gold)}
+.participant-row select{width:auto;padding:8px 10px}
+.takeover-panel{position:fixed;right:18px;bottom:18px;z-index:35;width:min(380px,calc(100vw - 36px));
+  background:#fff;border:1.5px solid var(--gold);border-radius:16px;padding:16px;
+  box-shadow:var(--shadow)}
+.takeover-panel[hidden]{display:none}
+.takeover-panel-head{display:flex;justify-content:space-between;gap:12px;align-items:center}
+.takeover-panel-detail{color:var(--mut);font-size:14px;margin:10px 0;line-height:1.5}
+.takeover-panel-actions{display:flex;gap:8px;flex-wrap:wrap}
+@media(max-width:640px){
+  .usage-grid{grid-template-columns:1fr}
+  .takeover-panel{right:12px;bottom:12px}
+}

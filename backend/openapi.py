@@ -88,13 +88,51 @@ _SPEC = {
             "get": _op("List session events (incl. consent_revoked)",
                        "member", agent="allowed"),
             "post": _op("Post event. disclosure_playback_confirmed and "
-                        "consent_revocation_ack require the agent "
-                        "credential; owner credentials are rejected.",
+                        "consent_revocation_ack/control_ack require the "
+                        "agent credential and the exact pending "
+                        "command_id; idempotency_key replays return "
+                        "the original event.",
                         "operator", agent="required-for-disclosure/ack",
                         request=_OBJ,
                         responses={"201": {"description": "Recorded"},
                                    "403": {"description": "Wrong "
                                             "credential/role"}}),
+        },
+        "/v1/sessions/{id}/control": {
+            "parameters": [_ID],
+            "post": _op("Takeover/resume/emergency_stop (operator-only). "
+                        "Returns a unique command_id; the agent must ack "
+                        "with control_ack carrying that exact id. "
+                        "takeover_ack_required is independent of "
+                        "revocation_ack_required.",
+                        "operator", request=_OBJ),
+        },
+        "/v1/sessions/{id}/consent-status": {
+            "parameters": [_ID],
+            "get": _op("Authoritative session consent state "
+                       "(active/expired/revoked), read-only",
+                       "member", agent="allowed"),
+        },
+        "/v1/sessions/{id}/consent-check": {
+            "parameters": [_ID],
+            "post": _op("Authoritative consent check with enforcement: "
+                        "expired/revoked consent terminates a live "
+                        "session and emits an ack-bound command event",
+                        "operator", agent="allowed", request=_OBJ),
+        },
+        "/v1/sessions/{id}/participant-consent": {
+            "parameters": [_ID],
+            "post": _op("Participant grants consent for this session "
+                        "(session-bound participant credential or "
+                        "operator+ recording a verified grant)",
+                        "operator", request=_OBJ,
+                        responses={"201": {"description": "Granted"}}),
+        },
+        "/v1/sessions/{id}/participant-consent/revoke": {
+            "parameters": [_ID],
+            "post": _op("Participant revokes consent; terminates the "
+                        "session, returns an HMAC-verifiable receipt",
+                        "operator", request=_OBJ),
         },
         "/v1/consents": {
             "post": _op("Record consent grant", "operator", request=_OBJ,
@@ -108,6 +146,60 @@ _SPEC = {
                           "sessions (unless another active grant covers "
                           "the subject) and emits consent_revoked "
                           "events requiring agent ack", "operator"),
+        },
+        "/v1/consents/{id}/revoke": {
+            "parameters": [_ID],
+            "post": _op("Revoke consent (POST form of DELETE)",
+                        "operator", request=_OBJ),
+        },
+        "/v1/consents/{id}/revocation": {
+            "parameters": [_ID],
+            "get": _op("Verifiable revocation receipt", "member"),
+        },
+        "/v1/consents/{id}/revocation/verify": {
+            "parameters": [_ID],
+            "post": _op("Verify a revocation receipt proof", "member",
+                        request=_OBJ),
+        },
+        "/v1/operator-tokens": {
+            "post": _op("Issue a scoped, expiring operator token "
+                        "(plaintext once; hash-only store)",
+                        "admin", request=_OBJ,
+                        responses={"201": {"description": "Issued"}}),
+            "get": _op("List issued operator tokens (no secrets)",
+                       "admin"),
+        },
+        "/v1/operator-tokens/{id}": {
+            "parameters": [_ID],
+            "delete": _op("Revoke an issued operator token", "admin"),
+        },
+        "/v1/agent-tokens": {
+            "post": _op("Issue a session/tenant-scoped, expiring agent "
+                        "token (session_id required)",
+                        "admin", request=_OBJ,
+                        responses={"201": {"description": "Issued"}}),
+            "get": _op("List issued agent tokens (no secrets)", "admin"),
+        },
+        "/v1/agent-tokens/{id}": {
+            "parameters": [_ID],
+            "delete": _op("Revoke an issued agent token", "admin"),
+        },
+        "/v1/tenant/config": {
+            "get": _op("Per-tenant config", "member"),
+            "put": _op("Update per-tenant config", "admin",
+                       request=_OBJ),
+            "post": _op("Update per-tenant config (CORS-friendly)",
+                        "admin", request=_OBJ),
+        },
+        "/v1/cost-ledger": {
+            "post": _op("Append a per-tenant cost ledger entry "
+                        "(integer paise)", "operator", request=_OBJ,
+                        responses={"201": {"description": "Recorded"}}),
+            "get": _op("List cost ledger entries", "admin"),
+        },
+        "/v1/cost-ledger/summary": {
+            "get": _op("Cost ledger totals by category + budget",
+                       "admin"),
         },
         "/v1/notes": {
             "post": _op("Create note", "member", agent="allowed",

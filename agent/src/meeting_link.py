@@ -49,23 +49,60 @@ _SENSITIVE_PARAMS = {"pwd", "passcode", "password", "token", "auth"}
 
 
 def _redact_url(url: str) -> str:
-    """Strip passcode/token query values from a returned join URL."""
-    parsed = urlparse(url)
-    if not parsed.query:
-        return url
+    """Strip fragment + passcode/token query values from a join URL.
+
+    Fragments are never needed to join and routinely carry tokens
+    (``#token=...``); they are removed from every returned URL, valid
+    or not. A malformed URL (e.g. broken IPv6 literal) is returned as
+    "" rather than echoed back or raising.
+    """
+    try:
+        parsed = urlparse(url)
+        # Accessing .hostname/.port raises ValueError on malformed
+        # IPv6 literals / out-of-range ports; force that check here.
+        _ = parsed.hostname
+    except ValueError:
+        return ""
     pairs = [(k, "redacted" if k.lower() in _SENSITIVE_PARAMS else v)
              for k, v in parse_qsl(parsed.query, keep_blank_values=True)]
-    return urlunparse(parsed._replace(query=urlencode(pairs)))
+    return urlunparse(parsed._replace(query=urlencode(pairs),
+                                      fragment=""))
+
+
+def _valid_port(parsed) -> bool:
+    """True when there is no explicit port or it is a usable one.
+
+    urlparse defers port validation: ``.port`` raises ValueError for
+    non-numeric or out-of-range ports, and an explicit empty port
+    (``host:/path``) or port 0 is not joinable. Without this check a
+    link like https://meet.google.com:99999/abc-defg-hij was reported
+    valid and handed to the operator.
+    """
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is None:
+        # Reject an explicit but empty port ("host:" / "[::1]:").
+        netloc = parsed.netloc.rsplit("@", 1)[-1]
+        return not netloc.endswith(":")
+    return 1 <= port <= 65535
 
 
 def parse_meeting_link(text: str) -> JoinPlan:
     raw = (text or "").strip()
     url_match = re.search(r"https?://[^\s<>\"']+", raw)
     url = url_match.group(0).rstrip(").,") if url_match else raw
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme == "https" and not parsed.username \
-            and not parsed.password:
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        username, password = parsed.username, parsed.password
+    except ValueError:
+        # Malformed IPv6 literal etc.: never raise into intake, and
+        # never echo the malformed URL back as if joinable.
+        parsed, host, username, password = None, "", None, None
+    if parsed is not None and parsed.scheme == "https" \
+            and not username and not password and _valid_port(parsed):
         for platform, hosts, path_rx in _HOST_RULES:
             host_ok = (host == "zoom.us" or host.endswith(".zoom.us")) \
                 if hosts is None else host in hosts

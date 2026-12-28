@@ -18,6 +18,15 @@ from dataclasses import dataclass
 ROLES = ("owner", "admin", "operator", "member")
 ROLE_RANK = {"member": 1, "operator": 2, "admin": 3, "owner": 4}
 AGENT_ROLE = "agent"
+PARTICIPANT_ROLE = "participant"
+# Scopes an issued (scoped, expiring) operator token may carry. Static
+# principals carry no scope list and are bounded by role alone; an
+# issued token is bounded by role AND scopes AND optional session.
+OPERATOR_SCOPES = ("control", "sessions:read", "sessions:write",
+                   "events:write", "consent:read", "consent:write",
+                   "notes:write", "cost-ledger:write")
+AGENT_SCOPES = ("events:write", "sessions:read", "notes:write",
+                "consent:read")
 
 # Applied to every HTTP response (see app.make_handler). HSTS is ignored
 # by browsers over plain HTTP, so it is safe to always send; it takes
@@ -44,22 +53,43 @@ AGENT_SIGNATURE_WINDOW_SECONDS = 300
 
 @dataclass(frozen=True)
 class Principal:
-    """An authenticated caller: an owner scope plus a role.
+    """An authenticated caller: a tenant (owner) scope plus a role.
 
     ``role == "agent"`` marks the separate agent service credential;
-    it never satisfies an RBAC ``require_role`` check.
+    ``role == "participant"`` marks a session-bound participant consent
+    credential. Neither ever satisfies an RBAC ``require_role`` check.
+    ``session_id`` optionally narrows any credential (issued operator
+    token, agent credential, participant) to one session of the
+    tenant; ``scopes`` optionally narrows an issued token further
+    (empty = bounded by role alone, the static-principal case).
     """
     owner: str
     role: str = "owner"
+    session_id: str | None = None
+    scopes: tuple = ()
+    token_id: str | None = None
+    expires_at: str | None = None
+
+    @property
+    def tenant(self) -> str:
+        return self.owner
 
     @property
     def is_agent(self) -> bool:
         return self.role == AGENT_ROLE
 
+    @property
+    def is_participant(self) -> bool:
+        return self.role == PARTICIPANT_ROLE
+
     def has_role(self, minimum: str) -> bool:
-        if self.is_agent or minimum not in ROLE_RANK:
+        if self.is_agent or self.is_participant \
+                or minimum not in ROLE_RANK:
             return False
         return ROLE_RANK.get(self.role, 0) >= ROLE_RANK[minimum]
+
+    def has_scope(self, scope: str | None) -> bool:
+        return scope is None or not self.scopes or scope in self.scopes
 
 
 def required_role(method: str, parts: list) -> str | None:
@@ -82,17 +112,54 @@ def required_role(method: str, parts: list) -> str | None:
             return "operator" if method == "POST" else "member"
         if len(parts) == 3:
             return "admin" if method == "DELETE" else "member"
-        if len(parts) == 4 and parts[3] == "transition":
+        if len(parts) == 4 and parts[3] in ("transition", "control"):
+            # P0: takeover/resume/emergency_stop is operator-only;
+            # a member credential must never drive the live agent.
             return "operator"
         if len(parts) == 4 and parts[3] == "events":
             return "operator" if method == "POST" else "member"
+        if len(parts) == 4 and parts[3] == "consent-status":
+            return "member"
+        if len(parts) == 4 and parts[3] == "consent-check":
+            return "operator"
+        if len(parts) == 4 and parts[3] == "participant-consent":
+            return "operator"
+        if len(parts) == 5 and parts[3] == "participant-consent" \
+                and parts[4] == "revoke":
+            return "operator"
         return None
     if resource == "consents":
         if method == "POST" and len(parts) == 2:
             return "operator"
         if method == "DELETE" and len(parts) == 3:
             return "operator"
+        if len(parts) == 4 and parts[3] in ("revoke",):
+            return "operator"
+        if len(parts) == 4 and parts[3] == "revocation":
+            return "member"
+        if len(parts) == 5 and parts[3] == "revocation" \
+                and parts[4] == "verify":
+            return "member"
         return "member"
+    if resource in ("operator-tokens", "agent-tokens"):
+        # Issuance/list/revocation of scoped expiring tokens: admin+.
+        return "admin"
+    if resource == "tenant":
+        if parts[2:] == ["config"]:
+            return "member" if method == "GET" else "admin"
+        if parts[2:] == ["cost-ledger"]:
+            return "admin" if method == "GET" else "operator"
+        if parts[2:] == ["cost-ledger", "summary"]:
+            return "admin"
+        return None
+    if resource == "tenant-config":
+        return "member" if method == "GET" else "admin"
+    if resource == "cost-ledger":
+        if len(parts) == 2:
+            return "admin" if method == "GET" else "operator"
+        if parts[2:] == ["summary"]:
+            return "admin"
+        return None
     if resource in ("notes", "knowledge"):
         if method == "DELETE" and len(parts) == 3:
             return "operator"
@@ -118,9 +185,69 @@ def agent_can(method: str, parts: list) -> bool:
     if parts[1] == "sessions" and len(parts) == 4 \
             and parts[3] == "events" and method in ("GET", "POST"):
         return True
+    if parts[1] == "sessions" and len(parts) == 4 \
+            and parts[3] == "consent-status" and method == "GET":
+        return True
+    if parts[1] == "sessions" and len(parts) == 4 \
+            and parts[3] == "consent-check" and method == "POST":
+        # The agent may ask the backend to enforce consent expiry
+        # authoritatively (it terminates + emits the ack-bound event).
+        return True
     if parts[1] == "notes" and len(parts) == 2 and method == "POST":
         return True
     return False
+
+
+def participant_can(method: str, parts: list, session_id) -> bool:
+    """Routes a session-bound participant credential may use.
+
+    Only its own session's participant-consent grant/revoke and the
+    authoritative consent status; everything else is denied.
+    """
+    if parts[:1] != ["v1"] or len(parts) < 4 or parts[1] != "sessions":
+        return False
+    if not session_id or parts[2] != session_id:
+        return False
+    if len(parts) == 4 and parts[3] == "participant-consent" \
+            and method == "POST":
+        return True
+    if len(parts) == 5 and parts[3] == "participant-consent" \
+            and parts[4] == "revoke" and method == "POST":
+        return True
+    if len(parts) == 4 and parts[3] == "consent-status" \
+            and method == "GET":
+        return True
+    return False
+
+
+def required_scope(method: str, parts: list) -> str | None:
+    """Scope an issued token must carry for a route, else None.
+
+    Only consulted when the principal carries a scope list (issued
+    operator/agent tokens); static principals are role-bounded only.
+    """
+    if parts[:1] != ["v1"] or len(parts) < 2:
+        return None
+    resource = parts[1]
+    if resource == "sessions":
+        if len(parts) == 4 and parts[3] == "control":
+            return "control"
+        if len(parts) == 4 and parts[3] == "events":
+            return "events:write" if method == "POST" else "sessions:read"
+        if len(parts) == 4 and parts[3] in ("consent-status",
+                                            "consent-check"):
+            return "consent:read"
+        if method == "GET":
+            return "sessions:read"
+        return "sessions:write"
+    if resource == "consents":
+        return "consent:read" if method == "GET" else "consent:write"
+    if resource == "notes":
+        return "notes:write" if method == "POST" else "sessions:read"
+    if resource == "cost-ledger" or (
+            resource == "tenant" and parts[2:3] == ["cost-ledger"]):
+        return "cost-ledger:write" if method == "POST" else None
+    return None
 
 
 def sign_agent_request(secret: str, *, method: str, path: str,
