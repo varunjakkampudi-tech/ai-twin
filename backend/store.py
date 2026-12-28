@@ -23,6 +23,8 @@ from pathlib import Path
 log = logging.getLogger("ai-twin-backend")
 _ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _KINDS = ("sessions", "events", "notes", "knowledge", "consents", "notifications")
+# Shared with backend.app; retention must preserve sessions in these states.
+LIVE_SESSION_STATUSES = frozenset({"created", "consented", "active", "paused"})
 # Extra encrypted record kinds: issued-token store (hashes only, never
 # plaintext), per-tenant config, append-only cost ledger, participant
 # consent grants. Not part of export/retention (_KINDS) by design:
