@@ -65,6 +65,7 @@ Security properties
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import hmac
 import json
@@ -85,6 +86,8 @@ from urllib.parse import urlparse
 
 try:  # package import (backend.app) and direct-module import both work
     from .audit import AuditTrail
+    from .cache import Cache
+    from .notifications import build as build_notification
     from .saas import EmailSender, SaaSService
     from .openapi import build_openapi_spec
     from .security import (AGENT_ROLE, AGENT_SCOPES, OPERATOR_SCOPES,
@@ -94,6 +97,8 @@ try:  # package import (backend.app) and direct-module import both work
                            sign_agent_request, verify_agent_signature)
 except ImportError:  # pragma: no cover
     from audit import AuditTrail
+    from cache import Cache
+    from notifications import build as build_notification
     from saas import EmailSender, SaaSService
     from openapi import build_openapi_spec
     from security import (AGENT_ROLE, AGENT_SCOPES, OPERATOR_SCOPES,
@@ -115,7 +120,7 @@ DISCLOSURE_TEXT = (
 _OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 _ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _EVENT_TYPE_RE = re.compile(r"^[a-z][a-z0-9_.\-]{0,63}$")
-_KINDS = ("sessions", "events", "notes", "knowledge", "consents")
+_KINDS = ("sessions", "events", "notes", "knowledge", "consents", "notifications")
 # Extra encrypted record kinds: issued-token store (hashes only, never
 # plaintext), per-tenant config, append-only cost ledger, participant
 # consent grants. Not part of export/retention (_KINDS) by design:
@@ -162,7 +167,7 @@ DEFAULT_ISSUED_TOKEN_TTL_SECONDS = 3600
 LIVE_SESSION_STATUSES = frozenset(
     {"created", "consented", "active", "paused"})
 DEFAULT_CORS_ORIGINS = ("http://localhost:4173", "http://127.0.0.1:4173")
-CORS_ALLOW_METHODS = ("GET", "POST", "DELETE", "OPTIONS")
+CORS_ALLOW_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
 CORS_ALLOW_HEADERS = ("Authorization", "Content-Type")
 
 
@@ -319,6 +324,10 @@ def route_template(raw_path: str) -> str:
                 return "/v1/cost-ledger"
             if parts[2:] == ["summary"]:
                 return "/v1/cost-ledger/summary"
+        elif resource == "notifications":
+            if len(parts) == 2: return "/v1/notifications"
+            if len(parts) == 4 and parts[3] == "read": return "/v1/notifications/{id}/read"
+            if parts[2:] == ["read-all"]: return "/v1/notifications/read-all"
         elif resource in ("export", "metrics", "audit", "openapi.json",
                           "brief", "prebrief",
                           "meeting-link") and len(parts) == 2:
@@ -408,6 +417,7 @@ class BackendConfig:
     resend_api_key: str = field(default="", repr=False)
     resend_from_email: str = ""
     resend_from_name: str = ""
+    redis_url: str = field(default="", repr=False)
 
     def __post_init__(self):
         self.cors_origins = parse_cors_origins(self.cors_origins)
@@ -627,6 +637,7 @@ class BackendConfig:
             resend_api_key=(env.get("RESEND_API_KEY") or "").strip(),
             resend_from_email=(env.get("RESEND_FROM_EMAIL") or "").strip(),
             resend_from_name=(env.get("RESEND_FROM_NAME") or "").strip(),
+            redis_url=(env.get("REDIS_URL") or "").strip(),
         )
 
     @property
@@ -932,6 +943,7 @@ class BackendApp:
             self._mint = livekit_token_minter(config)
         else:
             self._mint = None
+        self.cache = Cache(config.redis_url)
         self._rate: dict = {}
         self._rate_lock = threading.Lock()
         # "METHOD /route/template" -> {status-as-str: count}; in-process
@@ -1162,6 +1174,9 @@ class BackendApp:
         if limit <= 0:
             return False
         window = int(time.time() // 60)
+        distributed = self.cache.incr_window("rate", f"{owner}:{window}", 70)
+        if distributed is not None:
+            return distributed > limit
         with self._rate_lock:
             key = (owner, window)
             self._rate = {k: v for k, v in self._rate.items() if k[1] == window}
@@ -1189,6 +1204,7 @@ class BackendApp:
                 "storage_configured": self.store is not None,
                 "livekit_configured": self._mint is not None,
                 "email_configured": self.config.email_configured,
+                "cache_backend": self.cache.backend,
             }
         if path.startswith("/v1/saas"):
             if len(body) > MAX_BODY_BYTES:
@@ -1199,12 +1215,20 @@ class BackendApp:
                     payload = json.loads(body.decode("utf-8"))
                 except (ValueError, UnicodeDecodeError):
                     return 400, {"error": "request body must be JSON"}
+            if not isinstance(payload, dict):
+                return 400, {"error": "request body must be a JSON object"}
+            if self._rate_limited("saas:global"):
+                return 429, {"error": "rate limit exceeded"}
             header = headers.get("authorization") or headers.get("Authorization") or ""
             token = header[7:].strip() if header.lower().startswith("bearer ") else ""
             parts = [x for x in path.split("/") if x][2:]
-            return self.saas.handle(method, parts, payload, token=token,
-                                    headers={str(k).lower(): v for k, v in headers.items()},
-                                    raw_body=body)
+            try:
+                return self.saas.handle(method, parts, payload, token=token,
+                                        headers={str(k).lower(): v for k, v in headers.items()},
+                                        raw_body=body)
+            except Exception:
+                log_structured("internal_error", method=method, path=raw_path, status=500)
+                return 500, {"error": "internal error"}
         if not self.config.auth_configured:
             return 503, {"error": "backend auth is not configured"}
         principal = self._authenticate(headers, method=method, path=path,
@@ -1325,6 +1349,15 @@ class BackendApp:
                 self.audit.rollback(principal.owner, checkpoint)
             raise
 
+    def _notify(self, owner, kind, session_id=""):
+        if self.store is None: return
+        try:
+            today = _iso(_utcnow())[:10]
+            for existing in self.store.list(owner, "notifications"):
+                if existing.get("type") == kind and existing.get("session_id") == (session_id or None) and str(existing.get("created_at",""))[:10] == today:
+                    return
+            self.store.put(owner, "notifications", build_notification(kind, session_id))
+        except Exception: pass
     def _require_store(self):
         if self.store is None:
             return 503, {"error": "encrypted storage is not configured"}
@@ -1340,7 +1373,11 @@ class BackendApp:
         if resource == "openapi.json" and len(parts) == 2:
             if method != "GET":
                 return 405, {"error": "method not allowed"}
-            return 200, build_openapi_spec()
+            cached = self.cache.get("openapi", "v1")
+            if cached is None:
+                cached = build_openapi_spec()
+                self.cache.set("openapi", "v1", cached, 3600)
+            return 200, cached
 
         if resource == "audit" and len(parts) == 2:
             if method != "GET":
@@ -1499,6 +1536,27 @@ class BackendApp:
                 return self._delete(principal, resource, parts[2])
             return 405, {"error": "method not allowed"}
 
+        if resource == "notifications":
+            blocked = self._require_store()
+            if blocked: return blocked
+            if len(parts) == 2 and method == "GET":
+                items = sorted(self.store.list(owner, "notifications"), key=lambda x: x.get("created_at",""), reverse=True)
+                return 200, {"notifications": items[:100], "unread": sum(1 for x in items if not x.get("read"))}
+            if parts[2:] == ["read-all"] and method == "POST":
+                count = 0
+                for item in self.store.list(owner, "notifications"):
+                    if not item.get("read"):
+                        self.store.put(owner, "notifications", {**item, "read": True}); count += 1
+                return 200, {"marked_read": count}
+            if len(parts) == 4 and parts[3] == "read" and method == "POST":
+                item = self.store.get(owner, "notifications", parts[2])
+                if item is None: return 404, {"error": "not found"}
+                saved = self.store.put(owner, "notifications", {**item, "read": True})
+                return 200, saved
+            if len(parts) == 3 and method == "DELETE":
+                if not self.store.delete(owner, "notifications", parts[2]): return 404, {"error": "not found"}
+                return 200, {"deleted": True, "id": parts[2]}
+            return 405, {"error": "method not allowed"}
         if resource == "retention" and parts[2:] == ["cleanup"] and method == "POST":
             blocked = self._require_store()
             if blocked:
@@ -2211,6 +2269,7 @@ class BackendApp:
                    "updated_at": _iso(_utcnow()),
                    "version": int(session.get("version") or 1) + 1}
         saved = self.store.put(owner, "sessions", updated)
+        if target == "completed": self._notify(owner, "session_completed", session_id)
         self._audit(principal, "session.transition", "sessions",
                     session_id, {"from": current, "to": target})
         return 200, {"session_id": session_id, "status": saved["status"],
@@ -2322,6 +2381,8 @@ class BackendApp:
             "pending_control_command_id": command_id,
             "updated_at": _iso(_utcnow()),
             "version": int(session.get("version") or 1) + 1}))
+        if action in ("takeover", "emergency_stop"):
+            self._notify(owner, "takeover_requested" if action == "takeover" else "emergency_stop", session_id)
         self._audit(principal, f"control.{action}", "sessions",
                     session_id,
                     {"from": current, "to": session.get("status")})
@@ -3035,11 +3096,17 @@ def make_handler(app: BackendApp):
         def _send_json(self, status: int, payload: dict | None,
                        close: bool = False, extra_headers: dict | None = None):
             data = b"" if payload is None \
-                else json.dumps(payload).encode("utf-8")
+                else json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            encoding = None
+            if len(data) >= 1024 and "gzip" in (self.headers.get("Accept-Encoding") or ""):
+                data = gzip.compress(data, compresslevel=6); encoding = "gzip"
             self.send_response(status)
             if payload is not None:
                 self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            if encoding:
+                self.send_header("Content-Encoding", encoding)
+                self.send_header("Vary", "Accept-Encoding, Origin")
             for name, value in SECURITY_HEADERS.items():
                 self.send_header(name, value)
             # CORS on every response (incl. errors) so an allowlisted

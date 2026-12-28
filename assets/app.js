@@ -2311,6 +2311,33 @@ function bindAccount() {
   });
 }
 
+
+function viewNotifications() {
+  return `<section class="card"><h1>Notifications</h1>
+  ${previewBanner()}
+  <p>Takeover, consent, completion and usage alerts. Nothing is sent to clients without your approval.</p>
+  <button class="btn" id="notif-load" type="button">Load notifications</button>
+  <button class="btn ghost" id="notif-read-all" type="button">Mark all read</button>
+  <div id="notif-status" role="status" aria-live="polite"></div><div id="notif-list"></div></section>`;
+}
+function bindNotifications() {
+  const status = (t) => { document.querySelector('#notif-status').textContent = t; };
+  document.querySelector('#notif-load')?.addEventListener('click', async () => {
+    try {
+      const out = await backendFetch('/v1/notifications');
+      const items = out.notifications || [];
+      document.querySelector('#notif-list').innerHTML = items.length
+        ? items.map((n) => `<article class="card"><strong>${esc(n.title || n.type)}</strong><p>${esc(n.body || '')}</p><small>${esc(n.created_at || '')}${n.read ? '' : ' · unread'}</small></article>`).join('')
+        : '<p>No notifications yet.</p>';
+      status(`${out.unread || 0} unread`);
+    } catch (err) { status(err.message); }
+  });
+  document.querySelector('#notif-read-all')?.addEventListener('click', async () => {
+    try { await backendFetch('/v1/notifications/read-all', {method: 'POST', body: {}}); status('All marked read.'); }
+    catch (err) { status(err.message); }
+  });
+}
+
 const ROUTES = {
   '/': { view: viewLanding, title: 'Viswatra AI Twin — Disclosed AI Avatar' },
   '/onboarding': { view: viewOnboarding, bind: bindOnboarding, title: 'Consent — Viswatra AI Twin' },
@@ -2321,6 +2348,7 @@ const ROUTES = {
   '/script': { view: viewScript, bind: bindScript, title: 'Script — Viswatra AI Twin' },
   '/knowledge': { view: viewKnowledge, bind: bindKnowledge, title: 'Knowledge — Viswatra AI Twin' },
   '/render': { view: viewRender, bind: bindRender, title: 'Render preview — Viswatra AI Twin' },
+  '/notifications': { view: viewNotifications, bind: bindNotifications, title: 'Notifications — Viswatra AI Twin' },
   '/account': { view: viewAccount, bind: bindAccount, title: 'Account — Viswatra AI Twin' },
   '/settings': { view: viewSettings, bind: bindSettings, title: 'Settings — Viswatra AI Twin' }
 };
@@ -2404,3 +2432,5 @@ document.addEventListener('keydown', (event) => {
 
 window.addEventListener('hashchange', render);
 render();
+
+if ('serviceWorker' in navigator && location.protocol === 'https:') { navigator.serviceWorker.register('sw.js').catch(() => {}); }

@@ -24,7 +24,9 @@ PARTICIPANT_ROLE = "participant"
 # issued token is bounded by role AND scopes AND optional session.
 OPERATOR_SCOPES = ("control", "sessions:read", "sessions:write",
                    "events:write", "consent:read", "consent:write",
-                   "notes:write", "cost-ledger:write")
+                   "notes:write", "cost-ledger:write", "knowledge:read",
+                   "knowledge:write", "notifications:read",
+                   "notifications:write", "tenant:read")
 AGENT_SCOPES = ("events:write", "sessions:read", "notes:write",
                 "consent:read")
 
@@ -164,6 +166,8 @@ def required_role(method: str, parts: list) -> str | None:
         if method == "DELETE" and len(parts) == 3:
             return "operator"
         return "member"
+    if resource == "notifications":
+        return "member"
     if resource in ("memory", "brief", "prebrief", "meeting-link"):
         return "member"
     return None
@@ -247,7 +251,17 @@ def required_scope(method: str, parts: list) -> str | None:
     if resource == "cost-ledger" or (
             resource == "tenant" and parts[2:3] == ["cost-ledger"]):
         return "cost-ledger:write" if method == "POST" else None
-    return None
+    if resource == "knowledge":
+        return "knowledge:read" if method == "GET" else "knowledge:write"
+    if resource == "notifications":
+        return "notifications:read" if method == "GET" else "notifications:write"
+    if resource in ("tenant", "tenant-config"):
+        return "tenant:read" if method == "GET" else "tenant:read"
+    if resource in ("memory", "brief", "prebrief", "meeting-link"):
+        return "sessions:read"
+    # Default-deny for scoped tokens: unknown/admin routes need a scope
+    # no issued token carries, so only static role principals pass.
+    return "admin:only"
 
 
 def sign_agent_request(secret: str, *, method: str, path: str,
