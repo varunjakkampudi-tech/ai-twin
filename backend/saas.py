@@ -349,13 +349,22 @@ class SaaSService:
         # AI_TWIN_REQUIRE_POSTGRES=1 startup fails closed until a
         # Postgres DATABASE_URL + driver deployment is in place
         # (docs/POSTGRES-DEPLOYMENT.md); never silently run prod on SQLite.
-        if os.environ.get("AI_TWIN_REQUIRE_POSTGRES") == "1":
-            raise RuntimeError("Postgres required (AI_TWIN_REQUIRE_POSTGRES=1) but SQLite configured; deploy Postgres first")
-        self.database_engine = "sqlite"
-        self.db = sqlite3.connect(db_path, check_same_thread=False)
-        self.db.execute("PRAGMA foreign_keys=ON")
-        self.db.execute("PRAGMA busy_timeout=5000")
-        self.db.row_factory = sqlite3.Row
+        pg_url = db_path if str(db_path).startswith(("postgres://","postgresql://")) else os.environ.get("DATABASE_URL","")
+        if os.environ.get("AI_TWIN_REQUIRE_POSTGRES") == "1" and not pg_url.startswith(("postgres://","postgresql://")):
+            raise RuntimeError("Postgres required (AI_TWIN_REQUIRE_POSTGRES=1) but no Postgres DATABASE_URL configured")
+        if pg_url.startswith(("postgres://","postgresql://")):
+            try:
+                from .postgres import PostgresConnection
+            except ImportError:
+                from postgres import PostgresConnection
+            self.database_engine = "postgres"
+            self.db = PostgresConnection(pg_url)
+        else:
+            self.database_engine = "sqlite"
+            self.db = sqlite3.connect(db_path, check_same_thread=False)
+            self.db.execute("PRAGMA foreign_keys=ON")
+            self.db.execute("PRAGMA busy_timeout=5000")
+            self.db.row_factory = sqlite3.Row
         self.lock = threading.RLock()  # shared sqlite conn: all DB access serialized
         self.email_sender = email_sender or EmailSender()
         self.billing = billing or {"razorpay": RazorpayProvider(),
@@ -1017,6 +1026,11 @@ class SaaSService:
         except (TypeError,ValueError): return 400, {"error":"amount_paise must be a positive integer"}
         key=f"{workspace_id}:{str(idempotency_key or uuid.uuid4().hex)[:160]}"
         with self.lock:
+            existing=self._one("SELECT * FROM refund_requests WHERE idempotency_key=?",(key,))
+            if existing:
+                if existing["order_id"]!=order_id or int(existing["amount_paise"])!=amount_paise:
+                    return 409, {"error":"idempotency key conflict"}
+                return 200, {"ok":True,"deduplicated":True,"refund":existing}
             order=self._one("SELECT * FROM orders WHERE id=? AND workspace_id=?",(order_id,workspace_id))
             if not order or order["status"] not in ("paid","partially_refunded"):
                 return 409, {"error":"only a paid order can be refunded"}
@@ -1024,8 +1038,6 @@ class SaaSService:
             used=self._one("SELECT COALESCE(SUM(amount_paise),0) s FROM refund_requests WHERE order_id=? AND status IN ('requested','approved','processed')",(order_id,))
             if amount_paise<=0 or amount_paise>paid_paise-int(used["s"] if used else 0):
                 return 400, {"error":"refund amount exceeds remaining paid amount"}
-            existing=self._one("SELECT * FROM refund_requests WHERE idempotency_key=?",(key,))
-            if existing: return 200, {"ok":True,"deduplicated":True,"refund":existing}
             rid=uuid.uuid4().hex; now=time.time()
             self.db.execute("INSERT INTO refund_requests(id,workspace_id,order_id,amount_paise,reason,status,idempotency_key,created_at,updated_at) VALUES(?,?,?,?,?,'requested',?,?,?)",
                 (rid,workspace_id,order_id,amount_paise,str(reason or "")[:500],key,now,now))
@@ -1043,8 +1055,12 @@ class SaaSService:
                          "failed":{"retry":"requested"}}
             nxt=transitions.get(row["status"],{}).get(action)
             if not nxt: return 409, {"error":f"cannot {action} a {row['status']} refund"}
-            if action=="process" and not str(provider_ref or row["provider_ref"] or "").strip():
-                return 400, {"error":"provider_ref (verified provider confirmation) required to mark refund processed"}
+            if action=="process":
+                pref=str(provider_ref or row["provider_ref"] or "").strip()
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_\-]{5,199}", pref):
+                    return 400, {"error":"provider_ref (verified provider confirmation) required to mark refund processed"}
+                clash=self._one("SELECT id FROM refund_requests WHERE provider_ref=? AND status='processed' AND id!=?",(pref,refund_id))
+                if clash: return 409, {"error":"provider_ref already used for another processed refund"}
             if action in ("retry","process"):
                 order0=self._one("SELECT * FROM orders WHERE id=?",(row["order_id"],))
                 if not order0 or order0["status"] not in ("paid","partially_refunded"):
@@ -1104,6 +1120,10 @@ class SaaSService:
             # Duplicate-session guard: same user/workspace overlapping active slot.
             dup=self._one("SELECT id FROM bookings WHERE workspace_id=? AND user_id=? AND status IN ('held','confirmed') AND slot_start<? AND slot_end>?",(workspace_id,user["id"],end,start))
             if dup: return 409,{"error":"duplicate active booking for this slot","booking_id":dup["id"]}
+            quota=self._one("SELECT COUNT(*) c FROM bookings WHERE workspace_id=? AND status IN ('held','confirmed') AND slot_end>?",(workspace_id,now))
+            if quota and int(quota["c"])>=10: return 429,{"error":"workspace active booking quota reached"}
+            uquota=self._one("SELECT COUNT(*) c FROM bookings WHERE user_id=? AND status IN ('held','confirmed') AND slot_end>?",(user["id"],now))
+            if uquota and int(uquota["c"])>=5: return 429,{"error":"user active booking quota reached"}
             # Global overlap: one twin, one slot — any workspace/user.
             clash=self._one("SELECT id FROM bookings WHERE status IN ('held','confirmed') AND slot_start<? AND slot_end>?",(end,start))
             if clash: return 409,{"error":"slot already reserved"}
@@ -1175,7 +1195,7 @@ class SaaSService:
         claim=uuid.uuid4().hex
         with self.lock:
             # Reclaim stale claims (>10 min: crashed worker).
-            self.db.execute("UPDATE outbox_events SET status='pending',claim_token='' WHERE status='processing' AND claimed_at<?",(now-600,))
+            self.db.execute("UPDATE outbox_events SET status='pending',claim_token='' WHERE status='processing' AND claimed_at<?",(now-max(60,int(os.environ.get('AI_TWIN_OUTBOX_STALE_SECONDS','600') or 600)),))
             ids=[r[0] for r in self.db.execute("SELECT id FROM outbox_events WHERE status IN ('pending','failed') AND next_attempt_at<=? ORDER BY created_at LIMIT ?",(now,_bounded_int(limit,50,1,500)))]
             for oid in ids:
                 self.db.execute("UPDATE outbox_events SET status='processing',claimed_at=?,claim_token=? WHERE id=? AND status IN ('pending','failed')",(now,claim,oid))

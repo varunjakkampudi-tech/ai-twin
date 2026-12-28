@@ -14,7 +14,8 @@ required = {
     "playwright-e2e.py": ci, "AI_TWIN_REQUIRE_BROWSER_E2E": ci,
     "load_test.py": ci, "env-leak-check.py": ci,
     "overflow-check.py": ci, "public-assets-check.py": ci,
-    "ci-gates-check.py": ci, "generate_sbom.py --check": ci,
+    "ci-gates-check.py": ci, "axe-core": ci,
+    "ops/tests": ci, "dependency-gate.py": ci, "generate_sbom.py --check": ci,
 }
 fails = [k for k, src in required.items() if k not in src]
 for asset in ("sw.js", "manifest.webmanifest", "index.html"):

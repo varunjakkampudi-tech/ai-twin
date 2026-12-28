@@ -2,3 +2,5 @@
 # agent venv. HTTP layer is stdlib-only (http.server); no web framework.
 cryptography==51.0.1
 livekit-api==1.2.3
+psycopg==3.2.9
+psycopg-binary==3.2.9

@@ -30,8 +30,19 @@ with sync_playwright() as pw:
         errors = []
         page.on("console", lambda m: errors.append(m.text)
                 if m.type == "error" else None)
+        axe = ROOT / "node_modules/axe-core/axe.min.js"
+        if not axe.exists() and os.environ.get("AI_TWIN_REQUIRE_BROWSER_E2E") == "1":
+            fails.append("axe-core missing (npm ci)"); axe = None
         for route in ROUTES:
             page.goto(base + route, wait_until="networkidle")
+            if axe:
+                page.add_script_tag(path=str(axe))
+                violations = page.evaluate(
+                    "async () => (await axe.run(document, {resultTypes:['violations']})).violations"
+                    ".filter(v => ['serious','critical'].includes(v.impact))"
+                    ".map(v => v.id + ':' + v.impact + ':' + v.nodes.length)")
+                if violations:
+                    fails.append(f"axe {route or '/'} @{width}: {violations[:5]}")
             overflow = page.evaluate(
                 "document.documentElement.scrollWidth - innerWidth")
             if overflow > 1:
@@ -45,5 +56,5 @@ with sync_playwright() as pw:
     browser.close()
 srv.shutdown()
 print("\n".join("FAIL " + f for f in fails)
-      or f"PASS playwright e2e {len(ROUTES)} routes x2 viewports")
+      or f"PASS playwright+axe e2e {len(ROUTES)} routes x2 viewports")
 sys.exit(1 if fails else 0)
