@@ -1134,7 +1134,7 @@ class SaaSService:
                         self.db.execute("UPDATE orders SET status=? WHERE id=?",
                                         (order_status, admin_order["id"]))
                     if full_refund:
-                        newer=self._one("SELECT provider_ref FROM checkout_orders WHERE workspace_id=? AND status='paid' AND provider_ref!=? AND created_at>? LIMIT 1",(workspace_id,match_ref,checkout["created_at"] or 0))
+                        newer=self._one("SELECT provider_ref FROM checkout_orders WHERE workspace_id=? AND status IN ('paid','partially_refunded') AND provider_ref!=? AND created_at>? LIMIT 1",(workspace_id,match_ref,checkout["created_at"] or 0))
                         if not newer:
                             self.db.execute("UPDATE workspaces SET plan='trial' WHERE id=?", (workspace_id,))
                             self.db.execute("UPDATE subscriptions SET status='refunded' WHERE workspace_id=?", (workspace_id,))
@@ -1270,7 +1270,7 @@ class SaaSService:
                                          checkout["provider_ref"]))
                     if full:
                         # Only downgrade if no newer paid order/subscription exists.
-                        newer=self._one("SELECT id FROM orders WHERE workspace_id=? AND status='paid' AND created_at>? LIMIT 1",(row["workspace_id"],order["created_at"] if order else 0))
+                        newer=self._one("SELECT id FROM orders WHERE workspace_id=? AND status IN ('paid','partially_refunded') AND created_at>? LIMIT 1",(row["workspace_id"],order["created_at"] if order else 0))
                         if not newer:
                             self.db.execute("UPDATE workspaces SET plan='trial' WHERE id=?",(row["workspace_id"],))
                             self.db.execute("UPDATE subscriptions SET status='refunded' WHERE workspace_id=?",(row["workspace_id"],))
