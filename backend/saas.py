@@ -285,6 +285,8 @@ class BillingProvider:
         return None
     def verify_webhook(self, body: bytes, signature: str) -> bool:
         return False
+    def verify_refund(self, refund_ref, payment_ref, amount_paise) -> bool:
+        return False
 
 def _http_json(url, headers, data, timeout=15):
     # SAST S310 baselined (qa/sast-baseline.json) with justification:
@@ -295,7 +297,7 @@ def _http_json(url, headers, data, timeout=15):
     # never follows redirects. No user-controlled scheme can reach
     # urllib here.
     _assert_outbound_url(url)
-    req = urllib.request.Request(url, data=data, method="POST", headers=headers)
+    req = urllib.request.Request(url, data=data, method="GET" if data is None else "POST", headers=headers)
     try:
         with _urlopen_no_redirect(req, timeout) as r:
             return r.status, json.loads(r.read().decode() or "{}")
@@ -329,6 +331,21 @@ class RazorpayProvider(BillingProvider):
         return {"provider": self.name, "workspace_id": workspace_id, "plan": plan,
                 "order_id": data["id"], "key_id": self.key_id, "currency": "INR",
                 "status": "created", **amt}
+    def verify_refund(self, refund_ref, payment_ref, amount_paise):
+        if not (self.key_id and self.key_secret
+                and re.fullmatch(r"rfnd_[A-Za-z0-9]+", refund_ref or "")
+                and re.fullmatch(r"pay_[A-Za-z0-9]+", payment_ref or "")):
+            return False
+        auth = base64.b64encode(f"{self.key_id}:{self.key_secret}".encode()).decode()
+        url = f"https://api.razorpay.com/v1/payments/{payment_ref}/refunds/{refund_ref}"
+        status, data = (self._transport or _http_json)(url, {"Authorization": f"Basic {auth}"}, None)
+        return (status == 200 and isinstance(data, dict)
+                and data.get("id") == refund_ref
+                and data.get("payment_id") == payment_ref
+                and data.get("status") == "processed"
+                and data.get("currency") == "INR"
+                and data.get("amount") == amount_paise)
+
     def verify_webhook(self, body, signature):
         if not self.webhook_secret:
             return False
@@ -364,6 +381,27 @@ class StripeProvider(BillingProvider):
         return {"provider": self.name, "workspace_id": workspace_id, "plan": plan,
                 "session_id": data.get("id", ""), "checkout_url": data["url"],
                 "currency": "INR", "status": "created", **amt}
+    def verify_refund(self, refund_ref, payment_ref, amount_paise):
+        if not (self.secret_key and re.fullmatch(r"re_[A-Za-z0-9]+", refund_ref or "")
+                and re.fullmatch(r"(?:pi|ch|cs)_[A-Za-z0-9_]+", payment_ref or "")):
+            return False
+        transport = self._transport or _http_json
+        headers = {"Authorization": f"Bearer {self.secret_key}"}
+        if payment_ref.startswith("cs_"):
+            status, session = transport(f"https://api.stripe.com/v1/checkout/sessions/{payment_ref}", headers, None)
+            if status != 200 or not isinstance(session, dict) or session.get("id") != payment_ref:
+                return False
+            payment_ref = session.get("payment_intent")
+            if not isinstance(payment_ref, str) or not re.fullmatch(r"pi_[A-Za-z0-9]+", payment_ref):
+                return False
+        status, data = transport(f"https://api.stripe.com/v1/refunds/{refund_ref}", headers, None)
+        return (status == 200 and isinstance(data, dict)
+                and data.get("id") == refund_ref
+                and payment_ref in (data.get("payment_intent"), data.get("charge"))
+                and data.get("status") == "succeeded"
+                and data.get("currency") == "inr"
+                and data.get("amount") == amount_paise)
+
     def verify_webhook(self, body, signature):
         if not self.webhook_secret or not signature:
             return False
@@ -1249,6 +1287,15 @@ class SaaSService:
                 others=self._one("SELECT COALESCE(SUM(amount_paise),0) s FROM refund_requests WHERE order_id=? AND id!=? AND status IN ('requested','approved','processed')",(row["order_id"],refund_id))
                 if int(row["amount_paise"])>paid0-int(others["s"] if others else 0):
                     return 409, {"error":"refund exceeds remaining paid amount"}
+                if action=="process":
+                    provider = self.billing.get(order0["provider"])
+                    try:
+                        confirmed = bool(provider and provider.verify_refund(
+                            pref, order0["provider_ref"], int(row["amount_paise"])))
+                    except Exception:
+                        confirmed = False
+                    if not confirmed:
+                        return 409, {"error":"provider refund could not be independently verified"}
             try:
                 self.db.execute("BEGIN IMMEDIATE")
                 self.db.execute("UPDATE refund_requests SET status=?,updated_at=?,failure_reason=?,provider_ref=CASE WHEN ?='' THEN provider_ref ELSE ? END WHERE id=?",(nxt,time.time(),str(failure_reason or "")[:300] if nxt=="failed" else "",str(provider_ref or "")[:200],str(provider_ref or "")[:200],refund_id))
