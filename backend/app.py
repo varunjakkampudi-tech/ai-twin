@@ -1334,6 +1334,11 @@ class BackendApp:
             is_webhook = len(parts) >= 2 and parts[:2] == ["billing", "webhook"]
             limited_user = self._rate_limited(identity)
             limited_ip = self._rate_limited(ip_identity)
+            # Webhooks are rate-limited by IP BEFORE signature checks
+            # (unauthenticated flood protection); verified provider
+            # retries fit easily under the per-minute cap.
+            if is_webhook and limited_ip:
+                return 429, {"error": "rate limit exceeded", "retry_after_seconds": 60}
             if not is_webhook and (limited_user or limited_ip):
                 return 429, {"error": "rate limit exceeded", "retry_after_seconds": 60}
             try:

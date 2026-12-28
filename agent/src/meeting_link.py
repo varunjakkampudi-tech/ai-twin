@@ -65,7 +65,15 @@ def _redact_url(url: str) -> str:
         return ""
     pairs = [(k, "redacted" if k.lower() in _SENSITIVE_PARAMS else v)
              for k, v in parse_qsl(parsed.query, keep_blank_values=True)]
-    return urlunparse(parsed._replace(query=urlencode(pairs),
+    netloc = parsed.hostname or ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    if port:
+        netloc = f"{netloc}:{port}"
+    return urlunparse(parsed._replace(netloc=netloc,
+                                      query=urlencode(pairs),
                                       fragment=""))
 
 

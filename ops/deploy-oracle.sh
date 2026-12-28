@@ -45,7 +45,12 @@ for dir in backend agent ops scripts assets docs; do
       "$SRC/$dir/" "$APP/$dir/"
   fi
 done
-[ "$DRY_RUN" = 0 ] && cp "$SRC/index.html" "$SRC/sw.js" "$SRC/manifest.webmanifest" "$APP/" 2>/dev/null || true
+if [ "$DRY_RUN" = 0 ]; then
+  for f in index.html sw.js manifest.webmanifest; do
+    test -f "$SRC/$f" || { log "missing static asset $f"; exit 1; }
+    cp "$SRC/$f" "$APP/$f"
+  done
+fi
 
 if [ "$DRY_RUN" = 1 ]; then log "dry-run complete, nothing changed"; exit 0; fi
 

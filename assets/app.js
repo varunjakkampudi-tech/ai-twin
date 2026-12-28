@@ -1854,7 +1854,7 @@ function clearAllLocalData() {
   sessionSet(BACKEND_URL_KEY, '');
   sessionSet(BACKEND_TOKEN_KEY, '');
   sessionSet(BACKEND_SESSION_KEY, '');
-  try { sessionStorage.removeItem('saas_token'); } catch { /* blocked storage */ }
+  window.__saasToken = '';
   backendState.connected = false;
   backendState.health = null;
   backendState.metrics = null;
@@ -2206,7 +2206,7 @@ function bindSettings() {
     sessionSet(BACKEND_URL_KEY, '');
     sessionSet(BACKEND_TOKEN_KEY, '');
     sessionSet(BACKEND_SESSION_KEY, '');
-  try { sessionStorage.removeItem('saas_token'); } catch { /* blocked storage */ }
+  window.__saasToken = '';
     backendState.connected = false;
     backendState.health = null;
     backendState.metrics = null;
@@ -2313,7 +2313,7 @@ function bindAccount() {
   const status = (t) => { const el = document.querySelector('#saas-status'); if (el) el.textContent = t; };
   const loadWorkspaces = async () => {
     const box = document.querySelector('#saas-workspaces');
-    if (!sessionStorage.getItem('saas_token')) return;
+    if (!(window.__saasToken || '')) return;
     try {
       const out = await saasApi('/workspaces');
       const list = out.workspaces || [];
@@ -2372,16 +2372,18 @@ function bindAccount() {
         email: document.querySelector('#saas-email').value,
         code: document.querySelector('#saas-code').value}});
       if (out.token) {
-        sessionStorage.setItem('saas_token', out.token);
+        window.__saasToken = out.token;
         status('Signed in.');
         loadWorkspaces();
       } else status(out.error || 'Failed');
     } catch (err) { status(err.message); }
   });
   document.querySelector('#saas-logout')?.addEventListener('click', async () => {
-    try { await saasApi('/auth/logout', {method: 'POST', body: {}}); } catch { /* clear anyway */ }
-    sessionStorage.removeItem('saas_token');
-    status('Signed out.');
+    let revoked = true;
+    try { await saasApi('/auth/logout', {method: 'POST', body: {}}); }
+    catch (err) { revoked = false; status(`Sign-out revocation failed (${err.message}). Local token cleared; server session may remain until expiry — retry sign-in/out.`); }
+    window.__saasToken = '';
+    if (revoked) status('Signed out.');
     document.querySelector('#saas-workspaces').innerHTML = '<p class="mut">Signed out.</p>';
   });
   document.querySelector('#ws-create')?.addEventListener('click', async () => {
@@ -2403,7 +2405,7 @@ function bindAccount() {
     if (!confirm('Delete your account and workspace data? This cannot be undone.')) return;
     try {
       await saasApi('/account', {method: 'DELETE'});
-      sessionStorage.removeItem('saas_token');
+      window.__saasToken = '';
       status('Account deleted.');
     } catch (err) { status(err.message); }
   });
@@ -2443,7 +2445,7 @@ function saasApi(path, options) {
   const opts = options || {};
   return backendFetch('/v1/saas' + path, {method: opts.method || 'GET',
     body: opts.body, allowAnonymous: true,
-    tokenOverride: sessionStorage.getItem('saas_token') || ''});
+    tokenOverride: (window.__saasToken || '') || ''});
 }
 function viewAdmin() {
   return `<section class="card"><h1>Admin Console</h1>
@@ -2489,7 +2491,7 @@ function renderAdminOverview(data) {
     ['Orders', c.orders ?? 0], ['Open errors', m.open_errors ?? 0],
     ['Open tickets', m.open_tickets ?? 0],
     ['Sign-in failures', (m.signin || {}).failed ?? 0],
-    ['Latency p95', `${(m.latency_ms || {}).p95 ?? 0} ms`],
+    ['Latency p95', (m.latency_ms || {}).p95 == null ? 'No data yet' : `${m.latency_ms.p95} ms`],
   ]);
 }
 function renderAdminErrors(data) {
@@ -2732,7 +2734,7 @@ function render() {
     else a.removeAttribute('aria-current');
   });
   const adminLink = document.querySelector('#nav-admin');
-  if (adminLink) adminLink.hidden = !sessionStorage.getItem('saas_token');
+  if (adminLink) adminLink.hidden = !(window.__saasToken || '');
   const nav = document.querySelector('#nav');
   const menu = document.querySelector('.menu');
   nav.classList.remove('open');
@@ -2780,7 +2782,7 @@ document.addEventListener('keydown', (event) => {
 window.__aiTwinErrorSink = (entry) => {
   if (!backendConfig().url) return;
   backendFetch('/v1/saas/errors', {method: 'POST', allowAnonymous: true,
-    tokenOverride: sessionStorage.getItem('saas_token') || '',
+    tokenOverride: (window.__saasToken || '') || '',
     body: {kind: entry.kind, message: entry.message, route: entry.route,
       client_id: entry.client_id || ''}}).catch(() => {});
 };
