@@ -1540,10 +1540,13 @@ class SaaSService:
                     self.db.execute("UPDATE outbox_events SET status='delivered',attempts=attempts+1,claim_token='',updated_at=? WHERE id=? AND claim_token=?",(time.time(),row["id"],claim)); self.db.commit()
                 done+=1
         return {"delivered":done,"failed":failed,"dead":dead}
-    def admin_outbox(self, user, action="", outbox_id=""):
+    def admin_outbox(self, user, action="", outbox_id="", reconciled=False):
         self.admin._audit(user,"outbox."+(action or "list"),outbox_id)
         if action=="retry" and outbox_id:
             with self.lock:
+                row=self._one("SELECT last_error FROM outbox_events WHERE id=?", (outbox_id,))
+                if row and "delivery outcome unknown" in (row["last_error"] or "") and reconciled is not True:
+                    return 409, {"error":"confirm provider non-delivery before retrying; reconciled=true required"}
                 cur=self.db.execute("UPDATE outbox_events SET status='pending',attempts=0,next_attempt_at=?,last_error='',claim_token='',claimed_at=NULL,updated_at=? WHERE id=? AND status IN ('dead','failed')",(time.time(),time.time(),outbox_id)); self.db.commit()
             return (200,{"ok":True,"retried":cur.rowcount}) if cur.rowcount else (404,{"error":"dead/failed outbox event not found"})
         return 200,{"outbox":self._all("SELECT id,kind,status,attempts,next_attempt_at,last_error,created_at,updated_at FROM outbox_events ORDER BY created_at DESC LIMIT 200"),
@@ -1802,7 +1805,7 @@ class SaaSService:
         if rest == ["outbox"] and method == "GET":
             return self.admin_outbox(user)
         if len(rest)==3 and rest[0]=="outbox" and rest[2]=="retry" and method=="POST":
-            return self.admin_outbox(user,"retry",rest[1])
+            return self.admin_outbox(user,"retry",rest[1], reconciled=p.get("reconciled") is True)
         if rest == ["feedback"] and method == "GET":
             self.admin._audit(user,"feedback.list")
             return 200, {"feedback": self._all("SELECT * FROM feedback ORDER BY created_at DESC LIMIT 200")}
