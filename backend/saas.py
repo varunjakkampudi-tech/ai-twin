@@ -1366,8 +1366,17 @@ class SaaSService:
                                         ("refunded" if full else "partially_refunded",
                                          checkout["provider_ref"]))
                     if full:
-                        # Only downgrade if no newer paid order/subscription exists.
-                        newer=self._one("SELECT id FROM orders WHERE workspace_id=? AND status IN ('paid','partially_refunded') AND created_at>? LIMIT 1",(row["workspace_id"],order["created_at"] if order else 0))
+                        # The authoritative checkout table contains purchases,
+                        # never refund mirror rows. A partial refund mirror
+                        # created later must not count as a newer purchase.
+                        if checkout is not None:
+                            newer=self._one("SELECT provider_ref FROM checkout_orders WHERE workspace_id=? AND provider_ref!=? AND status IN ('paid','partially_refunded') AND created_at>? LIMIT 1",
+                                (row["workspace_id"],checkout["provider_ref"],checkout["created_at"] or 0))
+                        else:
+                            # Legacy manually-created purchases may not have
+                            # checkout rows. Explicitly exclude refund mirrors.
+                            newer=self._one("SELECT o.id FROM orders o WHERE o.workspace_id=? AND o.id!=? AND o.status IN ('paid','partially_refunded') AND o.created_at>? AND NOT EXISTS (SELECT 1 FROM billing_events b WHERE b.idempotency_key=o.idempotency_key AND LOWER(b.event) LIKE '%refund%') LIMIT 1",
+                                (row["workspace_id"],row["order_id"],order["created_at"] if order else 0))
                         if not newer:
                             self.db.execute("UPDATE workspaces SET plan='trial' WHERE id=?",(row["workspace_id"],))
                             self.db.execute("UPDATE subscriptions SET status='refunded' WHERE workspace_id=?",(row["workspace_id"],))
