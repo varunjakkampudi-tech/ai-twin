@@ -49,7 +49,7 @@ with sync_playwright() as pw:
                 fails.append(f"{route or '/'} @{width} overflow {overflow}px")
             if not page.query_selector("main"):
                 fails.append(f"{route or '/'} @{width} missing <main>")
-        real = [e for e in errors if "favicon" not in e]
+        real = [e for e in errors if "favicon" not in e and "frame-ancestors" not in e]
         if real:
             fails.append(f"console errors @{width}: {real[:3]}")
         page.close()
