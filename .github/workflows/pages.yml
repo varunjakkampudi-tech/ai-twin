@@ -26,8 +26,8 @@ jobs:
       - name: Prepare static site
         run: |
           mkdir -p _site/assets
-          cp index.html _site/
-          cp -R assets/. _site/assets/
+          cp index.html sw.js manifest.webmanifest _site/
+          cp assets/app.css assets/app.js assets/content.js assets/control.js assets/error-monitor.js assets/favicon.svg assets/import-validate.js assets/lib.js assets/live-status.js _site/assets/
       - name: Setup Pages
         uses: actions/configure-pages@v5
       - name: Upload artifact
