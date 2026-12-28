@@ -22,20 +22,6 @@ jobs:
     name: validate
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_DB: ai_twin_ci
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: ci_only_postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d ai_twin_ci"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,10 +78,6 @@ jobs:
         run: python3 -m unittest discover -s tests
       - name: Run backend unit tests
         run: python3 -m unittest discover -s backend/tests -t .
-      - name: PostgreSQL adapter and RLS integration
-        env:
-          AI_TWIN_TEST_POSTGRES_DSN: postgresql://postgres:ci_only_postgres@127.0.0.1:5432/ai_twin_ci
-        run: python3 -m unittest backend.tests.test_postgres_integration -v
       - name: Smoke test (dry-run, no keys)
         run: python3 agent/scripts/smoke_test.py --env-file /dev/null
       - name: Live-gate prep (dry-run, no keys)
@@ -136,3 +118,35 @@ jobs:
         run: python3 scripts/generate_sbom.py --check
       - name: CI gates check
         run: python3 qa/ci-gates-check.py
+
+  postgres-integration:
+    name: PostgreSQL integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: ai_twin_ci
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_only_postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ai_twin_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install pinned backend dependencies
+        run: python3 -m pip install -r backend/requirements.txt
+      - name: PostgreSQL adapter and RLS integration
+        env:
+          AI_TWIN_TEST_POSTGRES_DSN: postgresql://postgres:ci_only_postgres@127.0.0.1:5432/ai_twin_ci
+        run: python3 -m unittest backend.tests.test_postgres_integration -v
