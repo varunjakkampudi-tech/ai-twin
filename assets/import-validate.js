@@ -37,14 +37,50 @@ function validateCollection(value, validateItem) {
 }
 
 const IMPORT_ITEM_VALIDATORS = {
-  meetings: (m) => (isPlainObject(m)
-    && hasExactKeys(m, ['id', 'platform', 'when', 'client', 'goal', 'agenda', 'createdAt'])
-    && isValidId(m.id) && PLATFORMS.includes(m.platform)
-    && isBoundedString(m.when, 64) && isBoundedString(m.client, IMPORT_LIMITS.shortText)
-    && isBoundedString(m.goal, IMPORT_LIMITS.mediumText) && isBoundedString(m.agenda, IMPORT_LIMITS.longText)
-    && isIsoDate(m.createdAt))
-    ? { id: m.id, platform: m.platform, when: m.when, client: m.client, goal: m.goal, agenda: m.agenda, createdAt: m.createdAt }
-    : null,
+  /* Optional mode/template/invite/link/participants mirror what the
+     meeting form saves today, so an export re-imports cleanly.
+     Participants are bounded and consent fails closed to pending. */
+  meetings: (m) => {
+    if (!isPlainObject(m)
+      || !hasExactKeys(m, ['id', 'platform', 'when', 'client', 'goal', 'agenda', 'createdAt'],
+        ['mode', 'template', 'invite', 'link', 'participants'])
+      || !isValidId(m.id) || !PLATFORMS.includes(m.platform)
+      || !isBoundedString(m.when, 64) || !isBoundedString(m.client, IMPORT_LIMITS.shortText)
+      || !isBoundedString(m.goal, IMPORT_LIMITS.mediumText)
+      || !isBoundedString(m.agenda, IMPORT_LIMITS.longText)
+      || !isIsoDate(m.createdAt)
+      || (m.mode !== undefined && !isBoundedString(m.mode, 64))
+      || (m.template !== undefined && !isBoundedString(m.template, 64))
+      || (m.invite !== undefined && !isBoundedString(m.invite, IMPORT_LIMITS.longText))
+      || (m.link !== undefined && !isBoundedString(m.link, IMPORT_LIMITS.mediumText))) return null;
+    let participants;
+    if (m.participants !== undefined) {
+      if (!Array.isArray(m.participants) || m.participants.length > 50) return null;
+      participants = [];
+      for (const participant of m.participants) {
+        if (!isPlainObject(participant)
+          || !hasExactKeys(participant, ['name', 'email', 'consent', 'disclosureSent'])
+          || !isBoundedString(participant.name, 120)
+          || !isBoundedString(participant.email, 200)
+          || !['pending', 'given', 'declined'].includes(participant.consent)
+          || typeof participant.disclosureSent !== 'boolean') return null;
+        participants.push({
+          name: participant.name, email: participant.email,
+          consent: participant.consent, disclosureSent: participant.disclosureSent
+        });
+      }
+    }
+    const clean = {
+      id: m.id, platform: m.platform, when: m.when, client: m.client,
+      goal: m.goal, agenda: m.agenda, createdAt: m.createdAt
+    };
+    if (m.mode !== undefined) clean.mode = m.mode;
+    if (m.template !== undefined) clean.template = m.template;
+    if (m.invite !== undefined) clean.invite = m.invite;
+    if (m.link !== undefined) clean.link = m.link;
+    if (participants !== undefined) clean.participants = participants;
+    return clean;
+  },
   notes: (n) => (isPlainObject(n)
     && hasExactKeys(n, ['id', 'type', 'title', 'body', 'meetingId', 'done', 'createdAt'])
     && isValidId(n.id) && NOTE_TYPES.some((t) => t.id === n.type)

@@ -137,7 +137,17 @@ class TwinRuntime:
         self._operator_takeover = False
         self._external_takeover = False
         self.takeover_active = False
-        self._pending_external_ack = None
+        self._pending_external_acks = []
+        # Separate ack states (audit P0/P1): consent-revocation ack
+        # and control (takeover/resume) ack are independent
+        # obligations. Acking one must never mark the other done,
+        # and a control ack owed without a state transition (e.g.
+        # takeover requested while already paused, or after an agent
+        # restart) must still be sent exactly once per control key.
+        self._consent_ack_state = "none"  # none|sent|queued_or_failed
+        self._control_ack_state = "none"  # none|sent|queued_or_failed
+        self._last_control_ack_key = None
+        self._last_control_ack_active = None
         # Consent revocation suppression: set the moment consent is
         # found revoked/unverifiable, before any stop/ack completes,
         # so no further audio can be generated or played.
@@ -174,6 +184,14 @@ class TwinRuntime:
         # Map the backend session first (room metadata / participant
         # metadata / backend room lookup; env is only a fallback) so
         # authoritative consent polling targets the right session.
+        # Production consent invariant (defence in depth: from_env and
+        # require_live already reject this; a directly-constructed
+        # Config must not start a consent-free live session either).
+        if getattr(self.config, "is_production", False) \
+                and not self.config.consent_required:
+            raise ConsentError(
+                "CONSENT_REQUIRED=false is not allowed in production; "
+                "refusing to start")
         self.bind_backend_session(participants=participants, room=room)
         counted = self.cost.reconcile_expired()
         if counted:
@@ -357,30 +375,51 @@ class TwinRuntime:
     def is_audio_suppressed(self) -> bool:
         return bool(self.audio_suppressed or self.is_takeover_active())
 
+    def ack_states(self) -> dict:
+        """Consent vs control ack obligations, tracked separately."""
+        return {
+            "consent_ack": self._consent_ack_state,
+            "control_ack": self._control_ack_state,
+            "control_ack_active": self._last_control_ack_active,
+        }
+
     def ack_consent_revocation(self) -> bool:
         """Backend ack event for revocation + suppression (once)."""
         if self._consent_ack_sent:
             return True
         if not getattr(self.backend, "configured", False):
+            self._consent_ack_state = "queued_or_failed"
             return False
         payload = {"agent_session_id": self.notes.session_id,
                    "audio_suppressed": True,
                    "reason": self._suppression_reason
                    or "consent_revoked"}
         try:
-            ack = getattr(self.backend, "consent_revocation_ack", None)
+            # Client method is consent_revoked_ack (command-bound);
+            # consent_revocation_ack is the event type / legacy name.
+            ack = getattr(self.backend, "consent_revoked_ack", None) \
+                or getattr(self.backend, "consent_revocation_ack", None)
             ok = ack(payload) if callable(ack) else \
                 self.backend.post_event("consent_revocation_ack", payload)
         except Exception:
             log.warning("Backend consent-revocation ack failed",
                         exc_info=True)
+            self._consent_ack_state = "queued_or_failed"
             return False
         self._consent_ack_sent = bool(ok)
+        # False means queued in the durable outbox or failed: not
+        # "sent", and it never touches the control ack state.
+        self._consent_ack_state = "sent" if ok else "queued_or_failed"
         return bool(ok)
 
     def ack_takeover(self, active: bool, source="operator") -> bool:
-        """Backend ack event for external audio control."""
+        """Backend ack event for external audio control.
+
+        Independent of the consent ack: a takeover/resume ack never
+        satisfies a consent-revocation ack and vice versa.
+        """
         if not getattr(self.backend, "configured", False):
+            self._control_ack_state = "queued_or_failed"
             return False
         payload = {"agent_session_id": self.notes.session_id,
                    "audio_suppressed": bool(active)
@@ -388,13 +427,30 @@ class TwinRuntime:
         try:
             ack = getattr(self.backend, "takeover_ack", None)
             if callable(ack):
-                return bool(ack(active, source=source, payload=payload))
-            return bool(self.backend.post_event(
-                "takeover_ack",
-                {"takeover": bool(active), "source": source, **payload}))
+                ok = bool(ack(active, source=source, payload=payload))
+            else:
+                ok = bool(self.backend.post_event(
+                    "takeover_ack",
+                    {"takeover": bool(active), "source": source,
+                     **payload}))
         except Exception:
             log.warning("Backend takeover ack failed", exc_info=True)
+            self._control_ack_state = "queued_or_failed"
             return False
+        self._control_ack_state = "sent" if ok else "queued_or_failed"
+        self._last_control_ack_active = bool(active)
+        return ok
+
+    def ack_pending_control(self) -> bool:
+        """Ack a pending backend control command (e.g. emergency
+        stop) on the stop path. Separate from the consent ack: a
+        terminated session may owe both, and each is discharged
+        with its own command_id."""
+        pending = getattr(self.backend,
+                          "pending_control_command_id", "")
+        if not pending:
+            return True
+        return self.ack_takeover(True, source="session_stop")
 
     def _checkpoint(self, elapsed_minutes=None, force=False) -> None:
         if not self._started or self.cost.reservation is None:
@@ -490,26 +546,54 @@ class TwinRuntime:
         log.warning("External audio control %s (%s)",
                     "ACTIVE: agent speech/turns suppressed"
                     if active else "released", source)
-        self._pending_external_ack = {
+        # Queue, never overwrite: a pause+resume inside one watchdog
+        # interval must publish both acks, in order.
+        self._pending_external_acks.append({
             "takeover": active,
             "state": "takeover" if active else "resumed",
             "audio_suppressed": self.is_audio_suppressed(),
             "source": source,
-        }
+        })
         self.ack_takeover(active, source=source)
         return True
 
     def _sync_external_takeover(self, session) -> None:
-        status = str((session or {}).get("status") or "")
+        session = session or {}
+        note = getattr(self.backend, "note_session_ack_state", None)
+        if callable(note):
+            note(session)
+        status = str(session.get("status") or "")
+        changed = False
         if status == "paused":
-            self.set_external_takeover(True)
+            changed = self.set_external_takeover(True)
         elif status in ("created", "consented", "active"):
-            self.set_external_takeover(False)
+            changed = self.set_external_takeover(False)
+        # Control ack owed even without a transition (takeover while
+        # already paused, resume while already active, agent restart
+        # mid-control): ack the current state once per control key.
+        # A transition above already acked this exact state.
+        if session.get("control_ack_required"):
+            key = (str(session.get("control_action") or ""), status,
+                   str(session.get("version") or ""),
+                   str(session.get("updated_at") or ""))
+            if changed:
+                self._last_control_ack_key = key
+            elif key != self._last_control_ack_key:
+                self._last_control_ack_key = key
+                active = status == "paused"
+                self._pending_external_acks.append({
+                    "takeover": active,
+                    "state": "takeover" if active else "resumed",
+                    "audio_suppressed": self.is_audio_suppressed(),
+                    "source": "backend_control_ack",
+                })
+                self.ack_takeover(active,
+                                  source="backend_control_ack")
 
     def consume_external_takeover_ack(self):
-        ack, self._pending_external_ack = \
-            self._pending_external_ack, None
-        return ack
+        if not self._pending_external_acks:
+            return None
+        return self._pending_external_acks.pop(0)
 
     def is_takeover_active(self) -> bool:
         return bool(getattr(self, "_operator_takeover", False)
@@ -888,6 +972,59 @@ def _build_tts(config, cartesia, deepgram):
     )
 
 
+def _groq_llm_kwargs(config):
+    # Groq OpenAI-compatible endpoint; chosen for low TTFT (latency
+    # gate). Reasoning models spend tokens before visible text; low
+    # effort + headroom avoids empty replies.
+    return {"model": config.groq_model,
+            "api_key": config.groq_api_key,
+            "base_url": "https://api.groq.com/openai/v1",
+            "temperature": LLM_TEMPERATURE,
+            "max_completion_tokens": 300,
+            "extra_body": {"reasoning_effort": "low"}}
+
+
+def _openrouter_llm_kwargs(config):
+    kwargs = {"model": config.llm_model,
+              "api_key": config.llm_api_key,
+              "temperature": LLM_TEMPERATURE,
+              "max_completion_tokens": LLM_MAX_COMPLETION_TOKENS}
+    if config.llm_base_url:
+        kwargs["base_url"] = config.llm_base_url
+        if "openrouter" in config.llm_base_url:
+            # Measured 2026-12-27 from Hyderabad VM: default routing
+            # TTFT 629-1103ms, sort=latency 566-614ms. Latency gate
+            # needs it.
+            kwargs["extra_body"] = {"provider": {"sort": "latency"}}
+    return kwargs
+
+
+def _build_llm(config, openai, lk_llm):
+    """Primary LLM + quota/timeout/rejection fallback (audit P0/P1).
+
+    Groq free tier hit its 100 requests/day cap mid-session
+    2026-12-27 and the session died; whichever provider is primary,
+    the other is the automatic fallback when its key is configured,
+    instead of dropping the meeting. max_retry_per_llm=0: a quota /
+    rejected provider is never retried (no credit burn), the adapter
+    fails over; attempt_timeout bounds a hung provider. No fallback
+    is invented when the second key is absent.
+    """
+    if config.llm_provider == "groq":
+        primary = openai.LLM(**_groq_llm_kwargs(config))
+        fallback = openai.LLM(**_openrouter_llm_kwargs(config)) \
+            if config.llm_api_key else None
+    else:
+        primary = openai.LLM(**_openrouter_llm_kwargs(config))
+        fallback = openai.LLM(**_groq_llm_kwargs(config)) \
+            if config.groq_api_key else None
+    if fallback is None:
+        return primary
+    return lk_llm.FallbackAdapter(
+        [primary, fallback], attempt_timeout=4.0,
+        max_retry_per_llm=0, retry_on_chunk_sent=False)
+
+
 def build_agent_session(config: Config, vad=None):
     """Construct AgentSession + Simli avatar. Requires live keys + SDK.
 
@@ -896,46 +1033,10 @@ def build_agent_session(config: Config, vad=None):
     """
     config.require_live()
     from livekit.agents import AgentSession
+    from livekit.agents import llm as lk_llm
     from livekit.plugins import cartesia, deepgram, openai, simli
 
-    if config.llm_provider == "groq":
-        # Groq OpenAI-compatible endpoint; chosen for low TTFT (latency
-        # gate). OpenRouter remains the fallback via LLM_PROVIDER.
-        llm_kwargs = {"model": config.groq_model,
-                      "api_key": config.groq_api_key,
-                      "base_url": "https://api.groq.com/openai/v1",
-                      "temperature": LLM_TEMPERATURE,
-                      # Reasoning models spend tokens before visible text;
-                      # low effort + headroom avoids empty replies.
-                      "max_completion_tokens": 300,
-                      "extra_body": {"reasoning_effort": "low"}}
-    else:
-        llm_kwargs = {"model": config.llm_model, "api_key": config.llm_api_key,
-                      "temperature": LLM_TEMPERATURE,
-                      "max_completion_tokens": LLM_MAX_COMPLETION_TOKENS}
-    if config.llm_provider != "groq" and config.llm_base_url:
-        llm_kwargs["base_url"] = config.llm_base_url
-        if "openrouter" in config.llm_base_url:
-            # Measured 2026-12-27 from Hyderabad VM: default routing TTFT
-            # 629-1103ms, sort=latency 566-614ms. Latency gate needs it.
-            llm_kwargs["extra_body"] = {"provider": {"sort": "latency"}}
-    llm = openai.LLM(**llm_kwargs)
-    if config.llm_provider == "groq" and config.llm_api_key:
-        # Groq free tier hit its 100 requests/day cap mid-session
-        # 2026-12-27 and the session died. Fall back to OpenRouter
-        # automatically instead of dropping the meeting.
-        from livekit.agents import llm as lk_llm
-        fallback_kwargs = {"model": config.llm_model,
-                           "api_key": config.llm_api_key,
-                           "temperature": LLM_TEMPERATURE,
-                           "max_completion_tokens": LLM_MAX_COMPLETION_TOKENS}
-        if config.llm_base_url:
-            fallback_kwargs["base_url"] = config.llm_base_url
-            if "openrouter" in config.llm_base_url:
-                fallback_kwargs["extra_body"] = {"provider": {"sort": "latency"}}
-        llm = lk_llm.FallbackAdapter(
-            [llm, openai.LLM(**fallback_kwargs)],
-            attempt_timeout=4.0, max_retry_per_llm=0)
+    llm = _build_llm(config, openai, lk_llm)
     session = AgentSession(
         vad=vad if vad is not None else load_vad(),
         turn_handling={

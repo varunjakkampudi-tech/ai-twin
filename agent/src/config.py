@@ -48,6 +48,19 @@ def _int(env, name, default):
     return value
 
 
+_PRODUCTION_ENVS = ("production", "prod")
+
+
+def is_production_env(*values) -> bool:
+    """True when any APP_ENV/TWIN_ENV value names production.
+
+    Fail closed: if either variable says production the deployment is
+    production, even if the other says something else.
+    """
+    return any(str(v or "").strip().lower() in _PRODUCTION_ENVS
+               for v in values)
+
+
 @dataclass(frozen=True)
 class Config:
     livekit_url: str = ""
@@ -102,13 +115,22 @@ class Config:
     # is also accepted by the handler.
     operator_identities: tuple = ()
     agency_template: str = ""          # web | ads | branding | support
+    # Deployment environment (APP_ENV / TWIN_ENV). "production" (or
+    # "prod") hard-requires consent: CONSENT_REQUIRED=false is a
+    # local/dry-run escape hatch and is rejected in production.
+    app_env: str = ""
 
     @classmethod
     def from_env(cls, env=None) -> "Config":
         env = os.environ if env is None else env
         get = lambda n, d="": (env.get(n) or d).strip()
         langs = tuple(x.strip().lower() for x in get("TWIN_LANGUAGES", "en,te,hi").split(",") if x.strip())
+        # APP_ENV and TWIN_ENV are aliases; production in either wins.
+        app_env = "production" if is_production_env(
+            get("APP_ENV"), get("TWIN_ENV")) else (
+                get("APP_ENV") or get("TWIN_ENV")).lower()
         cfg = cls(
+            app_env=app_env,
             livekit_url=get("LIVEKIT_URL"),
             livekit_api_key=get("LIVEKIT_API_KEY"),
             livekit_api_secret=get("LIVEKIT_API_SECRET"),
@@ -151,6 +173,11 @@ class Config:
                 x.strip() for x in get("OPERATOR_IDENTITIES").split(",")
                 if x.strip()),
         )
+        if cfg.is_production and not cfg.consent_required:
+            raise ConfigError(
+                "CONSENT_REQUIRED=false is not allowed in production "
+                "(APP_ENV/TWIN_ENV=production); consent is mandatory "
+                "for live meetings")
         if not cfg.display_name or len(cfg.display_name) > 80 \
                 or any(ord(c) < 32 for c in cfg.display_name):
             raise ConfigError(
@@ -200,6 +227,10 @@ class Config:
                     "BACKEND_API_TOKEN")
         return cfg
 
+    @property
+    def is_production(self) -> bool:
+        return is_production_env(self.app_env)
+
     def missing_for_live(self) -> list:
         """Env names still needed before a real (paid) session can start.
 
@@ -232,6 +263,13 @@ class Config:
         return [name for name, value in required.items() if not value]
 
     def require_live(self) -> None:
+        # Direct Config(...) construction bypasses from_env validation;
+        # the production consent invariant still holds live.
+        if self.is_production and not self.consent_required:
+            raise ConfigError(
+                "CONSENT_REQUIRED=false is not allowed in production "
+                "(APP_ENV/TWIN_ENV=production); consent is mandatory "
+                "for live meetings")
         if self.notes_encryption_key:
             from .notes import NotesError, load_encryption_key
             try:

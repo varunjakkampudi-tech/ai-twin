@@ -207,6 +207,47 @@ def chunk_text_bytes(text: str, max_bytes: int = NOTE_CHUNK_BYTES,
     return chunks or [""]
 
 
+def session_ack_states(session) -> dict:
+    """Separate ack states for a backend session record.
+
+    Consent-revocation ack and control (takeover/resume/emergency
+    stop) ack are different obligations and must never be conflated:
+    a paused session awaiting a takeover ack is NOT a consent
+    revocation, and treating it as one killed the meeting instead of
+    suppressing audio (audit P0/P1). Newer backends expose
+    ``consent_ack_required`` / ``control_ack_required`` separately;
+    the legacy shared ``agent_ack_required`` flag is ambiguous, so it
+    only counts as a consent ack when corroborated by revocation
+    evidence (``consent_revoked_at`` / termination reason), and as a
+    control ack when a control action/status is present.
+    """
+    session = session if isinstance(session, dict) else {}
+    status = str(session.get("status") or "")
+    consent = bool(session.get("consent_ack_required")
+                   or session.get("revocation_ack_required"))
+    control = bool(session.get("control_ack_required")
+                   or session.get("takeover_ack_required"))
+    explicit = any(key in session for key in (
+        "consent_ack_required", "revocation_ack_required",
+        "control_ack_required", "takeover_ack_required"))
+    if session.get("agent_ack_required") and not explicit:
+        revoked = bool(session.get("consent_revoked_at")) or \
+            str(session.get("termination_reason") or "") == \
+            "consent_revoked"
+        if revoked:
+            consent = True
+        elif session.get("control_action") or status in (
+                "paused", "active", "terminated"):
+            control = True
+        else:
+            # Ambiguous legacy flag with no corroboration: surface it
+            # as control (ack it, keep polling consent evidence)
+            # rather than fabricating a revocation.
+            control = True
+    return {"consent_ack_required": consent,
+            "control_ack_required": control}
+
+
 def _parse_expiry(value):
     """Aware datetime for an ISO expiry, None if absent/unparseable."""
     if value in (None, ""):
@@ -248,6 +289,13 @@ class BackendSyncClient:
         self._clock = clock or time.monotonic
         self.consent_cache_ttl_s = max(0.0, float(consent_cache_ttl_s))
         self._consent_cache = None  # (monotonic, subjects, session)
+        # Separate ack obligations, bound to the backend command id
+        # they acknowledge (newer backends reject ack events without
+        # the exact pending command_id; acking control never clears
+        # revocation and vice versa).
+        self._pending_control_command_id = ""
+        self._pending_revocation_command_id = ""
+        self._ack_contract_seen = False
         self._unsigned_warned = False
         self._lock = threading.Lock()
         self._opener = opener or _default_opener
@@ -318,6 +366,65 @@ class BackendSyncClient:
     def signed(self) -> bool:
         return bool(self._agent_secret)
 
+    @property
+    def pending_control_command_id(self) -> str:
+        return self._pending_control_command_id
+
+    @property
+    def pending_revocation_command_id(self) -> str:
+        return self._pending_revocation_command_id
+
+    def note_session_ack_state(self, session) -> None:
+        """Record pending ack command ids from a session record."""
+        if not isinstance(session, dict):
+            return
+        if "pending_control_command_id" in session \
+                or "pending_revocation_command_id" in session:
+            self._ack_contract_seen = True
+            self._pending_control_command_id = str(
+                session.get("pending_control_command_id") or "")
+            self._pending_revocation_command_id = str(
+                session.get("pending_revocation_command_id") or "")
+
+    def _refresh_ack_state(self) -> None:
+        """Best-effort session fetch to learn pending command ids."""
+        if not self.authoritative or not self.session_id:
+            return
+        status, body = self._request(
+            "GET",
+            f"sessions/{urllib.parse.quote(self.session_id, safe='')}",
+            None, "ack_state_poll")
+        if status is not None and 200 <= status < 300 \
+                and isinstance(body, dict):
+            self.note_session_ack_state(body)
+
+    def _resolve_ack_command(self, category, command_id=""):
+        """Command id to ack, "" for legacy, None when none owed.
+
+        Newer backends reject ack events without the exact pending
+        command_id, so an ack with no pending command is a no-op
+        (nothing owed), never a doomed POST. Legacy backends (no ack
+        contract in the session record) keep the old unbound ack.
+        """
+        command_id = str(command_id or "").strip()
+        if command_id:
+            return command_id
+        pending = self._pending_control_command_id \
+            if category == "control" \
+            else self._pending_revocation_command_id
+        if pending:
+            return pending
+        if not self._ack_contract_seen:
+            self._refresh_ack_state()
+            pending = self._pending_control_command_id \
+                if category == "control" \
+                else self._pending_revocation_command_id
+            if pending:
+                return pending
+            if not self._ack_contract_seen:
+                return ""  # legacy backend: unbound ack
+        return None  # contract seen, nothing pending: not owed
+
     def __repr__(self):  # never include token/secret
         return (f"BackendSyncClient(configured={self.configured}, "
                 f"signed={self.signed}, "
@@ -340,6 +447,10 @@ class BackendSyncClient:
                         self.session_source or "unknown")
                 self.session_id = sid
                 self._consent_cache = None
+                # Ack obligations belong to the previous session.
+                self._pending_control_command_id = ""
+                self._pending_revocation_command_id = ""
+                self._ack_contract_seen = False
             self.session_source = source
         return True
 
@@ -426,9 +537,21 @@ class BackendSyncClient:
                 f"sessions/{urllib.parse.quote(self.session_id, safe='')}",
                 "consent_session_poll")
             status = str(session.get("status") or "")
+            # Separate ack states: only a CONSENT ack obligation (or
+            # terminal/revoked evidence) fails consent. A control ack
+            # (takeover/resume) leaves consent active; the runtime
+            # suppresses/resumes audio and acks via takeover_ack.
+            self.note_session_ack_state(session)
+            ack_states = session_ack_states(session)
+            session["consent_ack_required"] = \
+                ack_states["consent_ack_required"]
+            session["control_ack_required"] = \
+                ack_states["control_ack_required"]
             if status in _TERMINAL_SESSION_STATUSES \
-                    or session.get("agent_ack_required") \
-                    or session.get("consent_revoked_at"):
+                    or ack_states["consent_ack_required"] \
+                    or session.get("consent_revoked_at") \
+                    or str(session.get("termination_reason") or "") \
+                    == "consent_revoked":
                 raise ConsentError(
                     "Backend consent revoked / session "
                     f"{status or 'terminated'}; consent no longer "
@@ -507,8 +630,16 @@ class BackendSyncClient:
         for index, event in enumerate(events):
             if not isinstance(event, dict):
                 continue
-            if event.get("type") == "consent_revoked":
+            if event.get("type") in ("consent_revoked",
+                                     "consent_expired"):
                 revoked_at = index
+                payload = event.get("payload") \
+                    if isinstance(event.get("payload"), dict) else {}
+                command_id = str(event.get("command_id")
+                                 or payload.get("command_id") or "")
+                if command_id:
+                    self._ack_contract_seen = True
+                    self._pending_revocation_command_id = command_id
             elif event.get("type") == CONSENT_REVOKED_ACK_EVENT:
                 acked_at = index
         if revoked_at > acked_at:
@@ -592,23 +723,61 @@ class BackendSyncClient:
             DISCLOSURE_EVENT_TYPE, payload,
             idempotency_key=f"disclosure-{self.session_id}")
 
-    def consent_revoked_ack(self, payload=None) -> bool:
-        """Acknowledge consent revocation + audio suppression."""
+    def consent_revoked_ack(self, payload=None,
+                            command_id="") -> bool:
+        """Acknowledge consent revocation + audio suppression.
+
+        Bound to the pending revocation command_id when the backend
+        issues one; with no revocation command pending on a
+        command-bound backend there is nothing owed (True, no POST).
+        Never touches the control ack obligation.
+        """
         body = {"audio_suppressed": True, "state": "stopped"}
         body.update(payload or {})
-        return self.post_event(
+        resolved = self._resolve_ack_command(
+            "revocation", command_id or body.get("command_id"))
+        if resolved is None:
+            return True
+        if resolved:
+            body["command_id"] = resolved
+        ok = self.post_event(
             CONSENT_REVOKED_ACK_EVENT, body,
-            idempotency_key=f"consent-revocation-ack-{self.session_id}")
+            idempotency_key="consent-revocation-ack-"
+            f"{self.session_id}-{resolved or 'legacy'}")
+        if ok and resolved \
+                and self._pending_revocation_command_id == resolved:
+            self._pending_revocation_command_id = ""
+        return ok
 
     def takeover_ack(self, active: bool, source="operator",
-                     payload=None) -> bool:
-        """Acknowledge external audio control (takeover / resume)."""
+                     payload=None, command_id="") -> bool:
+        """Acknowledge external audio control (takeover / resume).
+
+        Bound to the pending control command_id when the backend
+        issues one; an operator room-data takeover with no backend
+        command pending owes no backend ack (True, no POST - the
+        room ack still happens in src/main.py). Never touches the
+        revocation ack obligation.
+        """
         body = {"takeover": bool(active),
                 "state": "takeover" if active else "resumed",
                 "audio_suppressed": bool(active),
                 "source": str(source)}
         body.update(payload or {})
-        return self.post_event(TAKEOVER_ACK_EVENT, body)
+        resolved = self._resolve_ack_command(
+            "control", command_id or body.get("command_id"))
+        if resolved is None:
+            return True
+        if resolved:
+            body["command_id"] = resolved
+        ok = self.post_event(
+            TAKEOVER_ACK_EVENT, body,
+            idempotency_key=f"takeover-ack-{self.session_id}-"
+            f"{resolved}" if resolved else None)
+        if ok and resolved \
+                and self._pending_control_command_id == resolved:
+            self._pending_control_command_id = ""
+        return ok
 
     # -- notes ---------------------------------------------------------------
     def post_note(self, note, title=None) -> bool:
@@ -750,6 +919,26 @@ class BackendSyncClient:
             return 0
         remaining = []
         for entry in entries:
+            # Ack events queued before the pending command_id was
+            # known get bound at replay time; an ack no longer owed
+            # on a command-bound backend is dropped, not replayed
+            # into a certain 400.
+            event_type = entry.get("event_type") or ""
+            if event_type in (TAKEOVER_ACK_EVENT,
+                              CONSENT_REVOKED_ACK_EVENT) \
+                    and (entry.get("session_id") or "") \
+                    in ("", self.session_id):
+                payload = entry["body"].get("payload")
+                if isinstance(payload, dict) \
+                        and not payload.get("command_id"):
+                    category = "control" \
+                        if event_type == TAKEOVER_ACK_EVENT \
+                        else "revocation"
+                    resolved = self._resolve_ack_command(category)
+                    if resolved is None:
+                        continue
+                    if resolved:
+                        payload["command_id"] = resolved
             delivered = self._attempt(
                 entry["resource"], entry["body"],
                 entry.get("label") or "outbox",

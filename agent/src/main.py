@@ -27,6 +27,7 @@ from .pipeline import (TwinRuntime, attach_latency_metrics,
                        build_agent_session,
                        consent_subject_from_participants, load_vad,
                        make_agent_class)
+from .provider_resilience import retry_with_reconnect
 
 log = logging.getLogger("ai-twin-agent")
 
@@ -241,6 +242,14 @@ async def _stop_for_consent(runtime, session, room,
         except Exception:
             log.warning("Backend consent-revocation ack failed",
                         exc_info=True)
+    # Separate obligation: an emergency-stop control command pending
+    # on the same terminated session gets its own control ack.
+    control_ack = getattr(runtime, "ack_pending_control", None)
+    if callable(control_ack):
+        try:
+            await asyncio.to_thread(control_ack)
+        except Exception:
+            log.warning("Backend control ack failed", exc_info=True)
 
 
 def is_authorised_operator(packet, operator_identities=()) -> bool:
@@ -327,7 +336,10 @@ def register_takeover_handler(room, runtime, session) -> bool:
 async def run_session(session, avatar, ctx, runtime, agent,
                       reserved_minutes: float,
                       consent_poll_interval_s: float
-                      = CONSENT_POLL_INTERVAL_S) -> None:
+                      = CONSENT_POLL_INTERVAL_S,
+                      avatar_start_attempts: int = 3,
+                      provider_retry_base_delay_s: float = 0.25,
+                      provider_retry_sleeper=None) -> None:
     """Start avatar + session and stay alive until the session ends.
 
     AgentSession.start() returns as soon as the session is running; it
@@ -430,8 +442,13 @@ async def run_session(session, avatar, ctx, runtime, agent,
             consume = getattr(runtime,
                               "consume_external_takeover_ack", None)
             if callable(consume):
-                ack = consume()
-                if ack:
+                # Drain every queued ack (pause+resume within one
+                # interval publishes both, in order); consent ack
+                # state is separate and handled on the stop path.
+                while True:
+                    ack = consume()
+                    if not ack:
+                        break
                     if ack.get("audio_suppressed"):
                         await _interrupt_session(session)
                     await _publish_room_ack(
@@ -481,8 +498,17 @@ async def run_session(session, avatar, ctx, runtime, agent,
     watchdog_task = asyncio.create_task(watchdog())
     consent_task = asyncio.create_task(consent_watchdog())
     try:
-        # Order matters (LiveKit Simli guide): avatar first, then session.
-        await avatar.start(session, room=ctx.room)
+        # Order matters (LiveKit Simli guide): avatar first, then
+        # session. Avatar (Simli) start reconnects on transient /
+        # timeout failures only; quota/rejection fail fast so no
+        # credits burn. session.start is never retried (partial
+        # start state is not safely replayable).
+        await retry_with_reconnect(
+            lambda: avatar.start(session, room=ctx.room),
+            label="avatar provider start",
+            max_attempts=avatar_start_attempts,
+            base_delay_s=provider_retry_base_delay_s,
+            sleeper=provider_retry_sleeper)
         await session.start(agent=agent, room=ctx.room)
         await closed.wait()
     finally:

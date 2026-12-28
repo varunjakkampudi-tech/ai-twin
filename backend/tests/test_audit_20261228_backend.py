@@ -210,9 +210,12 @@ class ConsentRevocationTests(Audit20261228Case):
                                f"/v1/consents/{consent['id']}")
         self.assertEqual(status, 200, revoked)
         self.assertTrue(revoked["agent_ack_required"])
-        self.assertEqual(revoked["affected_sessions"], [{
-            "session_id": sid, "previous_status": "active",
-            "status": "terminated"}])
+        self.assertEqual(len(revoked["affected_sessions"]), 1)
+        affected = revoked["affected_sessions"][0]
+        self.assertEqual(affected["session_id"], sid)
+        self.assertEqual(affected["previous_status"], "active")
+        self.assertEqual(affected["status"], "terminated")
+        self.assertTrue(affected["command_id"])
         record = self.get_session(sid)
         self.assertEqual(record["status"], "terminated")
         self.assertEqual(record["termination_reason"], "consent_revoked")
@@ -234,7 +237,9 @@ class ConsentRevocationTests(Audit20261228Case):
         self.assertTrue(self.get_session(sid)["agent_ack_required"])
         status, ack = call(self.app, "POST", f"/v1/sessions/{sid}/events",
                            token=AGENT_TOKEN,
-                           payload={"type": "consent_revocation_ack"})
+                           payload={"type": "consent_revocation_ack",
+                                    "command_id": revoked_events[0]
+                                    ["payload"]["command_id"]})
         self.assertEqual(status, 201, ack)
         self.assertTrue(ack["acknowledged"])
         self.assertFalse(ack["agent_ack_required"])
