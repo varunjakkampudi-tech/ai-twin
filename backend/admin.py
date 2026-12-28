@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS ticket_messages(
   created_at REAL);
 CREATE TABLE IF NOT EXISTS orders(
   id TEXT PRIMARY KEY, workspace_id TEXT, user_id TEXT DEFAULT '',
-  plan TEXT, amount_inr INTEGER, status TEXT DEFAULT 'paid',
+  plan TEXT, amount_inr REAL, status TEXT DEFAULT 'paid',
   provider TEXT DEFAULT '', provider_ref TEXT DEFAULT '',
   invoice_no TEXT UNIQUE, created_at REAL,
   idempotency_key TEXT UNIQUE);
@@ -138,6 +138,10 @@ class AdminConsole:
         self.started_at = started_at or time.time()
         with self.lock:
             self.db.executescript(DDL)
+            if getattr(self.db, "engine", "sqlite") == "postgres":
+                col = self._one("SELECT data_type FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='orders' AND column_name='amount_inr'")
+                if col and col["data_type"] == "integer":
+                    self.db.execute("ALTER TABLE orders ALTER COLUMN amount_inr TYPE DOUBLE PRECISION")
             cols=self._columns("orders")
             if "idempotency_key" not in cols:
                 self.db.execute("ALTER TABLE orders ADD COLUMN idempotency_key TEXT")
@@ -161,6 +165,22 @@ class AdminConsole:
         with self.lock:
             row = self.db.execute(sql, args).fetchone()
             return dict(row) if row else None
+
+    def _net_revenue(self, orders):
+        # Ex-GST rupees, excluding refund-event mirror rows and retaining
+        # the remaining paid value of a partially refunded purchase.
+        refund_keys = {r["idempotency_key"] for r in self._all(
+            "SELECT idempotency_key FROM billing_events WHERE LOWER(event) LIKE '%refund%'")}
+        refunds = {r["order_id"]: int(r["amount"] or 0) for r in self._all(
+            "SELECT order_id,SUM(amount_paise) amount FROM refund_requests WHERE status='processed' GROUP BY order_id")}
+        gross_paise = 0
+        for order in orders:
+            if (order["status"] not in ("paid", "partially_refunded", "refunded")
+                    or order["idempotency_key"] in refund_keys):
+                continue
+            collected = round(float(order["amount_inr"]) * 118)
+            gross_paise += max(0, collected - refunds.get(order["id"], 0)) if order["status"] != "refunded" else 0
+        return round(gross_paise / 118, 2)
 
     def is_admin(self, user):
         return bool(user) and str(user.get("email", "")).lower() \
@@ -315,9 +335,7 @@ class AdminConsole:
                 counts[label] = (self._one(query) or {}).get("c", 0)
             except Exception:
                 counts[label] = 0
-        revenue = (self._one(
-            "SELECT COALESCE(SUM(amount_inr),0) s FROM orders "
-            "WHERE status='paid'") or {}).get("s", 0)
+        revenue = self._net_revenue(self._all("SELECT * FROM orders"))
         return 200, {"health": health, "metrics_24h": self.metrics(24),
                      "counts": counts, "revenue_inr": revenue,
                      "admin_email": user.get("email")}
@@ -416,7 +434,7 @@ class AdminConsole:
             try:
                 self.db.execute(
                     "INSERT INTO orders VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (oid, workspace_id, user_id, plan, int(amount_inr), status,
+                    (oid, workspace_id, user_id, plan, round(float(amount_inr), 2), status,
                      provider, str(provider_ref)[:120], invoice_no, time.time(), idempotency_key))
                 if commit: self.db.commit()
             except Exception:
@@ -438,8 +456,7 @@ class AdminConsole:
         for r in rows:
             r["date"] = _day(r["created_at"])
         return 200, {"orders": rows,
-                     "revenue_inr": sum(r["amount_inr"] for r in rows
-                                         if r["status"] == "paid")}
+                     "revenue_inr": self._net_revenue(rows)}
 
     def invoice(self, user, order_id):
         order = self._one("SELECT * FROM orders WHERE id=? OR invoice_no=?",
@@ -581,10 +598,8 @@ class AdminConsole:
             "paid_orders": count("SELECT COUNT(*) c FROM orders "
                                  "WHERE status='paid' AND created_at>=?",
                                  (since,)),
-            "revenue_inr": (self._one(
-                "SELECT COALESCE(SUM(amount_inr),0) s FROM orders "
-                "WHERE status='paid' AND created_at>=?", (since,))
-                or {}).get("s", 0),
+            "revenue_inr": self._net_revenue(self._all(
+                "SELECT * FROM orders WHERE created_at>=?", (since,))),
             "usage_minutes": (self._one(
                 "SELECT COALESCE(SUM(minutes),0) s FROM usage_events "
                 "WHERE created_at>=?", (since,)) or {}).get("s", 0),
@@ -648,8 +663,16 @@ class AdminConsole:
         by_key={o.get("idempotency_key"):o for o in orders if o.get("idempotency_key")}
         missing=[e["idempotency_key"] for e in events if e["idempotency_key"] not in by_key]
         orphan=[o["id"] for o in orders if o.get("idempotency_key") and o["idempotency_key"] not in {e["idempotency_key"] for e in events}]
-        paid_events=sum(e["amount_inr"] or 0 for e in events if "captured" in e["event"] or "paid" in e["event"] or "completed" in e["event"])
-        paid_orders=sum(o["amount_inr"] or 0 for o in orders if o["status"]=="paid")
+        success_events = {"payment.captured", "order.paid", "subscription.activated",
+                          "subscription.charged", "checkout.session.completed", "invoice.paid",
+                          "invoice.payment_succeeded", "payment_intent.succeeded",
+                          "checkout.session.async_payment_succeeded"}
+        paid = [e for e in events if str(e["event"]).lower() in success_events]
+        # A sale is still a historical sale after a partial/full refund.
+        # Refund event mirror rows are not purchases: match only sale keys.
+        paid_events = sum(round(float(e["amount_inr"] or 0) * 100) for e in paid) / 100
+        paid_orders = sum(round(float(by_key[e["idempotency_key"]]["amount_inr"] or 0) * 100)
+                          for e in paid if e["idempotency_key"] in by_key) / 100
         try:
             refunds=self._all("SELECT * FROM refund_requests ORDER BY created_at")
         except Exception:
@@ -662,6 +685,7 @@ class AdminConsole:
           "refund_failed":refund_failed,"refund_orphan":refund_orphan,
           "missing_orders":missing,"orphan_orders":orphan,
           "paid_events_inr":paid_events,"paid_orders_inr":paid_orders,
+          "net_collected_paise":round(paid_orders * 118) - refund_processed,
           "balanced": not missing and not orphan and not refund_orphan and paid_events==paid_orders}
 
     def retention_purge(self, user, days=90):
