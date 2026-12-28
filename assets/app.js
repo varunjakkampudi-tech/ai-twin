@@ -2292,25 +2292,116 @@ function viewAccount() {
   <button class="btn" id="saas-otp" type="button">Send code</button>
   <label for="saas-code">Code <input id="saas-code" inputmode="numeric" autocomplete="one-time-code"></label>
   <button class="btn" id="saas-verify" type="button">Verify &amp; sign in</button>
-  <div id="saas-status" role="status"></div>
-  <h2>Workspace</h2><div id="saas-workspaces"></div>
-  <h2>Privacy</h2><p>Training opt-out on by default. Export or delete your account anytime in Settings.</p></section>`;
+  <button class="btn ghost" id="saas-logout" type="button">Sign out</button>
+  <div id="saas-status" role="status" aria-live="polite"></div>
+  <h2>Your workspaces</h2>
+  <div id="saas-workspaces"><p class="mut">Sign in, then your workspaces, members, usage and billing appear here.</p></div>
+  <label for="ws-name">New workspace name <input id="ws-name" type="text"></label>
+  <button class="btn ghost" id="ws-create" type="button">Create workspace</button>
+  <h2>Privacy</h2><p>Training opt-out on by default.</p>
+  <div class="actions"><button class="btn ghost" id="acct-export" type="button">Export my data</button>
+  <button class="btn danger" id="acct-delete" type="button">Delete my account</button></div>
+  </section>`;
 }
 function bindAccount() {
-  const api = async (path, body) => backendFetch('/v1/saas' + path,
-    {method: 'POST', body: body || {}, allowAnonymous: true,
-     tokenOverride: sessionStorage.getItem('saas_token') || ''});
   const status = (t) => { const el = document.querySelector('#saas-status'); if (el) el.textContent = t; };
+  const loadWorkspaces = async () => {
+    const box = document.querySelector('#saas-workspaces');
+    if (!sessionStorage.getItem('saas_token')) return;
+    try {
+      const out = await saasApi('/workspaces');
+      const list = out.workspaces || [];
+      if (!list.length) { box.innerHTML = '<p class="mut">No workspaces yet.</p>'; return; }
+      box.innerHTML = list.map((w) => `<article class="item" data-ws="${esc(w.id)}">
+        <div class="item-head"><h3>${esc(w.name || 'Workspace')}</h3>
+        <span class="pill gold">${esc(w.plan || 'trial')}</span></div>
+        <p>Your role: ${esc(w.role || 'member')} · Workspace ID: ${esc(w.id)}</p>
+        <div class="ws-detail" aria-live="polite"></div>
+        <div class="actions">
+        <button class="btn small ghost" data-act="members" type="button">Members</button>
+        <button class="btn small ghost" data-act="usage" type="button">Usage</button>
+        <button class="btn small ghost" data-act="checkout" data-plan="starter" type="button">Upgrade Starter</button>
+        <button class="btn small ghost" data-act="checkout" data-plan="pro" type="button">Upgrade Pro</button></div>
+        <label>Invite by email <input type="email" class="ws-invite-email" autocomplete="email"></label>
+        <button class="btn small" data-act="invite" type="button">Send invite</button>
+        </article>`).join('');
+      box.querySelectorAll('[data-act]').forEach((btn) => btn.addEventListener('click', async () => {
+        const card = btn.closest('[data-ws]');
+        const wid = card.getAttribute('data-ws');
+        const detail = card.querySelector('.ws-detail');
+        try {
+          if (btn.dataset.act === 'members') {
+            const m = await saasApi(`/workspaces/${wid}/members`);
+            detail.innerHTML = '<ul>' + (m.members || []).map((x) =>
+              `<li>${esc(x.email)} — ${esc(x.role)}</li>`).join('') + '</ul>';
+          } else if (btn.dataset.act === 'usage') {
+            const u = await saasApi(`/workspaces/${wid}/usage`);
+            detail.innerHTML = `<p>${esc(String(u.used_minutes))} of ${esc(String(u.included_minutes))} minutes used · ${esc(String(u.remaining_minutes))} remaining this period.</p>`;
+          } else if (btn.dataset.act === 'invite') {
+            const email = card.querySelector('.ws-invite-email').value;
+            const r = await saasApi(`/workspaces/${wid}/invites`,
+              {method: 'POST', body: {email, role: 'member'}});
+            detail.innerHTML = `<p>Invite ${r.email_sent ? 'emailed' : 'created'} for ${esc(email)}.</p>`;
+          } else if (btn.dataset.act === 'checkout') {
+            const r = await saasApi(`/workspaces/${wid}/checkout`,
+              {method: 'POST', body: {plan: btn.dataset.plan, provider: 'razorpay'}});
+            detail.innerHTML = r.checkout_url
+              ? `<p><a class="btn small" href="${esc(r.checkout_url)}">Continue to secure checkout</a></p>`
+              : `<p>Checkout created (order ${esc(r.order_id || '')}). Complete payment in the provider window.</p>`;
+          }
+        } catch (err) { detail.innerHTML = `<p>${esc(err.message)}</p>`; }
+      }));
+    } catch (err) { box.innerHTML = `<p>${esc(err.message)}</p>`; }
+  };
   document.querySelector('#saas-otp')?.addEventListener('click', async () => {
-    let out; try { out = await api('/auth/otp', {email: document.querySelector('#saas-email').value});
-    status(out.ok ? 'Code sent if email delivery is configured.' : (out.error || 'Failed')); } catch (err) { status(err.message); }
+    try {
+      const out = await saasApi('/auth/otp', {method: 'POST',
+        body: {email: document.querySelector('#saas-email').value}});
+      status(out.email_sent ? 'Code sent to your email.' : 'Code requested — email delivery is not configured yet.');
+    } catch (err) { status(err.message); }
   });
   document.querySelector('#saas-verify')?.addEventListener('click', async () => {
-    let out; try { out = await api('/auth/verify', {email: document.querySelector('#saas-email').value,
-      code: document.querySelector('#saas-code').value});
-    if (out.token) { sessionStorage.setItem('saas_token', out.token); status('Signed in.'); }
-    else status(out.error || 'Failed'); } catch (err) { status(err.message); }
+    try {
+      const out = await saasApi('/auth/verify', {method: 'POST', body: {
+        email: document.querySelector('#saas-email').value,
+        code: document.querySelector('#saas-code').value}});
+      if (out.token) {
+        sessionStorage.setItem('saas_token', out.token);
+        status('Signed in.');
+        loadWorkspaces();
+      } else status(out.error || 'Failed');
+    } catch (err) { status(err.message); }
   });
+  document.querySelector('#saas-logout')?.addEventListener('click', async () => {
+    try { await saasApi('/auth/logout', {method: 'POST', body: {}}); } catch { /* clear anyway */ }
+    sessionStorage.removeItem('saas_token');
+    status('Signed out.');
+    document.querySelector('#saas-workspaces').innerHTML = '<p class="mut">Signed out.</p>';
+  });
+  document.querySelector('#ws-create')?.addEventListener('click', async () => {
+    try {
+      await saasApi('/workspaces', {method: 'POST',
+        body: {name: document.querySelector('#ws-name').value || 'Workspace'}});
+      status('Workspace created.');
+      loadWorkspaces();
+    } catch (err) { status(err.message); }
+  });
+  document.querySelector('#acct-export')?.addEventListener('click', async () => {
+    try {
+      const data = await saasApi('/export');
+      download('ai-twin-account-export.json', JSON.stringify(data, null, 2), 'application/json');
+      status('Export downloaded.');
+    } catch (err) { status(err.message); }
+  });
+  document.querySelector('#acct-delete')?.addEventListener('click', async () => {
+    if (!confirm('Delete your account and workspace data? This cannot be undone.')) return;
+    try {
+      await saasApi('/account', {method: 'DELETE'});
+      sessionStorage.removeItem('saas_token');
+      status('Account deleted.');
+    } catch (err) { status(err.message); }
+  });
+  loadWorkspaces();
 }
 
 
@@ -2354,7 +2445,8 @@ function viewAdmin() {
   <div class="actions"><button class="btn" id="admin-load" type="button">Load health &amp; metrics</button>
   <button class="btn ghost" id="admin-logs" type="button">Download logs (CSV)</button>
   <button class="btn ghost" id="admin-analytics" type="button">Analytics</button></div>
-  <div id="admin-status" role="status" aria-live="polite"></div><div id="admin-out"></div>
+  <div id="admin-status" role="status" aria-live="polite"></div>
+  <div id="admin-out"></div>
   <h2>Find a client / user fast</h2>
   <label for="admin-q">User ID, client ID, workspace ID or email
   <input id="admin-q" type="search" autocomplete="off"></label>
@@ -2365,27 +2457,85 @@ function viewAdmin() {
   <button class="btn ghost" id="admin-orders" type="button">Load orders</button>
   <h2>Support tickets</h2>
   <button class="btn ghost" id="admin-tickets" type="button">Load tickets</button>
-  <pre id="admin-json" aria-label="Admin results"></pre></section>`;
+  </section>`;
+}
+function adminCards(pairs) {
+  return '<div class="grid four">' + pairs.map(([label, value]) =>
+    `<article class="card stat-card"><small>${esc(label)}</small><div class="big">${esc(String(value))}</div></article>`).join('') + '</div>';
+}
+function adminList(title, items, renderItem) {
+  if (!items || !items.length) return `<h3>${esc(title)}</h3><p class="mut">None.</p>`;
+  return `<h3>${esc(title)} (${items.length})</h3><div class="item-list">` +
+    items.map(renderItem).join('') + '</div>';
+}
+function renderAdminOverview(data) {
+  const m = data.metrics_24h || {};
+  const c = data.counts || {};
+  const rate = m.data_status === 'no_data' ? 'No data yet'
+    : `${m.error_rate_pct}%`;
+  const success = m.data_status === 'no_data' ? 'No data yet'
+    : `${m.success_rate_pct}%`;
+  return adminCards([
+    ['Health', (data.health || {}).status || 'unknown'],
+    ['Requests (24h)', m.requests_total ?? 0],
+    ['Error rate', rate], ['Success rate', success],
+    ['Users', c.users ?? 0], ['Workspaces', c.workspaces ?? 0],
+    ['Orders', c.orders ?? 0], ['Open errors', m.open_errors ?? 0],
+    ['Open tickets', m.open_tickets ?? 0],
+    ['Sign-in failures', (m.signin || {}).failed ?? 0],
+    ['Latency p95', `${(m.latency_ms || {}).p95 ?? 0} ms`],
+  ]);
+}
+function renderAdminErrors(data) {
+  return adminList('Open errors', data.errors, (e) =>
+    `<article class="item"><div class="item-head"><h3>${esc(e.kind || 'error')}</h3><span class="pill bad">${esc(String(e.status || ''))}</span></div><p>${esc(e.message || '')}</p><p class="small-text">${esc(e.route || '')} · ${esc(e.date || '')} · seen ${esc(String(e.occurrences || 1))}× · user ${esc(e.user_id || '—')} · workspace ${esc(e.workspace_id || '—')}</p></article>`);
+}
+function renderAdminOrders(data) {
+  return adminList('Orders', data.orders, (o) =>
+    `<article class="item"><div class="item-head"><h3>${esc(o.invoice_no || o.id)}</h3><span class="pill ${o.status === 'paid' ? 'ok' : 'bad'}">${esc(o.status)}</span></div><p>${esc(o.plan)} plan · workspace ${esc(o.workspace_id)} · ${esc(o.date || '')}</p></article>`);
+}
+function renderAdminTickets(data) {
+  return adminList('Support tickets', data.tickets, (t) =>
+    `<article class="item"><div class="item-head"><h3>${esc(t.subject)}</h3><span class="pill gold">${esc(t.status)}</span></div><p>${esc(t.body || '')}</p><p class="small-text">${esc(t.email || t.user_id || '')} · ${esc(t.priority)} priority · ${esc(t.category || 'general')}</p></article>`);
+}
+function renderAdminLookup(data) {
+  return `<h3>Lookup: ${esc(data.query || '')}</h3>` +
+    adminList('Users', data.users, (u) =>
+      `<article class="item"><h3>${esc(u.email)}</h3><p class="small-text">ID ${esc(u.id)}</p></article>`) +
+    renderAdminErrors({errors: data.errors}) +
+    renderAdminTickets({tickets: data.tickets}) +
+    renderAdminOrders({orders: data.orders});
+}
+function renderAdminAnalytics(data) {
+  return adminCards([
+    ['Signups', data.signups ?? 0], ['Active users', data.active_users ?? 0],
+    ['Workspaces', data.workspaces ?? 0],
+    ['Paid orders', data.paid_orders ?? 0],
+    ['Usage minutes', data.usage_minutes ?? 0],
+  ]) + adminList('Top events', data.top_events, (e) =>
+    `<article class="item"><p>${esc(e.name)} — ${esc(String(e.c))}</p></article>`);
 }
 function bindAdmin() {
-  const out = (obj) => { document.querySelector('#admin-json').textContent =
-    typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2); };
+  const out = (html) => { document.querySelector('#admin-out').innerHTML = html; };
   const status = (t) => { document.querySelector('#admin-status').textContent = t; };
-  const run = async (fn) => { try { out(await fn()); status('Done.'); }
-    catch (err) { status(err.message); } };
+  const run = async (fn, render) => {
+    try { out(render(await fn())); status('Done.'); }
+    catch (err) { status(err.message); }
+  };
   document.querySelector('#admin-load')?.addEventListener('click', () =>
-    run(() => saasApi('/admin/overview')));
+    run(() => saasApi('/admin/overview'), renderAdminOverview));
   document.querySelector('#admin-analytics')?.addEventListener('click', () =>
-    run(() => saasApi('/admin/analytics?days=30')));
+    run(() => saasApi('/admin/analytics?days=30'), renderAdminAnalytics));
   document.querySelector('#admin-errors')?.addEventListener('click', () =>
-    run(() => saasApi('/admin/errors?state=open')));
+    run(() => saasApi('/admin/errors?state=open'), renderAdminErrors));
   document.querySelector('#admin-orders')?.addEventListener('click', () =>
-    run(() => saasApi('/admin/orders')));
+    run(() => saasApi('/admin/orders'), renderAdminOrders));
   document.querySelector('#admin-tickets')?.addEventListener('click', () =>
-    run(() => saasApi('/admin/tickets')));
+    run(() => saasApi('/admin/tickets'), renderAdminTickets));
   document.querySelector('#admin-lookup')?.addEventListener('click', () =>
     run(() => saasApi('/admin/lookup?q=' +
-      encodeURIComponent(document.querySelector('#admin-q').value))));
+      encodeURIComponent(document.querySelector('#admin-q').value)),
+      renderAdminLookup));
   document.querySelector('#admin-logs')?.addEventListener('click', async () => {
     try { const data = await saasApi('/admin/logs?format=csv');
       download(data.filename || 'ai-twin-logs.csv', data.content || '', 'text/csv');
@@ -2406,7 +2556,7 @@ function viewSupport() {
   <button class="btn" id="ticket-create" type="button">Create ticket</button>
   <button class="btn ghost" id="ticket-list" type="button">My tickets</button>
   <div id="ticket-status" role="status" aria-live="polite"></div>
-  <pre id="ticket-out"></pre></section>`;
+  <div id="ticket-out"></div></section>`;
 }
 function bindSupport() {
   const status = (t) => { document.querySelector('#ticket-status').textContent = t; };
@@ -2419,9 +2569,11 @@ function bindSupport() {
       status('Ticket created: ' + out.id); } catch (err) { status(err.message); }
   });
   document.querySelector('#ticket-list')?.addEventListener('click', async () => {
-    try { document.querySelector('#ticket-out').textContent =
-      JSON.stringify(await saasApi('/support/tickets'), null, 2); }
-    catch (err) { status(err.message); }
+    try {
+      const data = await saasApi('/support/tickets');
+      document.querySelector('#ticket-out').innerHTML =
+        renderAdminTickets(data);
+    } catch (err) { status(err.message); }
   });
 }
 function legalView(title, body) {
@@ -2446,8 +2598,8 @@ function viewTerms() { return legalView('Terms of Service', `
   3 months, to the extent permitted by Indian law.</p>`); }
 function viewPrivacy() { return legalView('Privacy Policy', `
   <p>We process account email, workspace data, approved knowledge, meeting
-  notes and usage metering to run the service. Data is encrypted in transit
-  and at rest, tenant-isolated, and never sold. We do not train models on
+  notes and usage metering to run the service. Data is encrypted in transit; meeting records are encrypted at rest
+  and workspace data is tenant-scoped. Data is never sold. We do not train models on
   your content; training opt-out is on by default.</p>
   <p>Under the DPDP Act, 2023 you can access, export, correct and delete
   your data from Account/Settings or via Support. Consent for face/voice
@@ -2550,6 +2702,8 @@ function render() {
     if (active) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   });
+  const adminLink = document.querySelector('#nav-admin');
+  if (adminLink) adminLink.hidden = !sessionStorage.getItem('saas_token');
   const nav = document.querySelector('#nav');
   const menu = document.querySelector('.menu');
   nav.classList.remove('open');
@@ -2588,6 +2742,20 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') closeMenu(true);
 });
 
+/* Central frontend error reporting (H11): when a backend is
+   configured, buffered + new client errors go to the admin error
+   tracker. No backend configured = local buffer only, honestly. */
+window.__aiTwinErrorSink = (entry) => {
+  if (!backendConfig().url) return;
+  backendFetch('/v1/saas/errors', {method: 'POST', allowAnonymous: true,
+    tokenOverride: sessionStorage.getItem('saas_token') || '',
+    body: {kind: entry.kind, message: entry.message, route: entry.route,
+      client_id: entry.client_id || ''}}).catch(() => {});
+};
+if (window.__aiTwinErrors) {
+  window.__aiTwinErrors().slice(-10).forEach((e) =>
+    window.__aiTwinErrorSink(e));
+}
 window.addEventListener('hashchange', render);
 render();
 cookieBanner();

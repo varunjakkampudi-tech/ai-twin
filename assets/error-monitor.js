@@ -1,8 +1,8 @@
-/* Client error/console monitoring (no network, no PII).
+/* Client error/console monitoring (central sink when backend set).
  * Captures window errors, unhandled rejections and console.error/warn
  * into a capped ring buffer in memory + localStorage so support can
- * inspect window.__aiTwinErrors. Nothing is sent anywhere: the studio
- * only talks to the user-configured backend (see validate.py). */
+ * inspect window.__aiTwinErrors. Reports go only to the user-configured backend via
+ * window.__aiTwinErrorSink (set by app.js); otherwise local only. */
 (function () {
   'use strict';
   var KEY = 'ai-twin-error-log-v1';
@@ -13,14 +13,25 @@
     if (Array.isArray(saved)) buffer = saved.slice(-MAX);
   } catch (e) { buffer = []; }
 
+  var clientId = '';
+  try {
+    clientId = localStorage.getItem('ai-twin-client-id') || '';
+    if (!clientId) {
+      clientId = 'c' + Math.random().toString(36).slice(2, 14);
+      localStorage.setItem('ai-twin-client-id', clientId);
+    }
+  } catch (e) { clientId = ''; }
   function record(kind, message) {
     try {
-      buffer.push({
+      var entry = {
         at: new Date().toISOString(),
         kind: kind,
         message: String(message == null ? '' : message).slice(0, 500),
-        route: String(location.hash || '#/').slice(0, 80)
-      });
+        route: String(location.hash || '#/').slice(0, 80),
+        client_id: clientId
+      };
+      buffer.push(entry);
+      if (window.__aiTwinErrorSink) window.__aiTwinErrorSink(entry);
       buffer = buffer.slice(-MAX);
       localStorage.setItem(KEY, JSON.stringify(buffer));
     } catch (e) { /* monitoring must never break the app */ }
