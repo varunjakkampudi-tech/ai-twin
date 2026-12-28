@@ -65,6 +65,11 @@ const store = {
    never in the JSON export, and cleared with all local data. "Connected"
    is claimed only after a successful test in this page load; otherwise
    the studio is honestly a local preview. */
+/* SaaS session token: memory-only closure variable, never a window
+   property and never web storage, so other scripts cannot read it off
+   window/sessionStorage; cleared on sign-out, account delete and
+   clear-all. Residual risk + HttpOnly-cookie future: docs/AUDIT-FINAL-2026-12-28.md. */
+let saasToken = '';
 const BACKEND_URL_KEY = 'twin-backend-url';
 const BACKEND_TOKEN_KEY = 'twin-backend-token';
 const BACKEND_SESSION_KEY = 'twin-backend-session';
@@ -1854,7 +1859,7 @@ function clearAllLocalData() {
   sessionSet(BACKEND_URL_KEY, '');
   sessionSet(BACKEND_TOKEN_KEY, '');
   sessionSet(BACKEND_SESSION_KEY, '');
-  window.__saasToken = '';
+  saasToken = '';
   backendState.connected = false;
   backendState.health = null;
   backendState.metrics = null;
@@ -2206,7 +2211,7 @@ function bindSettings() {
     sessionSet(BACKEND_URL_KEY, '');
     sessionSet(BACKEND_TOKEN_KEY, '');
     sessionSet(BACKEND_SESSION_KEY, '');
-  window.__saasToken = '';
+  saasToken = '';
     backendState.connected = false;
     backendState.health = null;
     backendState.metrics = null;
@@ -2313,7 +2318,7 @@ function bindAccount() {
   const status = (t) => { const el = document.querySelector('#saas-status'); if (el) el.textContent = t; };
   const loadWorkspaces = async () => {
     const box = document.querySelector('#saas-workspaces');
-    if (!(window.__saasToken || '')) return;
+    if (!(saasToken || '')) return;
     try {
       const out = await saasApi('/workspaces');
       const list = out.workspaces || [];
@@ -2372,7 +2377,7 @@ function bindAccount() {
         email: document.querySelector('#saas-email').value,
         code: document.querySelector('#saas-code').value}});
       if (out.token) {
-        window.__saasToken = out.token;
+        saasToken = out.token;
         status('Signed in.');
         loadWorkspaces();
       } else status(out.error || 'Failed');
@@ -2382,7 +2387,7 @@ function bindAccount() {
     let revoked = true;
     try { await saasApi('/auth/logout', {method: 'POST', body: {}}); }
     catch (err) { revoked = false; status(`Sign-out revocation failed (${err.message}). Local token cleared; server session may remain until expiry — retry sign-in/out.`); }
-    window.__saasToken = '';
+    saasToken = '';
     if (revoked) status('Signed out.');
     document.querySelector('#saas-workspaces').innerHTML = '<p class="mut">Signed out.</p>';
   });
@@ -2405,7 +2410,7 @@ function bindAccount() {
     if (!confirm('Delete your account and workspace data? This cannot be undone.')) return;
     try {
       await saasApi('/account', {method: 'DELETE'});
-      window.__saasToken = '';
+      saasToken = '';
       status('Account deleted.');
     } catch (err) { status(err.message); }
   });
@@ -2445,7 +2450,7 @@ function saasApi(path, options) {
   const opts = options || {};
   return backendFetch('/v1/saas' + path, {method: opts.method || 'GET',
     body: opts.body, allowAnonymous: true,
-    tokenOverride: (window.__saasToken || '') || ''});
+    tokenOverride: (saasToken || '') || ''});
 }
 function viewAdmin() {
   return `<section class="card"><h1>Admin Console</h1>
@@ -2734,7 +2739,7 @@ function render() {
     else a.removeAttribute('aria-current');
   });
   const adminLink = document.querySelector('#nav-admin');
-  if (adminLink) adminLink.hidden = !(window.__saasToken || '');
+  if (adminLink) adminLink.hidden = !(saasToken || '');
   const nav = document.querySelector('#nav');
   const menu = document.querySelector('.menu');
   nav.classList.remove('open');
@@ -2782,7 +2787,7 @@ document.addEventListener('keydown', (event) => {
 window.__aiTwinErrorSink = (entry) => {
   if (!backendConfig().url) return;
   backendFetch('/v1/saas/errors', {method: 'POST', allowAnonymous: true,
-    tokenOverride: (window.__saasToken || '') || '',
+    tokenOverride: (saasToken || '') || '',
     body: {kind: entry.kind, message: entry.message, route: entry.route,
       client_id: entry.client_id || ''}}).catch(() => {});
 };

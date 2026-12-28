@@ -43,7 +43,7 @@ flowchart LR
 ## Verification
 
 ```bash
-python3 scripts/validate.py            # expect 16/16
+python3 scripts/validate.py            # expect 38/38
 node --check assets/app.js
 cd agent && source .venv/bin/activate  # pinned deps; see agent/README.md
 python3 -m unittest discover -s tests  # expect 85/85

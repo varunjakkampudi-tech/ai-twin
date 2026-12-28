@@ -1020,7 +1020,8 @@ class SaaSService:
                        reason="", idempotency_key=None):
         user, err = self._require(token, workspace_id, "admin")
         if err: return err
-        if isinstance(amount_paise,bool):
+        if isinstance(amount_paise,bool) or (isinstance(amount_paise,float)
+                and not amount_paise.is_integer()):
             return 400, {"error":"amount_paise must be a positive integer"}
         try: amount_paise=int(amount_paise)
         except (TypeError,ValueError): return 400, {"error":"amount_paise must be a positive integer"}
@@ -1183,8 +1184,11 @@ class SaaSService:
         if _nested_secret(payload or {}): return 400,{"error":"secrets must not enter outbox"}
         key=str(idempotency_key or uuid.uuid4().hex)[:200]; now=time.time()
         with self.lock:
-            ex=self._one("SELECT id,status FROM outbox_events WHERE idempotency_key=?",(key,))
-            if ex: return 200,{"ok":True,"deduplicated":True,"outbox":ex}
+            ex=self._one("SELECT id,status,kind,payload_json FROM outbox_events WHERE idempotency_key=?",(key,))
+            if ex:
+                if ex["kind"]!=str(kind)[:60] or json.loads(ex["payload_json"] or "{}")!=(payload or {}):
+                    return 409,{"error":"idempotency key conflict"}
+                return 200,{"ok":True,"deduplicated":True,"outbox":{"id":ex["id"],"status":ex["status"]}}
             oid=uuid.uuid4().hex
             self.db.execute("INSERT INTO outbox_events(id,kind,payload_json,status,attempts,next_attempt_at,last_error,idempotency_key,created_at,updated_at) VALUES(?,?,?,'pending',0,?,'',?,?,?)",(oid,str(kind)[:60],json.dumps(payload or {}),now,key,now,now)); self.db.commit()
         return 201,{"ok":True,"outbox_id":oid}
@@ -1192,12 +1196,17 @@ class SaaSService:
         """Deliver due events; atomic claim (no duplicate processing),
         exponential backoff, DLQ after max_attempts, sanitised errors."""
         now=time.time(); done=failed=dead=0
+        max_attempts=_bounded_int(max_attempts,5,1,20)
         claim=uuid.uuid4().hex
         with self.lock:
             # Reclaim stale claims (>10 min: crashed worker).
-            self.db.execute("UPDATE outbox_events SET status='pending',claim_token='' WHERE status='processing' AND claimed_at<?",(now-max(60,int(os.environ.get('AI_TWIN_OUTBOX_STALE_SECONDS','600') or 600)),))
+            try: stale=max(60,int(os.environ.get('AI_TWIN_OUTBOX_STALE_SECONDS','600') or 600))
+            except (TypeError,ValueError): stale=600
+            self.db.execute("UPDATE outbox_events SET status='pending',claim_token='',claimed_at=NULL WHERE status='processing' AND claimed_at<?",(now-stale,))
             ids=[r[0] for r in self.db.execute("SELECT id FROM outbox_events WHERE status IN ('pending','failed') AND next_attempt_at<=? ORDER BY created_at LIMIT ?",(now,_bounded_int(limit,50,1,500)))]
             for oid in ids:
+                # Guarded claim: concurrent worker that already claimed wins;
+                # never overwrite its token and double-deliver (Postgres).
                 self.db.execute("UPDATE outbox_events SET status='processing',claimed_at=?,claim_token=? WHERE id=? AND status IN ('pending','failed')",(now,claim,oid))
             self.db.commit()
         rows=self._all("SELECT * FROM outbox_events WHERE claim_token=? AND status='processing'",(claim,))
@@ -1221,7 +1230,7 @@ class SaaSService:
         self.admin._audit(user,"outbox."+(action or "list"),outbox_id)
         if action=="retry" and outbox_id:
             with self.lock:
-                cur=self.db.execute("UPDATE outbox_events SET status='pending',attempts=0,next_attempt_at=?,last_error='',updated_at=? WHERE id=? AND status IN ('dead','failed')",(time.time(),time.time(),outbox_id)); self.db.commit()
+                cur=self.db.execute("UPDATE outbox_events SET status='pending',attempts=0,next_attempt_at=?,last_error='',claim_token='',claimed_at=NULL,updated_at=? WHERE id=? AND status IN ('dead','failed')",(time.time(),time.time(),outbox_id)); self.db.commit()
             return (200,{"ok":True,"retried":cur.rowcount}) if cur.rowcount else (404,{"error":"dead/failed outbox event not found"})
         return 200,{"outbox":self._all("SELECT id,kind,status,attempts,next_attempt_at,last_error,created_at,updated_at FROM outbox_events ORDER BY created_at DESC LIMIT 200"),
                     "dead_letter":self._all("SELECT id,kind,attempts,last_error,created_at FROM outbox_events WHERE status='dead' ORDER BY created_at DESC LIMIT 200")}
