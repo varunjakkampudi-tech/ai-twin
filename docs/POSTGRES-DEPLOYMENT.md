@@ -11,15 +11,13 @@ invitation-only pilot (`docs/INVITATION-PILOT.md`) and small production.
   auth tokens, workspaces, memberships, invites, tenant config, usage
   events, subscriptions, billing events, privacy settings) in **SQLite**
   (`backend-data/saas.sqlite3`, mode 0600) with versioned migrations.
-- The schema is Postgres-ready: `POSTGRES_DDL` in `backend/saas.py`
-  carries the same table/column names (dialect differences isolated
-  there). The production move is therefore **DSN + driver + migration
-  runner**, not a model change — but that driver/migration code does not
-  exist yet and is **not** part of this docs/scripts pack.
-- Tenant isolation today is enforced in application queries
-  (workspace-scoped routes, cross-tenant ids return 404). Postgres
-  row-level security (RLS) is **not** enabled by this pack; see
-  "Hardening backlog" below. Do not claim RLS until policies + tests land.
+- The versioned migration runner and psycopg adapter now live in
+  `backend/saas.py` and `backend/postgres.py`. CI exercises an isolated
+  PostgreSQL service; no production cutover is implied.
+- Workspace routes can run under a dedicated non-login, non-bypass role
+  with forced RLS. Authentication, global booking allocation, billing
+  webhooks and admin/global workflows deliberately use the service role.
+  The role setup must be verified before production.
 - The agent/backend file stores (encrypted notes, consent, cost ledger)
   are separate from the SaaS database and are covered by the existing
   encrypted backup in `ops/backup.py` / `docs/OPS-AUTOMATION.md`. Moving
@@ -89,7 +87,7 @@ Rules that are not optional:
   `down -v` / `docker volume rm` destroy the database — never run them
   against production without a verified, off-host backup.
 
-## Application connection (when the driver lands)
+## Application connection and tenant role setup
 
 The backend should read a single DSN from its environment/secret store,
 for example (placeholder, host-only):
@@ -98,8 +96,16 @@ for example (placeholder, host-only):
 DATABASE_URL=postgresql://ai_twin_app:<password>@127.0.0.1:5432/ai_twin
 ```
 
-- Use a dedicated application role (`ai_twin_app`), never the Postgres
-  superuser, for the app. Keep a separate admin path for migrations.
+- The service login must be non-superuser, own the application schema
+  objects and explicitly have BYPASSRLS for global operations. Grant it
+  membership in a separate NOLOGIN NOSUPERUSER NOBYPASSRLS tenant role.
+  Grant the tenant role schema usage and only the necessary DML grants
+  (including default privileges on new tables). Set
+  `AI_TWIN_PG_TENANT_ROLE=ai_twin_tenant` and
+  `AI_TWIN_REQUIRE_POSTGRES=1` in the service environment. Startup rejects
+  missing or unsafe tenant-role configuration. Do not point production
+  at an untested DSN; verify tenant reads, writes, scope cleanup, booking
+  conflict checks, and migrations in an isolated drill database first.
 - Set a small connection pool (the compose file caps
   `max_connections=50`); the pilot does not need more.
 - Migrations: apply `POSTGRES_DDL`-equivalent migrations in version
@@ -157,9 +163,8 @@ ops/postgres/restore.sh --file <archive> --target-db ai_twin_drill \
 
 ## Hardening backlog (before public registration)
 
-- [ ] Postgres driver + migration runner in the backend, tests on Postgres.
-- [ ] RLS policies per tenant table (`workspace_id` scoping) + isolation
-      tests, as defence-in-depth behind application query scoping.
+- [ ] Verify exact-head PostgreSQL integration CI and repeat on the intended deployment role configuration.
+- [ ] Verify RLS role provisioning, application routing and cross-tenant isolation on the intended deployment.
 - [ ] Separate roles: app (DML only), migrator (DDL), backup (read-only
       dump role), no superuser in any service env.
 - [ ] TLS if Postgres ever leaves loopback; SCRAM-SHA-256 verified.
