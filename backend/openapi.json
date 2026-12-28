@@ -2218,6 +2218,120 @@
         }
       }
     },
+    "/v1/saas/workspaces/{id}/bookings": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        }
+      ],
+      "get": {
+        "summary": "List slot bookings (expired holds released)",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      },
+      "post": {
+        "summary": "Reserve slot with TTL + booking token",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/saas/feedback": {
+      "post": {
+        "summary": "Submit 1-5 feedback",
+        "x-required-role": "member",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/saas/admin/outbox": {
+      "get": {
+        "summary": "Outbox + dead-letter queue",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/admin/feedback": {
+      "get": {
+        "summary": "Admin feedback inbox",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
     "/v1/saas/announcements": {
       "get": {
         "summary": "Announcements",

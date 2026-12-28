@@ -2562,7 +2562,13 @@ function viewSupport() {
   <button class="btn" id="ticket-create" type="button">Create ticket</button>
   <button class="btn ghost" id="ticket-list" type="button">My tickets</button>
   <div id="ticket-status" role="status" aria-live="polite"></div>
-  <div id="ticket-out"></div></section>`;
+  <div id="ticket-out"></div>
+  <h2>Feedback</h2>
+  <label for="feedback-rating">Rating (1–5) <select id="feedback-rating">
+  <option>5</option><option>4</option><option>3</option><option>2</option><option>1</option></select></label>
+  <label for="feedback-message">What should we improve? <textarea id="feedback-message" rows="3"></textarea></label>
+  <button class="btn ghost" id="feedback-send" type="button">Send feedback</button>
+  <div id="feedback-status" role="status" aria-live="polite"></div></section>`;
 }
 function bindSupport() {
   const status = (t) => { document.querySelector('#ticket-status').textContent = t; };
@@ -2573,6 +2579,14 @@ function bindSupport() {
       category: document.querySelector('#ticket-category').value,
       priority: document.querySelector('#ticket-priority').value}});
       status('Ticket created: ' + out.id); } catch (err) { status(err.message); }
+  });
+  document.querySelector('#feedback-send')?.addEventListener('click', async () => {
+    const fb = document.querySelector('#feedback-status');
+    try { await saasApi('/feedback', {method: 'POST', body: {
+      rating: Number(document.querySelector('#feedback-rating').value),
+      message: document.querySelector('#feedback-message').value}});
+      fb.textContent = 'Thank you — feedback received.';
+    } catch (err) { fb.textContent = err.message; }
   });
   document.querySelector('#ticket-list')?.addEventListener('click', async () => {
     try {
@@ -2601,7 +2615,12 @@ function viewTerms() { return legalView('Terms of Service', `
   until cancelled. We may suspend accounts that break these rules, hide the
   AI disclosure, or record without consent. AI output can be wrong; verify
   before relying on it. Liability is capped at fees paid in the prior
-  3 months, to the extent permitted by Indian law.</p>`); }
+  3 months, to the extent permitted by Indian law.</p>
+  <p>Slot bookings are held only for the stated TTL and confirmed with the
+  booking token issued at reservation; expired or cancelled holds release
+  the slot. Refunds are reviewed against the original paid order, never
+  exceed the amount paid, and a failed refund can be retried from Support;
+  approved refunds return to the original payment method.</p>`); }
 function viewPrivacy() { return legalView('Privacy Policy', `
   <p>We process account email, workspace data, approved knowledge, meeting
   notes and usage metering to run the service. Data is encrypted in transit; meeting records are encrypted at rest
@@ -2612,7 +2631,11 @@ function viewPrivacy() { return legalView('Privacy Policy', `
   and meeting notes is recorded with expiry and can be revoked anytime;
   revocation blocks further sessions. Invoices are retained as law requires.
   Sub-processors (hosting, email, speech, avatar and payment providers) only
-  process data to deliver the service.</p>`); }
+  process data to deliver the service.</p>
+  <p>Feedback you send is used to improve the product and is deleted with
+  your account. Telemetry, expired bookings and delivered notifications are
+  purged after the retention window; invoices are kept only as tax law
+  requires, anonymised after account deletion.</p>`); }
 function viewCookies() { return legalView('Cookie Policy', `
   <p>We use necessary storage for sign-in, security and your preferences.
   Analytics and marketing cookies run only if you accept them in the banner

@@ -282,6 +282,10 @@ _SPEC = {
         "/v1/saas/admin/reconciliation": {"get": _op("Billing reconciliation", "admin")},
         "/v1/saas/admin/retention-purge": {"post": _op("Purge telemetry past retention", "admin", request=_OBJ)},
         "/v1/saas/admin/audit": {"get": _op("Admin audit log", "admin")},
+        "/v1/saas/workspaces/{id}/bookings": {"parameters": [_ID], "get": _op("List slot bookings (expired holds released)", "member"), "post": _op("Reserve slot with TTL + booking token", "member", request=_OBJ)},
+        "/v1/saas/feedback": {"post": _op("Submit 1-5 feedback", "member", request=_OBJ)},
+        "/v1/saas/admin/outbox": {"get": _op("Outbox + dead-letter queue", "admin")},
+        "/v1/saas/admin/feedback": {"get": _op("Admin feedback inbox", "admin")},
         "/v1/saas/announcements": {"get": _op("Announcements", "none")},
         "/v1/saas/flags": {"get": _op("Feature flags", "none")},
         "/v1/retention/cleanup": {

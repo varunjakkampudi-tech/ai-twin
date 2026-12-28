@@ -36,3 +36,12 @@ VoiceOver + axe in browser remain pre-launch manual gates.
 ## Module split (incremental, no rewrite)
 New `backend/observability.py`, `backend/providers.py`; large
 `app.py`/`app.js` split continues route-by-route preserving tests.
+
+## SLO and error budget
+- Availability target 99.9% monthly; API error rate <0.5% (5xx + unexpected), p95 ordinary API <300 ms, AI first-audio p50 <1 s / p95 <2 s.
+- Burn alert: error rate >=0.5% over 1h = page owner; >=5% = rollback candidate to known-good SHA (ops/rollback.sh, owner approval).
+- Verify deployed SHA: GET /health deploy_sha must equal the merged main SHA; mismatch = failed deploy, do not announce.
+- Outbox DLQ: admin GET /v1/saas/admin/outbox; fix cause, then POST .../outbox/{id}/retry. Never purge dead letters automatically.
+- Refund failure: admin refund action fail (with reason) then retry; reconcile via /admin/reconciliation (refund_failed/refund_orphan must be empty before close).
+- Booking slot stuck: expired holds auto-release on list/create and retention purge; check duplicate active booking before manual DB edits (none without owner approval).
+- SQLite backup: ops/backup.py snapshots via SQLite backup API + integrity_check; restore drill quarterly to a scratch dir.

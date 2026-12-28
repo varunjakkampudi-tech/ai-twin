@@ -124,3 +124,6 @@ We will post changes here with a new version/effective date and notify
 workspace owners by email for material changes before they take effect.
 
 **Contact:** [SUPPORT EMAIL] · [LEGAL ENTITY NAME], [ADDRESS]
+
+## Feedback and retention
+Feedback is deleted with the account. Telemetry, expired bookings and delivered outbox events are purged after retention; dead-letter events are kept for operator action. Invoices are retained anonymised as tax law requires.

@@ -45,16 +45,24 @@ for dir in backend agent ops scripts assets docs; do
       "$SRC/$dir/" "$APP/$dir/"
   fi
 done
-[ "$DRY_RUN" = 0 ] && cp "$SRC/index.html" "$APP/index.html"
+[ "$DRY_RUN" = 0 ] && cp "$SRC/index.html" "$SRC/sw.js" "$SRC/manifest.webmanifest" "$APP/" 2>/dev/null || true
 
 if [ "$DRY_RUN" = 1 ]; then log "dry-run complete, nothing changed"; exit 0; fi
 
+DEPLOY_SHA="$(git -C "$SRC" rev-parse HEAD)"
+# Bind running backend to exact deployed SHA (health/system report it).
+if [ -f "$APP/backend/.env" ]; then
+  grep -v '^AI_TWIN_DEPLOY_SHA=' "$APP/backend/.env" > "$APP/backend/.env.tmp" || true
+  printf 'AI_TWIN_DEPLOY_SHA=%s\n' "$DEPLOY_SHA" >> "$APP/backend/.env.tmp"
+  chmod 600 "$APP/backend/.env.tmp" && mv "$APP/backend/.env.tmp" "$APP/backend/.env"
+fi
 log "restarting services"
 systemctl --user restart ai-twin-backend ai-twin-agent
 sleep 3
 systemctl --user is-active ai-twin-backend ai-twin-agent
 
 log "health check $HEALTH_URL"
+curl -fsS -m 10 "$HEALTH_URL" | grep -q "$DEPLOY_SHA" || { log "health deploy_sha mismatch"; exit 1; }
 curl -fsS -m 10 "$HEALTH_URL"
 echo
 # Only a healthy deploy becomes the rollback target.
