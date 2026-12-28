@@ -68,7 +68,7 @@ jobs:
           python3 qa/dependency-gate.py
           python3 qa/openapi-contract-check.py
           python3 qa/sast-check.py
-          python3 qa/coverage-check.py --fail-under 0 --per-file-floor 0
+          python3 qa/coverage-check.py --fail-under 85 --per-file-floor 65
           python3 scripts/load_test.py
           python3 qa/env-leak-check.py
           python3 qa/overflow-check.py
