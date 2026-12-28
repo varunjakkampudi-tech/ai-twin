@@ -89,7 +89,7 @@ try:  # package import (backend.app) and direct-module import both work
     from .cache import Cache
     from .notifications import build as build_notification
     from .saas import EmailSender, SaaSService
-    from .store import (EncryptedStore, _ID_RE, _KINDS, _STORE_KINDS,
+    from .store import (EncryptedStore, LIVE_SESSION_STATUSES, _ID_RE, _KINDS, _STORE_KINDS,
                         _iso, _parse_datetime, _utcnow)
     from .openapi import build_openapi_spec
     from .security import (AGENT_ROLE, AGENT_SCOPES, OPERATOR_SCOPES,
@@ -102,7 +102,7 @@ except ImportError:  # pragma: no cover
     from cache import Cache
     from notifications import build as build_notification
     from saas import EmailSender, SaaSService
-    from store import (EncryptedStore, _ID_RE, _KINDS, _STORE_KINDS,
+    from store import (EncryptedStore, LIVE_SESSION_STATUSES, _ID_RE, _KINDS, _STORE_KINDS,
                        _iso, _parse_datetime, _utcnow)
     from openapi import build_openapi_spec
     from security import (AGENT_ROLE, AGENT_SCOPES, OPERATOR_SCOPES,
@@ -160,9 +160,6 @@ BACKEND_ONLY_EVENT_TYPES = frozenset(
 MIN_ISSUED_TOKEN_TTL_SECONDS = 60
 MAX_ISSUED_TOKEN_TTL_SECONDS = 24 * 3600
 DEFAULT_ISSUED_TOKEN_TTL_SECONDS = 3600
-# Session states a consent revocation terminates.
-LIVE_SESSION_STATUSES = frozenset(
-    {"created", "consented", "active", "paused"})
 DEFAULT_CORS_ORIGINS = ("http://localhost:4173", "http://127.0.0.1:4173")
 CORS_ALLOW_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
 CORS_ALLOW_HEADERS = ("Authorization", "Content-Type")
