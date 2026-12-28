@@ -752,7 +752,7 @@ class SaaSService:
         order = self.admin.create_order(
             workspace_id, plan, expected["amount_ex_gst_inr"],
             provider=provider, provider_ref=provider_ref,
-            status=order_status)
+            status=order_status, idempotency_key=str(key))
         owner = self._one(
             "SELECT u.email,u.display_name FROM workspaces w "
             "JOIN users u ON u.id=w.owner_id WHERE w.id=?",
@@ -900,6 +900,11 @@ class SaaSService:
             self.db.execute(
                 "DELETE FROM privacy_settings WHERE user_id=?", (uid,))
             self.db.execute("DELETE FROM invites WHERE email=?", (email,))
+            for table in ("api_events","error_events","analytics_events"):
+                self.db.execute(f"UPDATE {table} SET user_id='',workspace_id='' WHERE user_id=?", (uid,))
+            self.db.execute("UPDATE cookie_consents SET user_id='',client_id='' WHERE user_id=?", (uid,))
+            self.db.execute("UPDATE admin_audit SET target='deleted' WHERE target=?", (uid,))
+            self.db.execute("DELETE FROM auth_tokens WHERE user_id=?", (uid,))
             self.db.execute("DELETE FROM otp_codes WHERE email=?", (email,))
             self.db.execute(
                 "UPDATE users SET deleted_at=?,email=?,display_name='' "
@@ -987,6 +992,10 @@ class SaaSService:
                 return self.admin.update_ticket(user, rest[1], p, admin=True)
         if rest == ["analytics"] and method == "GET":
             return self.admin.analytics(user, int(q("days") or 30))
+        if rest == ["reconciliation"] and method == "GET":
+            return self.admin.billing_reconciliation(user)
+        if rest == ["retention-purge"] and method == "POST":
+            return self.admin.retention_purge(user, p.get("days",90))
         if rest == ["alerts"] and method == "GET":
             return self.admin.alerts(user)
         if rest == ["audit"] and method == "GET":

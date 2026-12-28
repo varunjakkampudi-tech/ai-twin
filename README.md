@@ -125,3 +125,5 @@ Only `main` (production) and `develop` (work) are used.
 ## License
 
 Proprietary — see [LICENSE](LICENSE).
+
+Operations: see [docs/RUNBOOKS.md](docs/RUNBOOKS.md). Test counts are CI-verified per run, not hard-coded here.

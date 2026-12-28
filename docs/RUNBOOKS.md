@@ -1,0 +1,38 @@
+# Runbooks (audit loop 2026-12-28)
+
+## Error rate >= 0.5%
+1. Admin `#/admin` → metrics/errors; lookup by user/workspace id.
+2. `GET /v1/saas/admin/alerts` — critical at >=0.5% (min 20 req).
+3. Rollback recommended at >=5%: `ops/rollback.sh --dry-run`, owner
+   approval, then `--execute`; verify health + error rate.
+
+## Billing reconciliation
+`GET /v1/saas/admin/reconciliation` (admin only): billing_events vs
+orders by durable idempotency key; missing/orphan/unbalanced must be
+zero before paid launch. Webhook replay returns the same order.
+
+## Privacy deletion / retention
+Account delete clears/anonymises users, workspaces, usage, billing,
+tickets, analytics, api/error telemetry, cookie consents, invites,
+OTP, auth tokens; orders retained anonymised for tax law.
+`POST /v1/saas/admin/retention-purge {days}` purges telemetry/OTP
+past retention; audit + billing retained.
+
+## Dependency / SBOM / secret gates (CI, required)
+pip-audit (scoped ignore CVE-2026-137940 expires 2027-01-31,
+`qa/dependency-gate.py` fails after), `npm audit --audit-level=high`,
+SBOM incl. npm transitive (`scripts/generate_sbom.py --check`),
+secret scan tracked + `--history`.
+
+## Providers
+`backend/providers.py` registry: configured = env present, health
+`unknown` until live smoke — never faked. No spend without payment gate.
+
+## A11y
+Static gate `qa/static-a11y.py` (45 checks: skip link, landmarks,
+labels, focus-visible, reduced-motion, contrast AA). Real NVDA/
+VoiceOver + axe in browser remain pre-launch manual gates.
+
+## Module split (incremental, no rewrite)
+New `backend/observability.py`, `backend/providers.py`; large
+`app.py`/`app.js` split continues route-by-route preserving tests.

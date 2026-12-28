@@ -86,6 +86,15 @@ def build_sbom() -> dict:
                 merged[key] = component
     for component in parse_package_json(ROOT / "package.json"):
         merged.setdefault(component["purl"], component)
+    lock = ROOT / "package-lock.json"
+    if lock.exists():
+        for path, meta in (json.loads(lock.read_text()).get("packages") or {}).items():
+            if path.startswith("node_modules/") and meta.get("version"):
+                name = path.split("node_modules/")[-1]
+                merged.setdefault(f"pkg:npm/{name}@{meta['version']}", {
+                    "type": "library", "name": name, "version": meta["version"],
+                    "purl": f"pkg:npm/{name}@{meta['version']}",
+                    "properties": [{"name": "ai-twin:source", "value": "package-lock.json"}]})
     components = [merged[key] for key in sorted(merged)]
     for component in components:
         component["properties"].sort(key=lambda p: (p["name"], p["value"]))

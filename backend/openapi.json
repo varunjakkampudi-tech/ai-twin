@@ -2087,6 +2087,50 @@
         }
       }
     },
+    "/v1/saas/admin/reconciliation": {
+      "get": {
+        "summary": "Billing reconciliation",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        }
+      }
+    },
+    "/v1/saas/admin/retention-purge": {
+      "post": {
+        "summary": "Purge telemetry past retention",
+        "x-required-role": "admin",
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden (role or credential)"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/saas/admin/audit": {
       "get": {
         "summary": "Admin audit log",
