@@ -27,10 +27,10 @@ import urllib.parse
 import urllib.request
 import uuid
 try:
-    from .admin import AdminConsole
+    from .admin import AdminConsole, DDL as ADMIN_DDL
     from .email_templates import render as render_email
 except ImportError:
-    from admin import AdminConsole
+    from admin import AdminConsole, DDL as ADMIN_DDL
     from email_templates import render as render_email
 
 try:
@@ -160,6 +160,38 @@ DROP POLICY IF EXISTS tenant_isolation ON bookings;
 CREATE POLICY tenant_isolation ON bookings USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
 DROP POLICY IF EXISTS tenant_isolation ON feedback;
 CREATE POLICY tenant_isolation ON feedback USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE orders FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON orders;
+CREATE POLICY tenant_isolation ON orders USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+ALTER TABLE invites ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invites FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON invites;
+CREATE POLICY tenant_isolation ON invites USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+ALTER TABLE api_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE api_events FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON api_events;
+CREATE POLICY tenant_isolation ON api_events USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+ALTER TABLE error_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE error_events FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON error_events;
+CREATE POLICY tenant_isolation ON error_events USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+ALTER TABLE support_tickets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE support_tickets FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON support_tickets;
+CREATE POLICY tenant_isolation ON support_tickets USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+ALTER TABLE analytics_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE analytics_events FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON analytics_events;
+CREATE POLICY tenant_isolation ON analytics_events USING (workspace_id = nullif(current_setting('app.workspace_id', true), '')) WITH CHECK (workspace_id = nullif(current_setting('app.workspace_id', true), ''));
+ALTER TABLE ticket_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ticket_messages FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON ticket_messages;
+CREATE POLICY tenant_isolation ON ticket_messages USING (EXISTS (SELECT 1 FROM support_tickets t WHERE t.id = ticket_messages.ticket_id AND t.workspace_id = nullif(current_setting('app.workspace_id', true), ''))) WITH CHECK (EXISTS (SELECT 1 FROM support_tickets t WHERE t.id = ticket_messages.ticket_id AND t.workspace_id = nullif(current_setting('app.workspace_id', true), '')));
+ALTER TABLE checkout_refund_ledger ENABLE ROW LEVEL SECURITY;
+ALTER TABLE checkout_refund_ledger FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON checkout_refund_ledger;
+CREATE POLICY tenant_isolation ON checkout_refund_ledger USING (EXISTS (SELECT 1 FROM checkout_orders c WHERE c.provider_ref = checkout_refund_ledger.checkout_ref AND c.workspace_id = nullif(current_setting('app.workspace_id', true), ''))) WITH CHECK (EXISTS (SELECT 1 FROM checkout_orders c WHERE c.provider_ref = checkout_refund_ledger.checkout_ref AND c.workspace_id = nullif(current_setting('app.workspace_id', true), '')));
 """
 MIGRATIONS.append((4, """
     ALTER TABLE outbox_events ADD COLUMN claimed_at REAL;
@@ -177,7 +209,7 @@ MIGRATIONS.append((5, """
 MIGRATIONS.append((6, """
     ALTER TABLE outbox_events ADD COLUMN claim_idempotent INTEGER DEFAULT 0;
     """))
-POSTGRES_DDL = "\n".join(d.replace("REAL", "DOUBLE PRECISION") for _, d in MIGRATIONS) + POSTGRES_RLS_DDL
+POSTGRES_DDL = "\n".join(d.replace("REAL", "DOUBLE PRECISION") for _, d in MIGRATIONS) + ADMIN_DDL.replace("REAL", "DOUBLE PRECISION") + POSTGRES_RLS_DDL
 
 
 def _hash(value: str) -> str:
