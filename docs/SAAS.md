@@ -26,7 +26,15 @@ Implemented in `backend/saas.py`, routed under `/v1/saas/*`:
   revocation + membership removal + email anonymisation).
 - Onboarding UI: `#/account` route (email code sign-in, plans).
 
-Remaining for public launch: live Resend/Razorpay keys through the
-payment gate, Postgres deployment + backups, OIDC/social login,
-per-tenant provider keys, load/concurrency testing, legal/DPDP
-review, invitation-only pilot before public registration.
+Platform layer (`backend/platform.py`): OIDC hooks (PKCE/state/nonce,
+fail-closed without live IdP exchanger), per-tenant provider keys
+AES-256-GCM encrypted (env master key, rotation, masked), invitation
+pilot waitlist/invite codes, provider cost reconciliation vs
+₹5.60/min model. Packs: POSTGRES-DEPLOYMENT, OIDC-SETUP,
+RESEND-RAZORPAY-SETUP, LEGAL-DPDP + legal/, INVITATION-PILOT,
+OPS-TIMERS-INSTALL, LOAD-TESTING, COST-RECONCILIATION.
+Load gate passes (default + 32 tenants x100 ops, 16 workers).
+
+Remaining for public launch: live Resend/Razorpay keys + OIDC IdP
+through payment gate, Postgres deployment on server, legal approval,
+invitation pilot execution, Meet validation, clone final step.
