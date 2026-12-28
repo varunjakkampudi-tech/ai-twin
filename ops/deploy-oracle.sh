@@ -33,7 +33,7 @@ for dir in backend agent ops scripts assets docs; do
   if [ "$DRY_RUN" = 0 ]; then
     mkdir -p "$APP/$dir"
     rsync -a --delete \
-      --exclude '.env' --exclude 'sessions/' --exclude '__pycache__/' \
+      --exclude '.env' --exclude 'sessions/' --exclude '.venv/' --exclude '__pycache__/' \
       --exclude '.venv/' --exclude 'venv/' \
       --exclude '*.log' --exclude 'backend-data/' \
       "$SRC/$dir/" "$APP/$dir/"
