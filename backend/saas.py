@@ -2,20 +2,25 @@
 
 Stdlib-only. Persistence is SQLite (file or :memory:) with a
 Postgres-ready schema/migration list (same table/column names; the
-SQL dialect differences are isolated in ``POSTGRES_DDL``). No live
-payment/email keys: Resend/Razorpay/Stripe are interfaces with
-fail-closed defaults.
+SQL dialect differences are isolated in ``POSTGRES_DDL``). OTP email
+is sent through the real Resend API when ``RESEND_API_KEY`` and
+``RESEND_FROM_EMAIL`` are configured; otherwise sending fails closed
+(no fake send). Razorpay/Stripe remain interfaces with fail-closed
+defaults.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import sqlite3
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 PLANS = {
@@ -72,14 +77,99 @@ def _hash(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-class EmailSender:
-    """Resend hook interface; default fail-closed (no send)."""
+RESEND_API_URL = "https://api.resend.com/emails"
 
-    def __init__(self, api_key: str = "", sender: str = ""):
-        self.api_key, self.sender = api_key, sender
+
+class EmailSender:
+    """Real Resend sender for OTP mail; fail-closed by default.
+
+    Sends only when both an API key and a verified ``RESEND_FROM_EMAIL``
+    sender are configured. Any missing config, invalid address, HTTP
+    error, timeout or network failure returns ``False`` — the caller
+    surfaces "email could not be sent" and no code is ever logged.
+    ``transport`` is injectable for tests: a callable taking
+    ``(url, headers, payload_bytes, timeout)`` and returning an HTTP
+    status int. The default transport is stdlib urllib (HTTPS only).
+    """
+
+    def __init__(self, api_key: str = "", sender: str = "",
+                 sender_name: str = "", timeout: float = 10.0,
+                 transport=None):
+        self.api_key = (api_key or "").strip()
+        self.sender = (sender or "").strip()
+        self.sender_name = (sender_name or "").strip()
+        self.timeout = max(1.0, min(float(timeout), 30.0))
+        self._transport = transport
+
+    @classmethod
+    def from_env(cls, env=None) -> "EmailSender":
+        env = os.environ if env is None else env
+        return cls(
+            api_key=(env.get("RESEND_API_KEY") or ""),
+            sender=(env.get("RESEND_FROM_EMAIL") or ""),
+            sender_name=(env.get("RESEND_FROM_NAME") or ""),
+        )
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.api_key and self._from_header())
+
+    def _from_header(self) -> str:
+        sender = self.sender
+        if "<" in sender and sender.endswith(">"):
+            inner = sender[sender.rindex("<") + 1:-1].strip()
+            return sender if EMAIL_RE.match(inner) else ""
+        if not EMAIL_RE.match(sender):
+            return ""
+        # Display name must not be able to break the header.
+        name = re.sub(r'[\r\n<>"]', "", self.sender_name).strip()
+        return f"{name} <{sender}>" if name else sender
+
+    def _post(self, headers: dict, payload: bytes) -> int:
+        if self._transport is not None:
+            return int(self._transport(RESEND_API_URL, headers, payload,
+                                       self.timeout))
+        request = urllib.request.Request(
+            RESEND_API_URL, data=payload, method="POST", headers=headers)
+        try:
+            with urllib.request.urlopen(request,
+                                        timeout=self.timeout) as resp:
+                return int(resp.status)
+        except urllib.error.HTTPError as exc:
+            return int(exc.code)
 
     def send_otp(self, email: str, code: str) -> bool:
-        return False  # wired by deployment with Resend; never logs code
+        email = str(email or "").strip().lower()
+        from_header = self._from_header()
+        if not (self.api_key and from_header and EMAIL_RE.match(email)):
+            return False  # fail closed: never a fake send
+        text = (
+            f"Your AI Twin sign-in code is {code}. "
+            "It expires in 10 minutes. "
+            "If you did not request this code, ignore this email."
+        )
+        payload = json.dumps({
+            "from": from_header,
+            "to": [email],
+            "subject": "Your AI Twin sign-in code",
+            "text": text,
+            "html": (
+                "<p>Your AI Twin sign-in code is "
+                f"<strong>{code}</strong>.</p>"
+                "<p>It expires in 10 minutes. If you did not request "
+                "this code, ignore this email.</p>"
+            ),
+        }).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "ai-twin-backend/1.0",
+        }
+        try:
+            status = self._post(headers, payload)
+        except Exception:
+            return False  # timeout/DNS/TLS: fail closed, code not logged
+        return 200 <= status < 300
 
 
 class BillingProvider:
