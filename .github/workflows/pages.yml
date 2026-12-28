@@ -25,10 +25,9 @@ jobs:
         uses: actions/checkout@v4
       - name: Prepare static site
         run: |
-          mkdir -p _site/assets/icons
+          mkdir -p _site/assets
           cp index.html sw.js manifest.webmanifest _site/
-          cp assets/app.css assets/app.js assets/auth.js assets/clone.js assets/config.js assets/notes.js assets/style.css _site/assets/
-          cp assets/icons/icon-192.png _site/assets/icons/
+          cp assets/app.css assets/app.js assets/content.js assets/control.js assets/error-monitor.js assets/favicon.svg assets/import-validate.js assets/lib.js assets/live-status.js _site/assets/
       - name: Setup Pages
         uses: actions/configure-pages@v5
       - name: Upload artifact
