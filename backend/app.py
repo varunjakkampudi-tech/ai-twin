@@ -82,7 +82,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 try:  # package import (backend.app) and direct-module import both work
     from .audit import AuditTrail
@@ -336,6 +336,15 @@ def route_template(raw_path: str) -> str:
             return "/v1/memory/search"
         elif resource == "retention" and parts[2:] == ["cleanup"]:
             return "/v1/retention/cleanup"
+        elif resource == "saas":
+            rest = [x if x in ("auth", "otp", "verify", "logout", "plans",
+                    "workspaces", "invites", "accept", "privacy", "export",
+                    "account", "billing", "webhook", "members", "config",
+                    "dispatch", "usage", "checkout", "analytics", "admin",
+                    "overview", "metrics", "errors", "lookup", "orders",
+                    "invoice", "tickets", "logs", "support", "events",
+                    "consent", "cookies") else "{id}" for x in parts[2:]]
+            return "/v1/saas" + ("/" + "/".join(rest) if rest else "")
     return "unmatched"
 
 
@@ -418,6 +427,7 @@ class BackendConfig:
     resend_from_email: str = ""
     resend_from_name: str = ""
     redis_url: str = field(default="", repr=False)
+    admin_emails: tuple = ()
 
     def __post_init__(self):
         self.cors_origins = parse_cors_origins(self.cors_origins)
@@ -638,6 +648,9 @@ class BackendConfig:
             resend_from_email=(env.get("RESEND_FROM_EMAIL") or "").strip(),
             resend_from_name=(env.get("RESEND_FROM_NAME") or "").strip(),
             redis_url=(env.get("REDIS_URL") or "").strip(),
+            admin_emails=tuple(e.strip().lower() for e in
+                               (env.get("ADMIN_EMAILS") or "").split(",")
+                               if e.strip()),
         )
 
     @property
@@ -953,7 +966,7 @@ class BackendApp:
         saas_db = config.data_dir / "saas.sqlite3"
         try:
             config.data_dir.mkdir(parents=True, exist_ok=True)
-            self.saas = SaaSService(str(saas_db), email_sender=EmailSender(
+            self.saas = SaaSService(str(saas_db), admin_emails=config.admin_emails or None, health_provider=self._health_snapshot, email_sender=EmailSender(
                 config.resend_api_key, config.resend_from_email,
                 config.resend_from_name))
             try:
@@ -961,9 +974,17 @@ class BackendApp:
             except OSError:
                 pass
         except Exception:
-            self.saas = SaaSService(":memory:", email_sender=EmailSender(
+            self.saas = SaaSService(":memory:", admin_emails=config.admin_emails or None, health_provider=self._health_snapshot, email_sender=EmailSender(
                 config.resend_api_key, config.resend_from_email,
                 config.resend_from_name))
+
+    def _health_snapshot(self) -> dict:
+        return {"status": "ok", "service": "ai-twin-backend",
+                "auth_configured": self.config.auth_configured,
+                "storage_configured": self.store is not None,
+                "livekit_configured": self._mint is not None,
+                "email_configured": self.config.email_configured,
+                "cache_backend": self.cache.backend}
 
     # -- metrics -----------------------------------------------------------
     def record_metric(self, method: str, raw_path: str, status: int) -> None:
@@ -1187,8 +1208,21 @@ class BackendApp:
     # -- routing -----------------------------------------------------------
     def handle(self, method: str, raw_path: str, headers: dict,
                body: bytes = b"") -> tuple:
+        started = time.time()
         status, payload = self._handle(method, raw_path, headers, body)
         self.record_metric(method, raw_path, status)
+        try:
+            user_id = ""
+            header = headers.get("authorization") or headers.get("Authorization") or ""
+            if isinstance(header, str) and header.lower().startswith("bearer "):
+                user = self.saas._user(header[7:].strip())
+                user_id = (user or {}).get("id", "")
+            self.saas.admin.record_api(
+                method, route_template(raw_path), status,
+                (time.time() - started) * 1000, user_id=user_id,
+                error=(payload.get("error", "") if isinstance(payload, dict) else ""))
+        except Exception:
+            pass
         return status, payload
 
     def _handle(self, method: str, raw_path: str, headers: dict,
@@ -1223,9 +1257,11 @@ class BackendApp:
             token = header[7:].strip() if header.lower().startswith("bearer ") else ""
             parts = [x for x in path.split("/") if x][2:]
             try:
+                hdrs = {str(k).lower(): v for k, v in headers.items()}
+                hdrs["_query"] = {k: v[0] for k, v in
+                                  parse_qs(urlparse(raw_path).query).items()}
                 return self.saas.handle(method, parts, payload, token=token,
-                                        headers={str(k).lower(): v for k, v in headers.items()},
-                                        raw_body=body)
+                                        headers=hdrs, raw_body=body)
             except Exception:
                 log_structured("internal_error", method=method, path=raw_path, status=500)
                 return 500, {"error": "internal error"}

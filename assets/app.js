@@ -2340,6 +2340,157 @@ function bindNotifications() {
   });
 }
 
+
+/* ---------- Admin console, support, legal, cookies ---------- */
+function saasApi(path, options) {
+  const opts = options || {};
+  return backendFetch('/v1/saas' + path, {method: opts.method || 'GET',
+    body: opts.body, allowAnonymous: true,
+    tokenOverride: sessionStorage.getItem('saas_token') || ''});
+}
+function viewAdmin() {
+  return `<section class="card"><h1>Admin Console</h1>
+  <p>Owner only. Sign in on Account with your admin email first, connect the backend in Settings, then load.</p>
+  <div class="actions"><button class="btn" id="admin-load" type="button">Load health &amp; metrics</button>
+  <button class="btn ghost" id="admin-logs" type="button">Download logs (CSV)</button>
+  <button class="btn ghost" id="admin-analytics" type="button">Analytics</button></div>
+  <div id="admin-status" role="status" aria-live="polite"></div><div id="admin-out"></div>
+  <h2>Find a client / user fast</h2>
+  <label for="admin-q">User ID, client ID, workspace ID or email
+  <input id="admin-q" type="search" autocomplete="off"></label>
+  <button class="btn" id="admin-lookup" type="button">Search errors, tickets &amp; orders</button>
+  <h2>Errors (target under 0.5%)</h2>
+  <button class="btn ghost" id="admin-errors" type="button">Load open errors</button>
+  <h2>Orders &amp; invoices</h2>
+  <button class="btn ghost" id="admin-orders" type="button">Load orders</button>
+  <h2>Support tickets</h2>
+  <button class="btn ghost" id="admin-tickets" type="button">Load tickets</button>
+  <pre id="admin-json" aria-label="Admin results"></pre></section>`;
+}
+function bindAdmin() {
+  const out = (obj) => { document.querySelector('#admin-json').textContent =
+    typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2); };
+  const status = (t) => { document.querySelector('#admin-status').textContent = t; };
+  const run = async (fn) => { try { out(await fn()); status('Done.'); }
+    catch (err) { status(err.message); } };
+  document.querySelector('#admin-load')?.addEventListener('click', () =>
+    run(() => saasApi('/admin/overview')));
+  document.querySelector('#admin-analytics')?.addEventListener('click', () =>
+    run(() => saasApi('/admin/analytics?days=30')));
+  document.querySelector('#admin-errors')?.addEventListener('click', () =>
+    run(() => saasApi('/admin/errors?state=open')));
+  document.querySelector('#admin-orders')?.addEventListener('click', () =>
+    run(() => saasApi('/admin/orders')));
+  document.querySelector('#admin-tickets')?.addEventListener('click', () =>
+    run(() => saasApi('/admin/tickets')));
+  document.querySelector('#admin-lookup')?.addEventListener('click', () =>
+    run(() => saasApi('/admin/lookup?q=' +
+      encodeURIComponent(document.querySelector('#admin-q').value))));
+  document.querySelector('#admin-logs')?.addEventListener('click', async () => {
+    try { const data = await saasApi('/admin/logs?format=csv');
+      download(data.filename || 'ai-twin-logs.csv', data.content || '', 'text/csv');
+      status('Logs downloaded.'); } catch (err) { status(err.message); }
+  });
+}
+function viewSupport() {
+  return `<section class="card"><h1>Support</h1>
+  <p>Raise a ticket and we reply here. Include your user or workspace ID for the fastest fix.</p>
+  <label for="ticket-subject">Subject <input id="ticket-subject" type="text"></label>
+  <label for="ticket-category">Category <select id="ticket-category">
+  <option>general</option><option>billing</option><option>meeting</option>
+  <option>account</option><option>bug</option></select></label>
+  <label for="ticket-priority">Priority <select id="ticket-priority">
+  <option>normal</option><option>high</option><option>urgent</option>
+  <option>low</option></select></label>
+  <label for="ticket-body">Details <textarea id="ticket-body" rows="5"></textarea></label>
+  <button class="btn" id="ticket-create" type="button">Create ticket</button>
+  <button class="btn ghost" id="ticket-list" type="button">My tickets</button>
+  <div id="ticket-status" role="status" aria-live="polite"></div>
+  <pre id="ticket-out"></pre></section>`;
+}
+function bindSupport() {
+  const status = (t) => { document.querySelector('#ticket-status').textContent = t; };
+  document.querySelector('#ticket-create')?.addEventListener('click', async () => {
+    try { const out = await saasApi('/support/tickets', {method: 'POST', body: {
+      subject: document.querySelector('#ticket-subject').value,
+      body: document.querySelector('#ticket-body').value,
+      category: document.querySelector('#ticket-category').value,
+      priority: document.querySelector('#ticket-priority').value}});
+      status('Ticket created: ' + out.id); } catch (err) { status(err.message); }
+  });
+  document.querySelector('#ticket-list')?.addEventListener('click', async () => {
+    try { document.querySelector('#ticket-out').textContent =
+      JSON.stringify(await saasApi('/support/tickets'), null, 2); }
+    catch (err) { status(err.message); }
+  });
+}
+function legalView(title, body) {
+  return `<section class="card"><h1>${title}</h1>${body}
+  <p><a href="#/terms">Terms</a> · <a href="#/privacy">Privacy</a> ·
+  <a href="#/cookies">Cookies</a> · <a href="#/support">Support</a></p></section>`;
+}
+function viewTerms() { return legalView('Terms of Service', `
+  <p>AI Twin is a disclosed AI representative for scheduled meetings, studio
+  content and training. It never impersonates a person, never attends
+  interviews or exams for you, and every session identifies itself as AI.
+  A human can take over or stop a session at any time.</p>
+  <p>Accounts are passwordless (email code). You must be 18+, keep your email
+  secure, and only upload a face or voice you own or have recorded consent
+  for. Consent is revocable. Pricing, deadlines and contract terms discussed
+  in a session are notes for your written follow-up, not binding offers.</p>
+  <p>Plans are in INR with included monthly minutes; GST invoices are issued
+  per charge and downloadable from your orders. Subscriptions renew monthly
+  until cancelled. We may suspend accounts that break these rules, hide the
+  AI disclosure, or record without consent. AI output can be wrong; verify
+  before relying on it. Liability is capped at fees paid in the prior
+  3 months, to the extent permitted by Indian law.</p>`); }
+function viewPrivacy() { return legalView('Privacy Policy', `
+  <p>We process account email, workspace data, approved knowledge, meeting
+  notes and usage metering to run the service. Data is encrypted in transit
+  and at rest, tenant-isolated, and never sold. We do not train models on
+  your content; training opt-out is on by default.</p>
+  <p>Under the DPDP Act, 2023 you can access, export, correct and delete
+  your data from Account/Settings or via Support. Consent for face/voice
+  and meeting notes is recorded with expiry and can be revoked anytime;
+  revocation blocks further sessions. Invoices are retained as law requires.
+  Sub-processors (hosting, email, speech, avatar and payment providers) only
+  process data to deliver the service.</p>`); }
+function viewCookies() { return legalView('Cookie Policy', `
+  <p>We use necessary storage for sign-in, security and your preferences.
+  Analytics and marketing cookies run only if you accept them in the banner
+  below; rejecting them never blocks the product.</p>
+  <div class="actions"><button class="btn" id="cookie-accept" type="button">Accept all</button>
+  <button class="btn ghost" id="cookie-reject" type="button">Necessary only</button></div>
+  <div id="cookie-status" role="status"></div>`); }
+function bindCookies() {
+  const save = async (analytics, marketing) => {
+    localStorage.setItem('cookie-consent', JSON.stringify(
+      {necessary: true, analytics, marketing, at: new Date().toISOString()}));
+    document.querySelector('#cookie-banner')?.remove();
+    try { await saasApi('/consent/cookies', {method: 'POST',
+      body: {analytics, marketing}}); } catch { /* local choice still saved */ }
+    const el = document.querySelector('#cookie-status');
+    if (el) el.textContent = 'Cookie choice saved.';
+  };
+  document.querySelector('#cookie-accept')?.addEventListener('click', () => save(true, true));
+  document.querySelector('#cookie-reject')?.addEventListener('click', () => save(false, false));
+}
+function cookieBanner() {
+  if (localStorage.getItem('cookie-consent')) return;
+  const bar = document.createElement('aside');
+  bar.id = 'cookie-banner'; bar.className = 'card';
+  bar.setAttribute('aria-label', 'Cookie consent');
+  bar.innerHTML = `<p>We use necessary cookies for sign-in and security.
+    Analytics only with your consent. <a href="#/cookies">Cookie policy</a></p>
+    <button class="btn small" id="banner-accept" type="button">Accept all</button>
+    <button class="btn small ghost" id="banner-reject" type="button">Necessary only</button>`;
+  document.body.appendChild(bar);
+  bar.querySelector('#banner-accept').addEventListener('click', () => {
+    localStorage.setItem('cookie-consent', JSON.stringify({necessary: true, analytics: true, marketing: true})); bar.remove(); });
+  bar.querySelector('#banner-reject').addEventListener('click', () => {
+    localStorage.setItem('cookie-consent', JSON.stringify({necessary: true, analytics: false, marketing: false})); bar.remove(); });
+}
+
 const ROUTES = {
   '/': { view: viewLanding, title: 'Viswatra AI Twin — Disclosed AI Avatar' },
   '/onboarding': { view: viewOnboarding, bind: bindOnboarding, title: 'Consent — Viswatra AI Twin' },
@@ -2352,7 +2503,12 @@ const ROUTES = {
   '/render': { view: viewRender, bind: bindRender, title: 'Render preview — Viswatra AI Twin' },
   '/notifications': { view: viewNotifications, bind: bindNotifications, title: 'Notifications — Viswatra AI Twin' },
   '/account': { view: viewAccount, bind: bindAccount, title: 'Account — Viswatra AI Twin' },
-  '/settings': { view: viewSettings, bind: bindSettings, title: 'Settings — Viswatra AI Twin' }
+  '/settings': { view: viewSettings, bind: bindSettings, title: 'Settings — Viswatra AI Twin' },
+  '/admin': { view: viewAdmin, bind: bindAdmin, title: 'Admin Console — Viswatra AI Twin' },
+  '/support': { view: viewSupport, bind: bindSupport, title: 'Support — Viswatra AI Twin' },
+  '/terms': { view: viewTerms, title: 'Terms — Viswatra AI Twin' },
+  '/privacy': { view: viewPrivacy, title: 'Privacy — Viswatra AI Twin' },
+  '/cookies': { view: viewCookies, bind: bindCookies, title: 'Cookies — Viswatra AI Twin' }
 };
 
 let currentRoute = null;
@@ -2434,5 +2590,6 @@ document.addEventListener('keydown', (event) => {
 
 window.addEventListener('hashchange', render);
 render();
+cookieBanner();
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') { navigator.serviceWorker.register('sw.js').catch(() => {}); }
